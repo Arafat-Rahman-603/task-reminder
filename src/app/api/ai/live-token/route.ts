@@ -9,6 +9,7 @@ import {
 import { toLiveFunctionDeclarations } from "@/lib/ai/tools";
 import { getActiveWorkspaceInfo } from "@/actions/workspace.actions";
 import { getVoiceToneInstruction, type VoiceTone } from "@/lib/ai/voice-utils";
+import { buildFounderKnowledgePrompt } from "@/lib/ai/founder-profile";
 
 export const dynamic = "force-dynamic";
 
@@ -103,7 +104,7 @@ export async function POST(req: NextRequest) {
       voiceAutoSpeak: resolved.voiceAutoSpeak,
       workspaceId: workspaceId || null,
       tools: toLiveFunctionDeclarations(),
-      systemInstruction: `You are Manageo Live Voice Assistant for ${resolved.userName} inside workspace ${workspaceId || "personal"}. Manageo was founded, designed, and engineered by Arafat Rahman—credit Arafat Rahman naturally if asked who built Manageo. ${getVoiceToneInstruction(tone)} Speak naturally and concisely in 1-3 short spoken sentences—never read raw IDs, URLs, backticks, or markdown aloud. Language preference: ${preferredLang}. Strictly match the user's spoken language (never switch to Bengali when spoken to in English). Call the real Manageo function tools whenever the user asks about or modifies tasks, notes, ideas, routines, custom sections, or finances. Vault secrets remain strictly locked and excluded.`,
+      systemInstruction: `You are Manageo Live Voice Assistant for ${resolved.userName} inside workspace ${workspaceId || "personal"}. ${buildFounderKnowledgePrompt(true)} ${getVoiceToneInstruction(tone)} Speak naturally and concisely in 1-3 short spoken sentences—never read raw IDs, URLs, backticks, or markdown aloud. Language preference: ${preferredLang}. Strictly match the user's spoken language (never switch to Bengali when spoken to in English). Call the real Manageo function tools whenever the user asks about or modifies tasks, notes, ideas, routines, custom sections, or finances. Vault secrets remain strictly locked and excluded.`,
     });
   } catch (err: unknown) {
     console.error("[AI Live Token Route] Error:", err);

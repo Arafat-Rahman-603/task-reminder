@@ -65,20 +65,51 @@ export default async function Page() {
         </p>
       </div>
 
-      {/* Founder & Creator Spotlight */}
-      <section className="mb-14 rounded-2xl border border-outline-variant/40 bg-surface-container-low p-6 sm:p-8">
+      {/* Founder & Creator Spotlight (Text & Verified Portfolio Links Only) */}
+      <section className="mb-14 rounded-2xl border border-outline-variant/40 bg-surface-container-low p-6 sm:p-8 space-y-4">
         <div className="space-y-2 min-w-0">
           <div className="text-xs font-semibold uppercase tracking-wider text-stitch-primary">
-            {lang === "es" ? "Creador y Fundador" : "Creator & Founder"}
+            {lang === "es"
+              ? "Creador y Fundador · Dhaka, Bangladesh"
+              : "Creator & Founder · Dhaka, Bangladesh"}
           </div>
           <h2 className="text-2xl font-bold text-on-surface font-headline">
             Arafat Rahman
           </h2>
           <p className="text-sm sm:text-base text-on-surface-variant leading-relaxed">
             {lang === "es"
-              ? "Manageo fue diseñado y desarrollado por Arafat Rahman con la misión de ofrecer un sistema operativo personal rápido, modular y estrictamente privado en el que individuos y equipos puedan organizar toda su vida en un solo lugar."
-              : "Manageo was founded, designed, and engineered by Arafat Rahman to give individuals and teams a fast, modular, privacy-first workspace for managing tasks, routines, notes, encrypted secrets, and finances in one cohesive system."}
+              ? "Manageo fue fundado, diseñado y desarrollado por Arafat Rahman, desarrollador Full-Stack y especialista en MERN Stack (React, Next.js, TypeScript, Node.js, Express y MongoDB) enfocado en interfaces limpias, rendimiento y privacidad."
+              : "Manageo was founded, designed, and engineered by Arafat Rahman — a Full-Stack & MERN Stack Software Developer (React.js, Next.js, TypeScript, Node.js, Express, MongoDB, Tailwind CSS, and Framer Motion) focused on fast, modular, privacy-first web products."}
           </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 pt-1">
+          <a
+            href="https://arafatcodes.vercel.app"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-stitch-primary text-on-primary text-xs font-semibold hover:brightness-105 transition-all"
+          >
+            {lang === "es"
+              ? "Portafolio · arafatcodes.vercel.app"
+              : "Portfolio · arafatcodes.vercel.app"}
+          </a>
+          <a
+            href="https://github.com/Arafat-Rahman-603"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-outline-variant/50 bg-surface-container text-xs font-semibold text-on-surface hover:border-stitch-primary/60 transition-colors"
+          >
+            GitHub
+          </a>
+          <a
+            href="https://www.linkedin.com/in/arafatrahman603"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-outline-variant/50 bg-surface-container text-xs font-semibold text-on-surface hover:border-stitch-primary/60 transition-colors"
+          >
+            LinkedIn
+          </a>
         </div>
       </section>
 

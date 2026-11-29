@@ -1,6 +1,12 @@
 import {
   buildFounderKnowledgePrompt,
+  ensureFounderDetailsInReply,
+  FOUNDER_EMAIL,
+  FOUNDER_GITHUB_URL,
+  FOUNDER_LINKEDIN_URL,
+  FOUNDER_LOCATION,
   FOUNDER_NAME,
+  FOUNDER_PORTFOLIO_URL,
   isFounderOrCreatorQuery,
 } from "@/lib/ai/founder-profile";
 
@@ -132,6 +138,7 @@ export function inferQuickLinks(combinedText: string): SupportQuickLink[] {
   };
 
   if (isFounderOrCreatorQuery(combinedText)) {
+    pushLink("Portfolio — arafatcodes.vercel.app", FOUNDER_PORTFOLIO_URL);
     pushLink("About Manageo & Creator", "/about");
   }
   if (/(mcp|chatgpt|claude|cursor|oauth|api key|voice|mic|ai model|ollama)/i.test(lower)) {
@@ -205,9 +212,12 @@ export function parseSupportModelOutput(
     );
 
   const founderQuery = isFounderOrCreatorQuery(latestUserMessage);
-  const resolvedReply =
+  const resolvedReply = ensureFounderDetailsInReply(
     cleanReply ||
-    "I can help you troubleshoot that—could you share a quick detail about what you see on screen?";
+      "I can help you troubleshoot that—could you share a quick detail about what you see on screen?",
+    latestUserMessage,
+    false
+  );
 
   return {
     reply: resolvedReply,
@@ -248,8 +258,19 @@ export function buildFallbackSupportReply(
 
   if (isFounderOrCreatorQuery(latestUserMessage)) {
     reply = bn
-      ? `**Manageo**-এর নির্মাতা ও প্রতিষ্ঠাতা হলেন **${FOUNDER_NAME}**।\n\nতিনি ব্যক্তিগত উৎপাদনশীলতা, টাস্ক ও রুটিন, ফাইন্যান্স, নোটস, Vault সিকিউরিটি এবং টিম ওয়ার্কস্পেসকে একসাথে নিরাপদ ও মডুলার প্ল্যাটফর্ম হিসেবে গড়ে তুলেছেন।`
-      : `**Manageo** was created, designed, and engineered by **${FOUNDER_NAME}**.\n\nHe built Manageo as a modular Personal Operating System combining tasks, routines, notes, encrypted Vault storage, finances, and collaborative team workspaces.`;
+      ? `**Manageo**-এর প্রতিষ্ঠাতা, নির্মাতা ও লিড সফটওয়্যার ইঞ্জিনিয়ার হলেন **${FOUNDER_NAME}** (${FOUNDER_LOCATION})।
+
+- **পরিচয়:** তিনি একজন Full-Stack & MERN Stack Software Developer যিনি ব্যক্তিগত উৎপাদনশীলতা, টাস্ক ও রুটিন, নোটস, Encrypted Vault, ফাইন্যান্স ও টিম ওয়ার্কস্পেসকে একত্রিত করে Manageo তৈরি করেছেন।
+- **দক্ষতা ও টেক স্ট্যাক:** React.js, Next.js, TypeScript, Node.js, Express.js, MongoDB, Tailwind CSS, Framer Motion, Three.js, Socket.io, Redux Toolkit, Zustand, JWT Auth, Cloudinary ও Docker।
+- **অন্যান্য উল্লেখযোগ্য প্রজেক্ট:** Manageo, WebCrafter AI, AetherAI, Floka, Fancy Planet এবং Chatterly।
+- **পোর্টফোলিও:** [arafatcodes.vercel.app](${FOUNDER_PORTFOLIO_URL})
+- **GitHub:** [github.com/Arafat-Rahman-603](${FOUNDER_GITHUB_URL}) | **LinkedIn:** [linkedin.com/in/arafatrahman603](${FOUNDER_LINKEDIN_URL}) | **Email:** ${FOUNDER_EMAIL}`
+      : `**Manageo** was founded, designed, and engineered by **${FOUNDER_NAME}**, a Full-Stack & MERN Stack Software Developer based in **${FOUNDER_LOCATION}**.
+
+- **About:** He specializes in responsive, high-performance web applications, clean UI/UX architecture, and AI-powered SaaS platforms (10+ full-stack products shipped across 12+ technologies, including Manageo, WebCrafter AI, AetherAI, Floka, Fancy Planet, and Chatterly).
+- **Core Stack:** React.js, Next.js, TypeScript, Node.js, Express.js, MongoDB, Tailwind CSS, Framer Motion, Three.js, Socket.io, Redux Toolkit, Zustand, JWT Auth, Cloudinary, and Docker.
+- **Portfolio:** [arafatcodes.vercel.app](${FOUNDER_PORTFOLIO_URL})
+- **GitHub:** [github.com/Arafat-Rahman-603](${FOUNDER_GITHUB_URL}) | **LinkedIn:** [linkedin.com/in/arafatrahman603](${FOUNDER_LINKEDIN_URL}) | **Email:** ${FOUNDER_EMAIL}`;
   } else if (/(mcp|chatgpt|claude|cursor|oauth|dcr|cimd|client id|redirect)/i.test(q)) {
     reply = bn
       ? `**ChatGPT বা এক্সটার্নাল AI অ্যাপ কানেক্ট করার ধাপসমূহ:**

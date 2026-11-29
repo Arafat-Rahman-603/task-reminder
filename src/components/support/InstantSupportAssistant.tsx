@@ -309,16 +309,29 @@ export default function InstantSupportAssistant({
 
                       {m.quickLinks && m.quickLinks.length > 0 && (
                         <div className="pt-2 border-t border-outline-variant/40 flex flex-wrap gap-1.5">
-                          {m.quickLinks.map((ql) => (
-                            <Link
-                              key={ql.href}
-                              href={ql.href}
-                              className="inline-flex items-center gap-1 min-h-9 px-2.5 py-1.5 rounded-lg bg-surface-container border border-outline-variant/60 hover:border-stitch-primary text-[11px] font-semibold text-stitch-primary transition-colors"
-                            >
-                              <span>{ql.label}</span>
-                              <ExternalLink className="w-3 h-3 shrink-0" />
-                            </Link>
-                          ))}
+                          {m.quickLinks.map((ql) =>
+                            /^https?:\/\//i.test(ql.href) ? (
+                              <a
+                                key={ql.href}
+                                href={ql.href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 min-h-9 px-2.5 py-1.5 rounded-lg bg-surface-container border border-outline-variant/60 hover:border-stitch-primary text-[11px] font-semibold text-stitch-primary transition-colors"
+                              >
+                                <span>{ql.label}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
+                            ) : (
+                              <Link
+                                key={ql.href}
+                                href={ql.href}
+                                className="inline-flex items-center gap-1 min-h-9 px-2.5 py-1.5 rounded-lg bg-surface-container border border-outline-variant/60 hover:border-stitch-primary text-[11px] font-semibold text-stitch-primary transition-colors"
+                              >
+                                <span>{ql.label}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </Link>
+                            )
+                          )}
                         </div>
                       )}
                     </div>

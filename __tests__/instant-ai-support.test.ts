@@ -218,7 +218,7 @@ describe("Instant AI Support Endpoint (/api/ai/support)", () => {
     ).toBe(true);
   });
 
-  it("identifies Arafat Rahman as founder in English without image markdown or unwanted ticket", async () => {
+  it("identifies Arafat Rahman with full bio and portfolio link in English without images or unwanted ticket", async () => {
     mockResolveEffectiveAiTargets.mockRejectedValue(
       new Error("AI provider unavailable")
     );
@@ -235,9 +235,14 @@ describe("Instant AI Support Endpoint (/api/ai/support)", () => {
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.reply).toContain("Arafat Rahman");
-    expect(json.reply).not.toContain("/api/founder-avatar");
+    expect(json.reply).toContain("Next.js");
+    expect(json.reply).toContain("https://arafatcodes.vercel.app");
+    expect(json.reply).not.toContain("![");
     expect(json.reply).not.toMatch(/[\u0980-\u09FF]/);
     expect(json.suggestTicket).toBe(false);
+    expect(
+      json.quickLinks.some((q: { href: string }) => q.href === "https://arafatcodes.vercel.app")
+    ).toBe(true);
     expect(
       json.quickLinks.some((q: { href: string }) => q.href === "/about")
     ).toBe(true);
