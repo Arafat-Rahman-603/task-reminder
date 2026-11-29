@@ -14,10 +14,7 @@ import {
 } from "@/lib/ai/tools";
 import { retrieveHybridContext } from "@/lib/ai/rag";
 import { getVoiceToneInstruction, type VoiceTone } from "@/lib/ai/voice-utils";
-import {
-  buildFounderKnowledgePrompt,
-  ensureFounderImageInReply,
-} from "@/lib/ai/founder-profile";
+import { buildFounderKnowledgePrompt } from "@/lib/ai/founder-profile";
 import {
   AgentMessageTurn,
   AiProviderId,
@@ -366,11 +363,7 @@ export async function runManageoAgentGraph(params: {
     if (!turn.toolCalls || turn.toolCalls.length === 0) {
       return {
         status: "completed",
-        reply: ensureFounderImageInReply(
-          finalReply || "Done.",
-          params.latestUserMessage,
-          Boolean(params.voiceMode)
-        ),
+        reply: finalReply || "Done.",
         executedActions,
         ragSources,
         mutated: executedActions.some((a) => a.mutability !== "read" && a.ok),
@@ -467,11 +460,7 @@ export async function runManageoAgentGraph(params: {
 
   return {
     status: "completed",
-    reply: ensureFounderImageInReply(
-      finalReply || "Completed.",
-      params.latestUserMessage,
-      Boolean(params.voiceMode)
-    ),
+    reply: finalReply || "Completed.",
     executedActions,
     ragSources,
     mutated: executedActions.some((a) => a.mutability !== "read" && a.ok),

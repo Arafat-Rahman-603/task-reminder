@@ -1,7 +1,5 @@
 import {
   buildFounderKnowledgePrompt,
-  ensureFounderImageInReply,
-  FOUNDER_AVATAR_MARKDOWN,
   FOUNDER_NAME,
   isFounderOrCreatorQuery,
 } from "@/lib/ai/founder-profile";
@@ -207,15 +205,12 @@ export function parseSupportModelOutput(
     );
 
   const founderQuery = isFounderOrCreatorQuery(latestUserMessage);
-  const replyWithFounder = ensureFounderImageInReply(
+  const resolvedReply =
     cleanReply ||
-      "I can help you troubleshoot that—could you share a quick detail about what you see on screen?",
-    latestUserMessage,
-    false
-  );
+    "I can help you troubleshoot that—could you share a quick detail about what you see on screen?";
 
   return {
-    reply: replyWithFounder,
+    reply: resolvedReply,
     suggestTicket: (Boolean(match) && !founderQuery) || userAskedHuman,
     ticketDraft: {
       subject,
@@ -223,7 +218,7 @@ export function parseSupportModelOutput(
       priority,
       summary: `User question: ${latestUserMessage}\n\nAI Support summary: ${cleanReply.slice(0, 500)}`,
     },
-    quickLinks: inferQuickLinks(`${latestUserMessage}\n${replyWithFounder}`),
+    quickLinks: inferQuickLinks(`${latestUserMessage}\n${resolvedReply}`),
   };
 }
 
@@ -253,8 +248,8 @@ export function buildFallbackSupportReply(
 
   if (isFounderOrCreatorQuery(latestUserMessage)) {
     reply = bn
-      ? `**Manageo**-এর নির্মাতা ও প্রতিষ্ঠাতা হলেন **${FOUNDER_NAME}**।\n\nতিনি ব্যক্তিগত উৎপাদনশীলতা, টাস্ক ও রুটিন, ফাইন্যান্স, নোটস, Vault সিকিউরিটি এবং টিম ওয়ার্কস্পেসকে একসাথে নিরাপদ ও মডুলার প্ল্যাটফর্ম হিসেবে গড়ে তুলেছেন।\n\n${FOUNDER_AVATAR_MARKDOWN}`
-      : `**Manageo** was created, designed, and engineered by **${FOUNDER_NAME}**.\n\nHe built Manageo as a modular Personal Operating System combining tasks, routines, notes, encrypted Vault storage, finances, and collaborative team workspaces.\n\n${FOUNDER_AVATAR_MARKDOWN}`;
+      ? `**Manageo**-এর নির্মাতা ও প্রতিষ্ঠাতা হলেন **${FOUNDER_NAME}**।\n\nতিনি ব্যক্তিগত উৎপাদনশীলতা, টাস্ক ও রুটিন, ফাইন্যান্স, নোটস, Vault সিকিউরিটি এবং টিম ওয়ার্কস্পেসকে একসাথে নিরাপদ ও মডুলার প্ল্যাটফর্ম হিসেবে গড়ে তুলেছেন।`
+      : `**Manageo** was created, designed, and engineered by **${FOUNDER_NAME}**.\n\nHe built Manageo as a modular Personal Operating System combining tasks, routines, notes, encrypted Vault storage, finances, and collaborative team workspaces.`;
   } else if (/(mcp|chatgpt|claude|cursor|oauth|dcr|cimd|client id|redirect)/i.test(q)) {
     reply = bn
       ? `**ChatGPT বা এক্সটার্নাল AI অ্যাপ কানেক্ট করার ধাপসমূহ:**

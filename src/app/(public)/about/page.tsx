@@ -66,16 +66,8 @@ export default async function Page() {
       </div>
 
       {/* Founder & Creator Spotlight */}
-      <section className="mb-14 rounded-2xl border border-outline-variant/40 bg-surface-container-low p-6 sm:p-8 flex flex-col sm:flex-row items-center sm:items-start gap-6">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          src="/api/founder-avatar"
-          alt="Arafat Rahman — Founder & Creator of Manageo"
-          width={112}
-          height={112}
-          className="w-28 h-28 rounded-2xl object-cover border border-outline-variant/40 bg-surface-container shadow-md shrink-0"
-        />
-        <div className="text-center sm:text-left space-y-2 min-w-0">
+      <section className="mb-14 rounded-2xl border border-outline-variant/40 bg-surface-container-low p-6 sm:p-8">
+        <div className="space-y-2 min-w-0">
           <div className="text-xs font-semibold uppercase tracking-wider text-stitch-primary">
             {lang === "es" ? "Creador y Fundador" : "Creator & Founder"}
           </div>
