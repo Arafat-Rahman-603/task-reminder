@@ -42,11 +42,7 @@ export function AccountsOverviewChart({
   const titleId = useId();
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const accounts = metrics.allAccountsSeries;
-  const maxAbs = Math.max(
-    1,
-    ...accounts.map((a) => Math.abs(a.balance))
-  );
-  const hovered = accounts.find((a) => a.id === hoveredId) || null;
+  const maxAbs = Math.max(1, ...accounts.map((a) => Math.abs(a.balance)));
 
   const liquidPct = Math.max(0, Math.min(100, metrics.wealthSplit.liquidPercent));
   const invPct = Math.max(0, Math.min(100, metrics.wealthSplit.investmentPercent));
@@ -55,10 +51,10 @@ export function AccountsOverviewChart({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      {/* All-Accounts Comparison Chart */}
+      {/* All-Accounts Comparison Chart — fluid HTML/CSS bars so labels never clip on narrow viewports */}
       <figure
         aria-labelledby={titleId}
-        className="lg:col-span-2 rounded-2xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md space-y-4 min-w-0"
+        className="lg:col-span-2 rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-6 shadow-md space-y-4 min-w-0"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -67,10 +63,10 @@ export function AccountsOverviewChart({
               className="text-sm font-bold text-on-surface flex items-center gap-2"
             >
               <BarChart3 className="w-4 h-4 text-stitch-primary" aria-hidden="true" />
-              All Accounts Balance Overview
+              All Accounts Overview
             </h3>
             <p className="text-[11px] text-on-surface-variant">
-              Liquid cash &amp; banking compared separately from investment accounts
+              Side-by-side comparison across liquid, investment &amp; credit accounts
             </p>
           </div>
           <div className="flex items-center gap-3 text-[11px] text-on-surface-variant">
@@ -90,146 +86,68 @@ export function AccountsOverviewChart({
         </div>
 
         {accounts.length === 0 ? (
-          <div className="py-10 text-center text-xs text-on-surface-variant border border-dashed border-surface-container-high rounded-xl">
+          <div className="py-10 text-center text-xs text-on-surface-variant border border-dashed border-surface-container-high rounded-2xl">
             Add an account to see the cross-account comparison graph.
           </div>
         ) : (
-          <div className="space-y-3">
-            {/* Interactive hover summary */}
-            <div className="min-h-7 flex items-center justify-between px-3 py-1.5 rounded-lg bg-surface-container-low/70 border border-surface-container-high text-xs">
-              {hovered ? (
-                <>
-                  <span className="font-semibold text-on-surface truncate">
-                    {hovered.name}{" "}
-                    <span className="text-[10px] font-normal text-on-surface-variant capitalize">
-                      ({hovered.type})
-                    </span>
-                  </span>
-                  <span className="font-bold text-stitch-primary shrink-0">
-                    {formatMoney(hovered.balance, hovered.currency)} ({hovered.sharePercent}%)
-                  </span>
-                </>
-              ) : (
-                <span className="text-on-surface-variant text-[11px]">
-                  Hover or select any account bar to inspect share &amp; open its individual graph
-                </span>
-              )}
-            </div>
+          <ul className="space-y-2.5">
+            {accounts.map((acc, idx) => {
+              const pctOfMax = Math.max(4, Math.round((Math.abs(acc.balance) / maxAbs) * 100));
+              const isInv = acc.bucket === "investment";
+              const isCredit = acc.bucket === "credit";
+              const barColor =
+                acc.balance < 0
+                  ? "bg-rose-500"
+                  : isInv
+                  ? "bg-indigo-500"
+                  : isCredit
+                  ? "bg-amber-500"
+                  : "bg-emerald-500";
+              const dimmed = hoveredId !== null && hoveredId !== acc.id;
 
-            {/* Interactive SVG & Clickable Horizontal Bar Graph */}
-            <svg
-              role="img"
-              aria-labelledby={`${titleId}-svg`}
-              viewBox={`0 0 560 ${Math.max(accounts.length * 44 + 16, 100)}`}
-              className="w-full h-auto overflow-visible"
-            >
-              <title id={`${titleId}-svg`}>
-                All accounts balance comparison across {accounts.length} accounts
-              </title>
-              {accounts.map((acc, idx) => {
-                const y = idx * 44 + 10;
-                const barMaxW = 310;
-                const barW = Math.max(8, Math.round((Math.abs(acc.balance) / maxAbs) * barMaxW));
-                const fill =
-                  acc.balance < 0
-                    ? "#f43f5e"
-                    : acc.bucket === "investment"
-                    ? "#6366f1"
-                    : acc.bucket === "credit"
-                    ? "#f59e0b"
-                    : "#10b981";
-                const isActive = hoveredId === acc.id;
-
-                return (
-                  <g
-                    key={acc.id}
-                    tabIndex={0}
-                    role="link"
-                    aria-label={`${acc.name} (${acc.type}): ${formatMoney(acc.balance, acc.currency)}`}
+              return (
+                <li key={acc.id}>
+                  <Link
+                    href={`/dashboard/money/accounts/${acc.id}`}
                     onMouseEnter={() => setHoveredId(acc.id)}
                     onMouseLeave={() => setHoveredId(null)}
                     onFocus={() => setHoveredId(acc.id)}
                     onBlur={() => setHoveredId(null)}
-                    className="cursor-pointer focus:outline-none"
-                  >
-                    <rect
-                      x={0}
-                      y={y - 4}
-                      width={560}
-                      height={36}
-                      rx={8}
-                      fill={isActive ? "rgba(125,125,140,0.12)" : "transparent"}
-                    />
-                    <text
-                      x={8}
-                      y={y + 18}
-                      fill="currentColor"
-                      className="text-[12px] font-medium fill-on-surface"
-                    >
-                      {acc.name.length > 18 ? `${acc.name.slice(0, 16)}…` : acc.name}
-                    </text>
-                    <rect
-                      x={150}
-                      y={y + 5}
-                      width={barMaxW}
-                      height={18}
-                      rx={6}
-                      fill="currentColor"
-                      className="fill-surface-container-high/70"
-                    />
-                    <rect
-                      x={150}
-                      y={y + 5}
-                      width={barW}
-                      height={18}
-                      rx={6}
-                      fill={fill}
-                      opacity={hoveredId && !isActive ? 0.55 : 0.95}
-                    />
-                    <text
-                      x={472}
-                      y={y + 18}
-                      fill="currentColor"
-                      className="text-[11px] font-bold fill-on-surface"
-                    >
-                      {formatMoney(acc.balance, acc.currency)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-
-            {/* Quick deep links per account */}
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              {accounts.map((acc) => (
-                <Link
-                  key={acc.id}
-                  href={`/dashboard/money/accounts/${acc.id}`}
-                  onMouseEnter={() => setHoveredId(acc.id)}
-                  onMouseLeave={() => setHoveredId(null)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-container-low/80 hover:bg-surface-container-high border border-surface-container-high text-[11px] font-medium text-on-surface transition-colors"
-                >
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      acc.bucket === "investment"
-                        ? "bg-indigo-500"
-                        : acc.bucket === "credit"
-                        ? "bg-amber-500"
-                        : "bg-emerald-500"
+                    className={`block rounded-2xl border border-transparent hover:border-surface-container-high hover:bg-surface-container-low/70 p-2.5 -mx-1 transition-all ${
+                      dimmed ? "opacity-60" : "opacity-100"
                     }`}
-                  />
-                  <span>{acc.name} graph</span>
-                </Link>
-              ))}
-            </div>
-          </div>
+                  >
+                    <div className="flex items-baseline justify-between gap-2 text-xs mb-1.5">
+                      <span className="font-semibold text-on-surface truncate">
+                        {acc.name}{" "}
+                        <span className="text-[10px] font-normal text-on-surface-variant capitalize">
+                          ({acc.type})
+                        </span>
+                      </span>
+                      <span className="font-bold text-on-surface tabular-nums shrink-0">
+                        {formatMoney(acc.balance, acc.currency)}{" "}
+                        <span className="text-[10px] font-medium text-on-surface-variant">
+                          ({acc.sharePercent}%)
+                        </span>
+                      </span>
+                    </div>
+                    <div className="h-2.5 w-full rounded-full bg-surface-container-high/80 overflow-hidden">
+                      <div
+                        className={`money-bar-grow h-full rounded-full ${barColor}`}
+                        style={{ width: `${pctOfMax}%`, "--i": idx } as React.CSSProperties}
+                      />
+                    </div>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
         )}
 
-        <figcaption className="text-[11px] text-on-surface-variant">
-          Net worth combines liquid cash accounts ({formatMoney(metrics.liquidCashTotal, metrics.primaryCurrency)}) and investment portfolio ({formatMoney(metrics.totalPortfolioValue, metrics.primaryCurrency)}).
+        <figcaption className="text-[11px] text-on-surface-variant pt-1 border-t border-surface-container-high/70">
+          Tap any account bar to inspect its balance trajectory &amp; breakdown.
         </figcaption>
 
-        {/* Accessible screen-reader table */}
         <table className="sr-only">
           <caption>Account Balances Overview</caption>
           <thead>
@@ -254,7 +172,7 @@ export function AccountsOverviewChart({
       </figure>
 
       {/* Wealth Allocation Donut */}
-      <figure className="rounded-2xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md flex flex-col justify-between space-y-4 min-w-0">
+      <figure className="rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-6 shadow-md flex flex-col justify-between space-y-4 min-w-0">
         <div>
           <h3 className="text-sm font-bold text-on-surface flex items-center gap-2">
             <PieChart className="w-4 h-4 text-indigo-400" aria-hidden="true" />
@@ -265,7 +183,7 @@ export function AccountsOverviewChart({
           </p>
         </div>
 
-        <div className="flex items-center justify-center py-2">
+        <div className="flex items-center justify-center py-1">
           <svg
             role="img"
             aria-label={`Wealth split: ${liquidPct}% Liquid Cash, ${invPct}% Investments`}
@@ -279,8 +197,8 @@ export function AccountsOverviewChart({
               r="38"
               fill="none"
               stroke="#10b981"
-              strokeWidth="14"
-              opacity={metrics.netWorth > 0 ? 0.9 : 0.25}
+              strokeWidth="13"
+              opacity={metrics.netWorth > 0 ? 0.92 : 0.25}
             />
             {invPct > 0 && (
               <circle
@@ -289,26 +207,27 @@ export function AccountsOverviewChart({
                 r="38"
                 fill="none"
                 stroke="#6366f1"
-                strokeWidth="14"
+                strokeWidth="13"
+                strokeLinecap="round"
                 strokeDasharray={`${invDash} ${circumference}`}
                 transform="rotate(-90 55 55)"
               />
             )}
             <text
               x="55"
-              y="52"
+              y="51"
               textAnchor="middle"
               fill="currentColor"
-              className="text-[10px] font-medium fill-on-surface-variant"
+              className="text-[9px] font-medium fill-on-surface-variant"
             >
-              Investments
+              Invested
             </text>
             <text
               x="55"
               y="66"
               textAnchor="middle"
               fill="currentColor"
-              className="text-[14px] font-extrabold fill-on-surface"
+              className="text-[14px] font-extrabold fill-on-surface tabular-nums"
             >
               {invPct}%
             </text>
@@ -316,21 +235,21 @@ export function AccountsOverviewChart({
         </div>
 
         <div className="space-y-2 text-xs">
-          <div className="flex items-center justify-between p-2 rounded-xl bg-surface-container-low/80 border border-surface-container-high">
+          <div className="flex items-center justify-between p-2.5 rounded-xl bg-surface-container-low/80 border border-surface-container-high">
             <span className="flex items-center gap-2 text-on-surface-variant">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" aria-hidden="true" />
               Liquid Cash
             </span>
-            <span className="font-bold text-on-surface">
+            <span className="font-bold text-on-surface tabular-nums">
               {formatMoney(metrics.wealthSplit.liquidTotal, metrics.primaryCurrency)} ({liquidPct}%)
             </span>
           </div>
-          <div className="flex items-center justify-between p-2 rounded-xl bg-surface-container-low/80 border border-surface-container-high">
+          <div className="flex items-center justify-between p-2.5 rounded-xl bg-surface-container-low/80 border border-surface-container-high">
             <span className="flex items-center gap-2 text-on-surface-variant">
               <span className="w-2.5 h-2.5 rounded-full bg-indigo-500" aria-hidden="true" />
               Investments
             </span>
-            <span className="font-bold text-on-surface">
+            <span className="font-bold text-on-surface tabular-nums">
               {formatMoney(metrics.wealthSplit.investmentTotal, metrics.primaryCurrency)} ({invPct}%)
             </span>
           </div>
@@ -358,7 +277,7 @@ export function CashflowTrendChart({
   return (
     <figure
       aria-labelledby={titleId}
-      className="rounded-2xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md space-y-4 min-w-0"
+      className="rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-6 shadow-md space-y-4 min-w-0"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
@@ -370,7 +289,7 @@ export function CashflowTrendChart({
             Monthly Cashflow Trend
           </h3>
           <p className="text-[11px] text-on-surface-variant">
-            Spending &amp; Income accounts only — investment transfers and deposits are excluded
+            Spending &amp; income accounts only — investment deposits excluded
           </p>
         </div>
         <div className="flex items-center gap-3 text-[11px] text-on-surface-variant">
@@ -385,16 +304,16 @@ export function CashflowTrendChart({
         </div>
       </div>
 
-      <div className="min-h-7 flex items-center justify-between px-3 py-1.5 rounded-lg bg-surface-container-low/70 border border-surface-container-high text-xs">
+      <div className="min-h-8 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-surface-container-low/75 border border-surface-container-high text-xs">
         {active ? (
           <>
             <span className="font-semibold text-on-surface">{active.label}</span>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3 tabular-nums">
               <span className="text-emerald-500 font-semibold">
                 +{formatMoney(active.income, metrics.primaryCurrency)}
               </span>
               <span className="text-rose-500 font-semibold">
-                -{formatMoney(active.expense, metrics.primaryCurrency)}
+                −{formatMoney(active.expense, metrics.primaryCurrency)}
               </span>
               <span className="font-bold text-on-surface">
                 Net: {formatMoney(active.net, metrics.primaryCurrency)}
@@ -403,17 +322,17 @@ export function CashflowTrendChart({
           </>
         ) : (
           <span className="text-on-surface-variant text-[11px]">
-            Savings rate across recent spending accounts: {metrics.savingsRatePercent}%
+            Hover or tap any month column · Savings rate: {metrics.savingsRatePercent}%
           </span>
         )}
       </div>
 
-      <div className="w-full overflow-x-auto">
+      <div className="w-full overflow-x-auto no-scrollbar">
         <svg
           role="img"
           aria-labelledby={`${titleId}-svg`}
           viewBox="0 0 600 190"
-          className="w-full min-w-[360px] h-auto"
+          className="w-full min-w-[320px] h-auto"
         >
           <title id={`${titleId}-svg`}>
             6-month liquid income vs expense cashflow trend
@@ -457,6 +376,7 @@ export function CashflowTrendChart({
                 tabIndex={0}
                 onMouseEnter={() => setHoveredMonth(m.monthKey)}
                 onMouseLeave={() => setHoveredMonth(null)}
+                onClick={() => setHoveredMonth((prev) => (prev === m.monthKey ? null : m.monthKey))}
                 onFocus={() => setHoveredMonth(m.monthKey)}
                 onBlur={() => setHoveredMonth(null)}
                 className="cursor-pointer focus:outline-none"
@@ -466,8 +386,8 @@ export function CashflowTrendChart({
                   y={16}
                   width={groupW - 8}
                   height={148}
-                  rx={8}
-                  fill={isHovered ? "rgba(125,125,140,0.1)" : "transparent"}
+                  rx={10}
+                  fill={isHovered ? "rgba(125,125,140,0.12)" : "transparent"}
                 />
                 <rect
                   x={centerX - 18}
@@ -476,7 +396,9 @@ export function CashflowTrendChart({
                   height={incH}
                   rx={4}
                   fill="#10b981"
-                  opacity={hoveredMonth && !isHovered ? 0.55 : 0.95}
+                  opacity={hoveredMonth && !isHovered ? 0.5 : 0.95}
+                  className="money-col-grow"
+                  style={{ "--i": idx } as React.CSSProperties}
                 />
                 <rect
                   x={centerX + 3}
@@ -485,7 +407,9 @@ export function CashflowTrendChart({
                   height={expH}
                   rx={4}
                   fill="#f43f5e"
-                  opacity={hoveredMonth && !isHovered ? 0.55 : 0.95}
+                  opacity={hoveredMonth && !isHovered ? 0.5 : 0.95}
+                  className="money-col-grow"
+                  style={{ "--i": idx } as React.CSSProperties}
                 />
                 <text
                   x={centerX}
@@ -539,7 +463,7 @@ export function InvestmentAllocationChart({
   return (
     <figure
       aria-labelledby={titleId}
-      className="rounded-2xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md space-y-4 min-w-0"
+      className="rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-6 shadow-md space-y-4 min-w-0"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
@@ -555,7 +479,7 @@ export function InvestmentAllocationChart({
           </p>
         </div>
         <span
-          className={`text-xs font-bold px-2.5 py-1 rounded-full ${
+          className={`text-xs font-bold px-2.5 py-1 rounded-full tabular-nums ${
             metrics.totalInvestmentNetReturn >= 0
               ? "bg-emerald-500/15 text-emerald-500"
               : "bg-rose-500/15 text-rose-500"
@@ -567,7 +491,7 @@ export function InvestmentAllocationChart({
       </div>
 
       {items.length === 0 ? (
-        <div className="py-8 text-center text-xs text-on-surface-variant border border-dashed border-surface-container-high rounded-xl">
+        <div className="py-8 text-center text-xs text-on-surface-variant border border-dashed border-surface-container-high rounded-2xl">
           Add an investment account or asset holding to visualize your portfolio allocation.
         </div>
       ) : (
@@ -617,7 +541,7 @@ export function InvestmentAllocationChart({
                 y="65"
                 textAnchor="middle"
                 fill="currentColor"
-                className="text-[11px] font-extrabold fill-on-surface"
+                className="text-[11px] font-extrabold fill-on-surface tabular-nums"
               >
                 {formatCompactAxis(metrics.totalPortfolioValue)}
               </text>
@@ -645,7 +569,7 @@ export function InvestmentAllocationChart({
                       </p>
                     </div>
                   </div>
-                  <div className="text-right shrink-0">
+                  <div className="text-right shrink-0 tabular-nums">
                     <p className="font-bold text-on-surface">
                       {formatMoney(item.currentValue, item.currency)}
                     </p>
@@ -705,6 +629,7 @@ export function AccountPerformanceChart({
 }) {
   const balanceTitleId = useId();
   const activityTitleId = useId();
+  const areaGradId = useId();
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const points = analytics.balanceSeries;
@@ -721,7 +646,7 @@ export function AccountPerformanceChart({
   const padRange = Math.max(1, range * 1.2);
 
   const chartW = 560;
-  const chartH = 160;
+  const chartH = 165;
   const leftPad = 50;
   const rightPad = 16;
   const topPad = 16;
@@ -747,6 +672,7 @@ export function AccountPerformanceChart({
       : "";
 
   const isInvestment = analytics.mode === "investment";
+  const strokeColor = isInvestment ? "#6366f1" : "#10b981";
   const maxMonthVal = Math.max(
     1,
     ...analytics.monthlySeries.flatMap((m) => [m.primaryIn + m.secondaryIn, m.out])
@@ -757,43 +683,41 @@ export function AccountPerformanceChart({
       {/* 1. Account Running Balance Curve */}
       <figure
         aria-labelledby={balanceTitleId}
-        className="rounded-2xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md space-y-3 min-w-0"
+        className="rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md space-y-3 min-w-0"
       >
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h3
-              id={balanceTitleId}
-              className="text-sm font-bold text-on-surface flex items-center gap-2"
-            >
-              <Activity className="w-4 h-4 text-stitch-primary" aria-hidden="true" />
-              {isInvestment ? "Portfolio Value History" : "Account Balance Trajectory"}
-            </h3>
-            <p className="text-[11px] text-on-surface-variant">
-              Chronological balance curve for {accountName}
-            </p>
-          </div>
+        <div>
+          <h3
+            id={balanceTitleId}
+            className="text-sm font-bold text-on-surface flex items-center gap-2"
+          >
+            <Activity className="w-4 h-4 text-stitch-primary" aria-hidden="true" />
+            {isInvestment ? "Portfolio Value History" : "Account Balance Trajectory"}
+          </h3>
+          <p className="text-[11px] text-on-surface-variant">
+            Chronological balance curve for {accountName}
+          </p>
         </div>
 
-        <div className="min-h-7 flex items-center justify-between px-3 py-1.5 rounded-lg bg-surface-container-low/70 border border-surface-container-high text-xs">
+        <div className="min-h-8 flex items-center justify-between px-3 py-1.5 rounded-xl bg-surface-container-low/75 border border-surface-container-high text-xs">
           {activePoint ? (
             <>
               <span className="truncate text-on-surface-variant">
                 <strong className="text-on-surface">{activePoint.shortDate}:</strong>{" "}
                 {activePoint.label}
               </span>
-              <span className="font-bold text-stitch-primary shrink-0 ml-2">
+              <span className="font-bold text-stitch-primary shrink-0 ml-2 tabular-nums">
                 {formatMoney(activePoint.balanceAfter, analytics.currency)}
               </span>
             </>
           ) : (
             <span className="text-on-surface-variant text-[11px]">
-              Add transactions to plot balance movement over time
+              Add entries to plot balance movement over time
             </span>
           )}
         </div>
 
         {points.length === 0 ? (
-          <div className="py-10 text-center text-xs text-on-surface-variant border border-dashed border-surface-container-high rounded-xl">
+          <div className="py-10 text-center text-xs text-on-surface-variant border border-dashed border-surface-container-high rounded-2xl">
             No activity recorded yet for this account.
           </div>
         ) : (
@@ -804,6 +728,12 @@ export function AccountPerformanceChart({
             className="w-full h-auto"
           >
             <title>Balance Trajectory for {accountName}</title>
+            <defs>
+              <linearGradient id={areaGradId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={strokeColor} stopOpacity="0.32" />
+                <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
+              </linearGradient>
+            </defs>
             {[0, 0.5, 1].map((ratio) => {
               const y = topPad + plotH - ratio * plotH;
               const val = padMin + ratio * padRange;
@@ -831,20 +761,17 @@ export function AccountPerformanceChart({
               );
             })}
 
-            {areaPath && (
-              <path
-                d={areaPath}
-                fill={isInvestment ? "rgba(99,102,241,0.16)" : "rgba(16,185,129,0.16)"}
-              />
-            )}
+            {areaPath && <path d={areaPath} fill={`url(#${areaGradId})`} />}
             {linePath && (
               <path
                 d={linePath}
+                pathLength={1}
                 fill="none"
-                stroke={isInvestment ? "#6366f1" : "#10b981"}
+                stroke={strokeColor}
                 strokeWidth="2.5"
                 strokeLinecap="round"
                 strokeLinejoin="round"
+                className="money-line-draw"
               />
             )}
 
@@ -856,6 +783,7 @@ export function AccountPerformanceChart({
                   tabIndex={0}
                   onMouseEnter={() => setHoveredIdx(c.idx)}
                   onMouseLeave={() => setHoveredIdx(null)}
+                  onClick={() => setHoveredIdx((prev) => (prev === c.idx ? null : c.idx))}
                   onFocus={() => setHoveredIdx(c.idx)}
                   onBlur={() => setHoveredIdx(null)}
                   className="cursor-pointer focus:outline-none"
@@ -864,7 +792,7 @@ export function AccountPerformanceChart({
                     cx={c.x}
                     cy={c.y}
                     r={isSelected ? 5.5 : 3.5}
-                    fill={isInvestment ? "#6366f1" : "#10b981"}
+                    fill={strokeColor}
                     stroke="#ffffff"
                     strokeWidth={isSelected ? 2 : 1}
                   />
@@ -898,7 +826,7 @@ export function AccountPerformanceChart({
       {/* 2. Monthly Account Activity Graph */}
       <figure
         aria-labelledby={activityTitleId}
-        className="rounded-2xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md space-y-3 min-w-0"
+        className="rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 shadow-md space-y-3 min-w-0"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -988,6 +916,8 @@ export function AccountPerformanceChart({
                   height={primaryInH}
                   rx={3}
                   fill={isInvestment ? "#6366f1" : "#10b981"}
+                  className="money-col-grow"
+                  style={{ "--i": idx } as React.CSSProperties}
                 />
                 {isInvestment && secondaryInH > 0 && (
                   <rect
@@ -997,6 +927,8 @@ export function AccountPerformanceChart({
                     height={secondaryInH}
                     rx={3}
                     fill="#10b981"
+                    className="money-col-grow"
+                    style={{ "--i": idx } as React.CSSProperties}
                   />
                 )}
                 <rect
@@ -1006,6 +938,8 @@ export function AccountPerformanceChart({
                   height={outH}
                   rx={3}
                   fill="#f43f5e"
+                  className="money-col-grow"
+                  style={{ "--i": idx } as React.CSSProperties}
                 />
                 <text
                   x={cx}

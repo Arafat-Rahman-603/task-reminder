@@ -18,7 +18,7 @@ export default async function MoneyDashboard() {
   );
 
   return (
-    <div className="w-full min-h-full max-w-lg mx-auto md:max-w-5xl">
+    <div className="w-full min-h-full max-w-6xl mx-auto">
       <MoneyClient
         totalBalance={totalBalance}
         transactions={transactions}

@@ -73,6 +73,47 @@ export default function AccountDetailClient({
     });
   };
 
+  const metricsGrid = isInvestment
+    ? [
+        {
+          label: "Capital Invested",
+          val: formatMoney(analytics.capitalInvested, analytics.currency),
+          cls: "text-indigo-400",
+        },
+        {
+          label: "Returns & Dividends",
+          val: `+${formatMoney(analytics.returnsEarned, analytics.currency)}`,
+          cls: "text-emerald-500",
+        },
+        {
+          label: "Withdrawals",
+          val: formatMoney(analytics.withdrawals, analytics.currency),
+          cls: "text-amber-500",
+        },
+        {
+          label: "Net Profit / Loss",
+          val: `${analytics.netReturn >= 0 ? "+" : ""}${formatMoney(analytics.netReturn, analytics.currency)}`,
+          cls: analytics.netReturn >= 0 ? "text-emerald-500" : "text-rose-500",
+        },
+      ]
+    : [
+        {
+          label: "Total Income",
+          val: `+${formatMoney(analytics.totalIncome, analytics.currency)}`,
+          cls: "text-emerald-500",
+        },
+        {
+          label: "Total Expenses",
+          val: `-${formatMoney(analytics.totalExpense, analytics.currency)}`,
+          cls: "text-rose-500",
+        },
+        {
+          label: "Transfers",
+          val: `${analytics.transferInCount} In · ${analytics.transferOutCount} Out`,
+          cls: "text-on-surface",
+        },
+      ];
+
   return (
     <div
       className={`flex flex-col w-full space-y-6 pb-8 text-on-surface ${
@@ -85,15 +126,15 @@ export default function AccountDetailClient({
           <Link
             href="/dashboard/money"
             aria-label="Back to Money & Investments"
-            className="w-9 h-9 rounded-full flex items-center justify-center bg-surface-container-high hover:bg-surface-variant transition-colors shrink-0"
+            className="w-10 h-10 rounded-full flex items-center justify-center bg-surface-container-high hover:bg-surface-variant transition-colors shrink-0"
           >
             <ArrowLeft className="w-[18px] h-[18px] text-on-surface-variant" />
           </Link>
           <div className="flex flex-col min-w-0">
-            <span className="text-xs font-semibold uppercase tracking-wider text-stitch-primary">
+            <span className="text-xs font-semibold uppercase tracking-[0.16em] text-stitch-primary">
               {isInvestment ? "Investment Account" : "Account Analytics"}
             </span>
-            <h1 className="text-xl font-bold tracking-tight text-on-surface flex items-center gap-2 flex-wrap">
+            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-on-surface flex items-center gap-2 flex-wrap">
               <span className="truncate">{account.name}</span>
               <span
                 className={`px-2 py-0.5 rounded-md text-[10px] font-bold tracking-widest uppercase ${
@@ -110,7 +151,7 @@ export default function AccountDetailClient({
 
         <Link
           href={`/dashboard/money/transactions/new?accountId=${account._id}`}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-stitch-primary text-on-primary text-xs font-semibold shadow-md hover:opacity-90 transition-all"
+          className="inline-flex items-center gap-1.5 min-h-10 px-4 rounded-xl bg-stitch-primary text-on-primary text-xs font-semibold shadow-lg shadow-stitch-primary/20 hover:brightness-110 transition-all"
         >
           <PlusCircle className="w-4 h-4" />
           {isInvestment ? "Log Invest / Return" : "Record Transaction"}
@@ -118,24 +159,25 @@ export default function AccountDetailClient({
       </div>
 
       {/* Hero Balance + Mode-Specific Summary Cards */}
-      <div className="rounded-3xl bg-surface-container/75 backdrop-blur-2xl p-5 sm:p-6 shadow-xl border border-surface-container-high space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5">
+      <section className="money-rise money-mesh relative overflow-hidden rounded-3xl p-5 sm:p-7 shadow-xl border border-surface-container-high space-y-5">
+        <div className="money-grain pointer-events-none absolute inset-0" aria-hidden="true" />
+        <div className="relative flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
             <div
               className={`w-12 h-12 rounded-2xl flex items-center justify-center shadow-sm shrink-0 ${
                 isInvestment
                   ? "bg-indigo-500/15 text-indigo-400"
-                  : "bg-primary/10 text-stitch-primary"
+                  : "bg-primary/15 text-stitch-primary"
               }`}
             >
               {isInvestment ? <Briefcase className="w-6 h-6" /> : <Building2 className="w-6 h-6" />}
             </div>
-            <div>
+            <div className="min-w-0">
               <span className="text-xs font-medium uppercase tracking-wider text-on-surface-variant">
                 {isInvestment ? "Portfolio Account Value" : "Current Account Balance"}
               </span>
               <p
-                className={`text-3xl sm:text-4xl font-extrabold tracking-tight ${
+                className={`font-extrabold tracking-tight tabular-nums text-[clamp(1.75rem,6vw,2.75rem)] leading-tight ${
                   balance < 0 ? "text-rose-500" : "text-on-surface"
                 }`}
               >
@@ -146,7 +188,7 @@ export default function AccountDetailClient({
 
           {isInvestment ? (
             <span
-              className={`self-start sm:self-center text-xs font-bold px-3 py-1.5 rounded-full ${
+              className={`self-start sm:self-center text-xs font-bold px-3 py-1.5 rounded-full tabular-nums ${
                 analytics.roiPercent >= 0
                   ? "bg-emerald-500/15 text-emerald-500"
                   : "bg-rose-500/15 text-rose-500"
@@ -157,7 +199,7 @@ export default function AccountDetailClient({
             </span>
           ) : (
             <span
-              className={`self-start sm:self-center text-xs font-bold px-3 py-1.5 rounded-full ${
+              className={`self-start sm:self-center text-xs font-bold px-3 py-1.5 rounded-full tabular-nums ${
                 analytics.netFlow >= 0
                   ? "bg-emerald-500/15 text-emerald-500"
                   : "bg-rose-500/15 text-rose-500"
@@ -169,81 +211,31 @@ export default function AccountDetailClient({
           )}
         </div>
 
-        {isInvestment ? (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="p-3.5 rounded-2xl bg-surface-container-low/80 border border-surface-container-high">
+        <div
+          className={`relative grid gap-3 ${
+            isInvestment ? "grid-cols-2 lg:grid-cols-4" : "grid-cols-1 sm:grid-cols-3"
+          }`}
+        >
+          {metricsGrid.map((m, i) => (
+            <div
+              key={m.label}
+              style={{ "--i": i } as React.CSSProperties}
+              className="money-rise p-3.5 rounded-2xl bg-surface-container/75 backdrop-blur border border-surface-container-high"
+            >
               <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Capital Invested
+                {m.label}
               </span>
-              <p className="text-base font-bold text-indigo-400 mt-0.5">
-                {formatMoney(analytics.capitalInvested, analytics.currency)}
-              </p>
+              <p className={`text-base font-bold tabular-nums mt-0.5 ${m.cls}`}>{m.val}</p>
             </div>
-            <div className="p-3.5 rounded-2xl bg-surface-container-low/80 border border-surface-container-high">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Returns &amp; Dividends
-              </span>
-              <p className="text-base font-bold text-emerald-500 mt-0.5">
-                +{formatMoney(analytics.returnsEarned, analytics.currency)}
-              </p>
-            </div>
-            <div className="p-3.5 rounded-2xl bg-surface-container-low/80 border border-surface-container-high">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Withdrawals
-              </span>
-              <p className="text-base font-bold text-amber-500 mt-0.5">
-                {formatMoney(analytics.withdrawals, analytics.currency)}
-              </p>
-            </div>
-            <div className="p-3.5 rounded-2xl bg-surface-container-low/80 border border-surface-container-high">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Net Profit / Loss
-              </span>
-              <p
-                className={`text-base font-bold mt-0.5 ${
-                  analytics.netReturn >= 0 ? "text-emerald-500" : "text-rose-500"
-                }`}
-              >
-                {analytics.netReturn >= 0 ? "+" : ""}
-                {formatMoney(analytics.netReturn, analytics.currency)}
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-3 gap-3">
-            <div className="p-3.5 rounded-2xl bg-surface-container-low/80 border border-surface-container-high">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Total Income
-              </span>
-              <p className="text-base font-bold text-emerald-500 mt-0.5">
-                +{formatMoney(analytics.totalIncome, analytics.currency)}
-              </p>
-            </div>
-            <div className="p-3.5 rounded-2xl bg-surface-container-low/80 border border-surface-container-high">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Total Expenses
-              </span>
-              <p className="text-base font-bold text-rose-500 mt-0.5">
-                -{formatMoney(analytics.totalExpense, analytics.currency)}
-              </p>
-            </div>
-            <div className="p-3.5 rounded-2xl bg-surface-container-low/80 border border-surface-container-high">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Transfers
-              </span>
-              <p className="text-base font-bold text-on-surface mt-0.5">
-                {analytics.transferInCount} In · {analytics.transferOutCount} Out
-              </p>
-            </div>
-          </div>
-        )}
-      </div>
+          ))}
+        </div>
+      </section>
 
       {/* Per-Account Interactive Graphs */}
       <AccountPerformanceChart accountName={account.name} analytics={analytics} />
 
       {/* Account Ledger */}
-      <div className="flex flex-col space-y-3">
+      <section className="flex flex-col space-y-3">
         <div className="flex items-center justify-between px-1">
           <h2 className="text-sm font-bold text-on-surface">
             {isInvestment ? "Investment Activity Ledger" : "Transaction History"}
@@ -253,37 +245,37 @@ export default function AccountDetailClient({
           </span>
         </div>
 
-        <div className="space-y-2">
-          {transactions.length === 0 ? (
-            <div className="py-10 text-center rounded-2xl bg-surface-container/40 border border-dashed border-surface-container-high">
-              <Receipt className="w-10 h-10 text-on-surface-variant opacity-40 mx-auto mb-2" />
-              <p className="text-sm font-medium text-on-surface-variant">
-                No entries recorded in this account yet
-              </p>
-              <Link
-                href={`/dashboard/money/transactions/new?accountId=${account._id}`}
-                className="text-xs text-stitch-primary font-medium hover:underline mt-2 inline-block"
-              >
-                {isInvestment ? "Log first investment activity" : "Record your first transaction"}
-              </Link>
-            </div>
-          ) : (
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            transactions.map((t: any) => {
+        {transactions.length === 0 ? (
+          <div className="py-12 text-center rounded-2xl bg-surface-container/40 border border-dashed border-surface-container-high">
+            <Receipt className="w-10 h-10 text-on-surface-variant opacity-40 mx-auto mb-2" />
+            <p className="text-sm font-medium text-on-surface-variant">
+              No entries recorded in this account yet
+            </p>
+            <Link
+              href={`/dashboard/money/transactions/new?accountId=${account._id}`}
+              className="text-xs text-stitch-primary font-semibold hover:underline mt-2 inline-block"
+            >
+              {isInvestment ? "Log first investment activity" : "Record your first transaction"}
+            </Link>
+          </div>
+        ) : (
+          <ul className="rounded-2xl border border-surface-container-high bg-surface-container/60 divide-y divide-surface-container-high overflow-hidden">
+            {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
+            {transactions.map((t: any) => {
               const amount = toSafeNumber(
                 typeof t.amount === "object" && t.amount?.$numberDecimal
                   ? t.amount.$numberDecimal
                   : t.amount
               );
 
-              let sign = "-";
+              let sign = "−";
               let badge = t.type;
               let colorClass = "text-rose-500";
               let iconBg = "bg-rose-500/15 text-rose-500";
 
               if (t.type === "transfer") {
                 const isIncoming = (t.description || "").startsWith("Transfer from:");
-                sign = isIncoming ? "+" : "-";
+                sign = isIncoming ? "+" : "−";
                 badge = isIncoming ? "Transfer In" : "Transfer Out";
                 colorClass = "text-on-surface";
                 iconBg = "bg-surface-container-high text-on-surface-variant";
@@ -300,12 +292,12 @@ export default function AccountDetailClient({
                   colorClass = "text-indigo-400";
                   iconBg = "bg-indigo-500/15 text-indigo-400";
                 } else if (kind === "loss") {
-                  sign = "-";
+                  sign = "−";
                   badge = "Fee / Loss";
                   colorClass = "text-rose-500";
                   iconBg = "bg-rose-500/15 text-rose-500";
                 } else {
-                  sign = "-";
+                  sign = "−";
                   badge = "Withdrawal";
                   colorClass = "text-amber-500";
                   iconBg = "bg-amber-500/15 text-amber-500";
@@ -318,9 +310,9 @@ export default function AccountDetailClient({
               }
 
               return (
-                <div
+                <li
                   key={t._id}
-                  className="group flex items-center justify-between p-3.5 rounded-2xl bg-surface-container/60 hover:bg-surface-container-high/80 backdrop-blur-xl transition-all shadow-sm border border-transparent hover:border-surface-container-high"
+                  className="group flex items-center justify-between gap-3 px-3.5 py-3 sm:px-4 hover:bg-surface-container-high/50 transition-colors"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <div
@@ -337,39 +329,35 @@ export default function AccountDetailClient({
                       )}
                     </div>
                     <div className="flex flex-col min-w-0">
-                      <span className="text-xs font-semibold text-on-surface truncate">
+                      <span className="text-sm font-semibold text-on-surface truncate">
                         {t.description}
                       </span>
-                      <span className="text-[10px] font-medium text-on-surface-variant">
-                        {formatDate(new Date(t.date))}
+                      <span className="text-[11px] font-medium text-on-surface-variant flex items-center gap-1.5">
+                        <span className={`px-1.5 py-px rounded font-medium ${iconBg}`}>{badge}</span>
+                        <span>{formatDate(new Date(t.date))}</span>
                       </span>
                     </div>
                   </div>
-                  <div className="text-right flex-shrink-0 flex items-center gap-2 pl-2">
-                    <div className="flex flex-col items-end text-right">
-                      <span className={`text-sm font-bold ${colorClass}`}>
-                        {sign}
-                        {formatMoney(amount, t.currency || account.currency)}
-                      </span>
-                      <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${iconBg}`}>
-                        {badge}
-                      </span>
-                    </div>
+                  <div className="text-right flex-shrink-0 flex items-center gap-1.5 pl-2">
+                    <span className={`text-sm font-bold tabular-nums ${colorClass}`}>
+                      {sign}
+                      {formatMoney(amount, t.currency || account.currency)}
+                    </span>
                     <button
                       type="button"
                       onClick={(e) => handleDeleteTransaction(t._id, e)}
-                      aria-label="Delete transaction"
-                      className="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-error hover:bg-error/10 transition-colors opacity-80 sm:opacity-0 sm:group-hover:opacity-100"
+                      aria-label={`Delete ${t.description}`}
+                      className="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-error hover:bg-error/10 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
-                </div>
+                </li>
               );
-            })
-          )}
-        </div>
-      </div>
+            })}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }

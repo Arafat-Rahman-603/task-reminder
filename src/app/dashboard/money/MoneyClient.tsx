@@ -3,6 +3,8 @@
 import { useState, useTransition, useMemo, useRef, useId } from "react";
 import {
   ArrowRight,
+  ArrowUpRight,
+  ArrowDownRight,
   Receipt,
   PlusCircle,
   Building2,
@@ -19,8 +21,13 @@ import {
   RefreshCw,
   Check,
   X,
+  CreditCard,
+  Smartphone,
+  PiggyBank,
+  Landmark,
+  Sparkles,
+  type LucideIcon,
 } from "lucide-react";
-import { formatDate } from "@/lib/utils";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { deleteAccount } from "@/actions/account.actions";
@@ -40,10 +47,12 @@ import {
   formatMoney,
   getCurrencySymbol,
   toSafeNumber,
+  type AccountBarPoint,
   type AnalyticsAccount,
   type AnalyticsInvestment,
   type AnalyticsInvestmentTx,
   type AnalyticsTransaction,
+  type MonthlyCashflowPoint,
 } from "@/lib/money-analytics";
 import {
   AccountsOverviewChart,
@@ -57,6 +66,24 @@ export type MoneyAny = any;
 type MoneyTab = "overview" | "accounts" | "investments" | "transactions";
 type TxScopeFilter = "all" | "cashflow" | "investments" | "transfers";
 
+const ACCOUNT_ICONS: Record<string, LucideIcon> = {
+  cash: Wallet,
+  checking: Landmark,
+  savings: PiggyBank,
+  mobile: Smartphone,
+  credit: CreditCard,
+  investment: Briefcase,
+};
+
+const ACCOUNT_TYPE_LABEL: Record<string, string> = {
+  cash: "Cash",
+  checking: "Checking",
+  savings: "Savings",
+  mobile: "Mobile Banking",
+  credit: "Credit Card",
+  investment: "Investment",
+};
+
 function getTxPresentation(t: MoneyAny, accounts: AnalyticsAccount[]) {
   const accountType =
     t.accountId?.type ||
@@ -66,83 +93,169 @@ function getTxPresentation(t: MoneyAny, accounts: AnalyticsAccount[]) {
   if (t.type === "transfer") {
     const isIncoming = (t.description || "").startsWith("Transfer from:");
     return {
-      isPositive: isIncoming,
-      isNeutral: true,
-      badge: "Transfer",
-      sign: isIncoming ? "+" : "-",
+      badge: isIncoming ? "Transfer In" : "Transfer Out",
+      sign: isIncoming ? "+" : "−",
       amountClass: "text-on-surface",
-      badgeClass: "bg-surface-container-high text-on-surface-variant",
-      icon: "transfer" as const,
+      tone: "bg-surface-container-high text-on-surface-variant",
+      Icon: ArrowLeftRight,
     };
   }
 
   if (accountType === "investment") {
-    const invKind = classifyInvestmentTxKind(t as AnalyticsTransaction);
-    if (invKind === "return") {
-      return {
-        isPositive: true,
-        isNeutral: false,
-        badge: "Return / Profit",
-        sign: "+",
-        amountClass: "text-emerald-500",
-        badgeClass: "bg-emerald-500/15 text-emerald-500",
-        icon: "up" as const,
-      };
-    }
-    if (invKind === "deposit") {
-      return {
-        isPositive: true,
-        isNeutral: false,
-        badge: "Capital Invested",
-        sign: "+",
-        amountClass: "text-indigo-400",
-        badgeClass: "bg-indigo-500/15 text-indigo-400",
-        icon: "invest" as const,
-      };
-    }
-    if (invKind === "loss") {
-      return {
-        isPositive: false,
-        isNeutral: false,
-        badge: "Fee / Loss",
-        sign: "-",
-        amountClass: "text-rose-500",
-        badgeClass: "bg-rose-500/15 text-rose-500",
-        icon: "down" as const,
-      };
-    }
-    return {
-      isPositive: false,
-      isNeutral: false,
-      badge: "Withdrawal",
-      sign: "-",
-      amountClass: "text-amber-500",
-      badgeClass: "bg-amber-500/15 text-amber-500",
-      icon: "down" as const,
-    };
+    const kind = classifyInvestmentTxKind(t as AnalyticsTransaction);
+    if (kind === "return")
+      return { badge: "Return", sign: "+", amountClass: "text-emerald-500", tone: "bg-emerald-500/15 text-emerald-500", Icon: TrendingUp };
+    if (kind === "deposit")
+      return { badge: "Invested", sign: "+", amountClass: "text-indigo-400", tone: "bg-indigo-500/15 text-indigo-400", Icon: Briefcase };
+    if (kind === "loss")
+      return { badge: "Fee / Loss", sign: "−", amountClass: "text-rose-500", tone: "bg-rose-500/15 text-rose-500", Icon: TrendingDown };
+    return { badge: "Withdrawal", sign: "−", amountClass: "text-amber-500", tone: "bg-amber-500/15 text-amber-500", Icon: ArrowDownRight };
   }
 
-  if (t.type === "income") {
-    return {
-      isPositive: true,
-      isNeutral: false,
-      badge: "Income",
-      sign: "+",
-      amountClass: "text-emerald-500",
-      badgeClass: "bg-emerald-500/15 text-emerald-500",
-      icon: "up" as const,
-    };
-  }
+  if (t.type === "income")
+    return { badge: "Income", sign: "+", amountClass: "text-emerald-500", tone: "bg-emerald-500/15 text-emerald-500", Icon: ArrowUpRight };
 
-  return {
-    isPositive: false,
-    isNeutral: false,
-    badge: "Expense",
-    sign: "-",
-    amountClass: "text-rose-500",
-    badgeClass: "bg-rose-500/15 text-rose-500",
-    icon: "down" as const,
-  };
+  return { badge: "Expense", sign: "−", amountClass: "text-rose-500", tone: "bg-rose-500/15 text-rose-500", Icon: ArrowDownRight };
+}
+
+function dayLabel(dateStr: string): string {
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return "Unknown date";
+  const today = new Date();
+  const startOf = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diffDays = Math.round((startOf(today) - startOf(d)) / 86_400_000);
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  return d.toLocaleDateString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: d.getFullYear() === today.getFullYear() ? undefined : "numeric",
+  });
+}
+
+/** Tiny decorative sparkline of monthly net cashflow (data also shown in charts/tables). */
+function NetSparkline({ series }: { series: MonthlyCashflowPoint[] }) {
+  const gradId = useId();
+  if (series.length < 2) return null;
+  const values = series.map((s) => s.net);
+  const min = Math.min(...values, 0);
+  const max = Math.max(...values, 0);
+  const range = Math.max(1, max - min);
+  const w = 160;
+  const h = 48;
+  const pts = values.map((v, i) => {
+    const x = (i / (values.length - 1)) * w;
+    const y = h - 4 - ((v - min) / range) * (h - 8);
+    return [x, y] as const;
+  });
+  const line = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+  const area = `${line} L${w} ${h} L0 ${h} Z`;
+  const last = pts[pts.length - 1];
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-12" aria-hidden="true" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="var(--stitch-primary)" stopOpacity="0.35" />
+          <stop offset="100%" stopColor="var(--stitch-primary)" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={area} fill={`url(#${gradId})`} />
+      <path
+        d={line}
+        pathLength={1}
+        fill="none"
+        stroke="var(--stitch-primary)"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        vectorEffect="non-scaling-stroke"
+        className="money-line-draw"
+      />
+      <circle cx={last[0]} cy={last[1]} r="3" fill="var(--stitch-primary)" />
+    </svg>
+  );
+}
+
+function AccountCard({
+  acc,
+  index,
+  onDelete,
+}: {
+  acc: AccountBarPoint;
+  index: number;
+  onDelete: (id: string, e: React.MouseEvent) => void;
+}) {
+  const Icon = ACCOUNT_ICONS[acc.type] || Wallet;
+  const isInv = acc.bucket === "investment";
+  const isCredit = acc.bucket === "credit";
+  const accent = isInv ? "bg-indigo-500" : isCredit ? "bg-amber-500" : "bg-emerald-500";
+  const tone = isInv
+    ? "bg-indigo-500/15 text-indigo-400"
+    : isCredit
+    ? "bg-amber-500/15 text-amber-500"
+    : "bg-emerald-500/15 text-emerald-500";
+
+  return (
+    <article
+      style={{ "--i": index } as React.CSSProperties}
+      className="money-rise money-lift group relative @container overflow-hidden rounded-2xl border border-surface-container-high bg-surface-container/70 p-4 hover:border-stitch-primary/40 has-[a:focus-visible]:outline-2 has-[a:focus-visible]:outline-stitch-primary has-[a:focus-visible]:outline-offset-2"
+    >
+      <span className={`absolute inset-x-0 top-0 h-0.5 ${accent} opacity-70`} aria-hidden="true" />
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className={`grid place-items-center w-10 h-10 rounded-xl shrink-0 ${tone}`}>
+            <Icon className="w-5 h-5" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="text-sm font-bold text-on-surface truncate">
+              <Link
+                href={`/dashboard/money/accounts/${acc.id}`}
+                className="outline-none after:absolute after:inset-0 after:content-['']"
+              >
+                {acc.name}
+              </Link>
+            </h3>
+            <p className="text-[11px] text-on-surface-variant">
+              {ACCOUNT_TYPE_LABEL[acc.type] || acc.type} · {acc.currency}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={(e) => onDelete(acc.id, e)}
+          aria-label={`Delete ${acc.name}`}
+          className="relative z-10 grid place-items-center w-8 h-8 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+        >
+          <Trash2 className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="mt-4 flex flex-col @[15rem]:flex-row @[15rem]:items-end @[15rem]:justify-between gap-2">
+        <p
+          className={`text-xl font-extrabold tracking-tight tabular-nums ${
+            acc.balance < 0 ? "text-rose-500" : "text-on-surface"
+          }`}
+        >
+          {formatMoney(acc.balance, acc.currency)}
+        </p>
+        <span className="text-[11px] font-medium text-stitch-primary inline-flex items-center gap-1">
+          {isInv ? "Performance" : "Graph & ledger"}
+          <ArrowRight className="w-3 h-3" aria-hidden="true" />
+        </span>
+      </div>
+
+      <div className="mt-3 space-y-1">
+        <div className="h-1.5 w-full rounded-full bg-surface-container-high overflow-hidden">
+          <div
+            className={`money-bar-grow h-full rounded-full ${accent}`}
+            style={{ width: `${Math.min(100, Math.max(3, acc.sharePercent))}%`, "--i": index } as React.CSSProperties}
+          />
+        </div>
+        <p className="text-[10px] text-on-surface-variant">{acc.sharePercent}% of total wealth</p>
+      </div>
+    </article>
+  );
 }
 
 export default function MoneyClient({
@@ -181,7 +294,7 @@ export default function MoneyClient({
   const [holdingSourceAcc, setHoldingSourceAcc] = useState("");
   const [holdingError, setHoldingError] = useState("");
 
-  // Inline Update Price or Quick Activity on a holding
+  // Inline price / activity editors
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [editingPriceValue, setEditingPriceValue] = useState("");
   const [activityHoldingId, setActivityHoldingId] = useState<string | null>(null);
@@ -203,16 +316,16 @@ export default function MoneyClient({
     [accounts, transactions, investments, investmentTxs]
   );
 
+  const cur = metrics.primaryCurrency;
+  const thisMonth = metrics.monthlyCashflow[metrics.monthlyCashflow.length - 1];
+
   const openReceiptPreview = (t: MoneyAny, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const firstAtt = t.attachments && t.attachments.length > 0 ? t.attachments[0] : null;
     const publicId = t.receiptPublicId || firstAtt?.publicId;
     const fallbackUrl = t.receiptUrl || firstAtt?.url || "";
-    const resType = normalizeAssetResourceType(
-      firstAtt?.resourceType,
-      firstAtt?.originalFilename || fallbackUrl
-    );
+    const resType = normalizeAssetResourceType(firstAtt?.resourceType, firstAtt?.originalFilename || fallbackUrl);
     const url = buildAssetProxyUrl(publicId, fallbackUrl, {
       resourceType: resType,
       filename: firstAtt?.originalFilename || fallbackUrl,
@@ -244,43 +357,33 @@ export default function MoneyClient({
       type: "select",
       options: accounts.map((acc: MoneyAny) => ({ value: acc._id, label: acc.name })),
     },
-    {
-      id: "date",
-      label: "Custom Date Range",
-      type: "date-range",
-    },
+    { id: "date", label: "Custom Date Range", type: "date-range" },
   ];
 
   const handleDeleteAccount = (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     if (!confirm("Delete this account?")) return;
-
     setAccounts((prev) => prev.filter((a) => a._id !== id));
     startTransition(async () => {
       const res = await deleteAccount(id);
       if (!res.success) {
         alert(res.error);
         setAccounts(initialAccounts);
-      } else {
-        router.refresh();
-      }
+      } else router.refresh();
     });
   };
 
   const handleDeleteTransaction = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!confirm("Delete this transaction?")) return;
-
     setTransactions((prev) => prev.filter((t) => t._id !== id));
     startTransition(async () => {
       const res = await deleteTransaction(id);
       if (!res.success) {
         alert(res.error);
         setTransactions(initialTransactions);
-      } else {
-        router.refresh();
-      }
+      } else router.refresh();
     });
   };
 
@@ -290,12 +393,10 @@ export default function MoneyClient({
     const qty = parseFloat(holdingQty);
     const avgCost = parseFloat(holdingAvgCost);
     const curPrice = holdingCurPrice.trim() ? parseFloat(holdingCurPrice) : avgCost;
-
     if (!holdingName.trim() || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(avgCost) || avgCost < 0) {
-      setHoldingError("Enter a valid asset name, quantity, and cost.");
+      setHoldingError("Enter a valid asset name, quantity, and buy price.");
       return;
     }
-
     startTransition(async () => {
       const res = await createInvestment({
         assetName: holdingName.trim(),
@@ -310,9 +411,7 @@ export default function MoneyClient({
         setHoldingError(res.error || "Failed to add holding");
         return;
       }
-      if (res.investment) {
-        setInvestments((prev) => [res.investment as AnalyticsInvestment, ...prev]);
-      }
+      if (res.investment) setInvestments((prev) => [res.investment as AnalyticsInvestment, ...prev]);
       setHoldingName("");
       setHoldingQty("1");
       setHoldingAvgCost("");
@@ -326,18 +425,13 @@ export default function MoneyClient({
   const handleSavePrice = (investmentId: string) => {
     const val = parseFloat(editingPriceValue);
     if (!Number.isFinite(val) || val < 0) return;
-
     startTransition(async () => {
       const res = await updateInvestmentPrice({ investmentId, currentPrice: val });
       if (res.success && res.investment) {
-        setInvestments((prev) =>
-          prev.map((inv) => (inv._id === investmentId ? (res.investment as AnalyticsInvestment) : inv))
-        );
+        setInvestments((prev) => prev.map((inv) => (inv._id === investmentId ? (res.investment as AnalyticsInvestment) : inv)));
         setEditingPriceId(null);
         router.refresh();
-      } else if (res.error) {
-        alert(res.error);
-      }
+      } else if (res.error) alert(res.error);
     });
   };
 
@@ -355,16 +449,12 @@ export default function MoneyClient({
         notes: activityNotes.trim() || undefined,
       });
       if (res.success && res.investment) {
-        setInvestments((prev) =>
-          prev.map((inv) => (inv._id === investmentId ? (res.investment as AnalyticsInvestment) : inv))
-        );
+        setInvestments((prev) => prev.map((inv) => (inv._id === investmentId ? (res.investment as AnalyticsInvestment) : inv)));
         setActivityHoldingId(null);
         setActivityPrice("");
         setActivityNotes("");
         router.refresh();
-      } else if (res.error) {
-        alert(res.error);
-      }
+      } else if (res.error) alert(res.error);
     });
   };
 
@@ -376,34 +466,20 @@ export default function MoneyClient({
       if (!res.success) {
         alert(res.error || "Failed to delete holding");
         setInvestments(initialInvestments);
-      } else {
-        router.refresh();
-      }
+      } else router.refresh();
     });
   };
 
   const filteredTransactions = useMemo(() => {
-    const accountTypeMap = new Map<string, string>(
-      accounts.map((a: AnalyticsAccount) => [a._id, a.type])
-    );
-
+    const accountTypeMap = new Map<string, string>(accounts.map((a: AnalyticsAccount) => [a._id, a.type]));
     return transactions.filter((t: MoneyAny) => {
       const accId = typeof t.accountId === "string" ? t.accountId : t.accountId?._id;
       const accType = t.accountId?.type || accountTypeMap.get(accId) || "cash";
-
-      if (txScopeFilter === "cashflow" && (accType === "investment" || t.type === "transfer")) {
-        return false;
-      }
-      if (txScopeFilter === "investments" && accType !== "investment") {
-        return false;
-      }
-      if (txScopeFilter === "transfers" && t.type !== "transfer") {
-        return false;
-      }
-
+      if (txScopeFilter === "cashflow" && (accType === "investment" || t.type === "transfer")) return false;
+      if (txScopeFilter === "investments" && accType !== "investment") return false;
+      if (txScopeFilter === "transfers" && t.type !== "transfer") return false;
       if (filters.type && t.type !== filters.type) return false;
       if (filters.accountId && accId !== filters.accountId) return false;
-
       if (t.date && (filters.date_start || filters.date_end)) {
         const date = new Date(t.date);
         if (filters.date_start) {
@@ -421,19 +497,22 @@ export default function MoneyClient({
     });
   }, [transactions, accounts, txScopeFilter, filters]);
 
-  const tabItems: Array<{
-    key: MoneyTab;
-    label: string;
-    icon: typeof Wallet;
-  }> = [
-    { key: "overview", label: "Overview", icon: Wallet },
-    { key: "accounts", label: `Accounts (${accounts.length})`, icon: Building2 },
-    {
-      key: "investments",
-      label: `Investments (${metrics.investmentAccounts.length + investments.length})`,
-      icon: Briefcase,
-    },
-    { key: "transactions", label: `Transactions (${transactions.length})`, icon: LayoutList },
+  const groupedTransactions = useMemo(() => {
+    const groups: Array<{ label: string; items: MoneyAny[] }> = [];
+    for (const t of filteredTransactions) {
+      const label = dayLabel(t.date);
+      const last = groups[groups.length - 1];
+      if (last && last.label === label) last.items.push(t);
+      else groups.push({ label, items: [t] });
+    }
+    return groups;
+  }, [filteredTransactions]);
+
+  const tabItems: Array<{ key: MoneyTab; label: string; count?: number; icon: LucideIcon }> = [
+    { key: "overview", label: "Overview", icon: Sparkles },
+    { key: "accounts", label: "Accounts", count: accounts.length, icon: Building2 },
+    { key: "investments", label: "Investments", count: metrics.investmentAccounts.length + investments.length, icon: Briefcase },
+    { key: "transactions", label: "Activity", count: transactions.length, icon: LayoutList },
   ];
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
@@ -442,68 +521,50 @@ export default function MoneyClient({
     else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabItems.length) % tabItems.length;
     else if (e.key === "Home") nextIdx = 0;
     else if (e.key === "End") nextIdx = tabItems.length - 1;
-
     if (nextIdx !== null) {
       e.preventDefault();
-      const target = tabItems[nextIdx];
-      setActiveTab(target.key);
-      tabButtonRefs.current[nextIdx]?.focus();
+      setActiveTab(tabItems[nextIdx].key);
+      const btn = tabButtonRefs.current[nextIdx];
+      btn?.focus();
+      btn?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   };
 
   const renderTxRow = (t: MoneyAny) => {
     const pres = getTxPresentation(t, accounts as AnalyticsAccount[]);
-    const amount = toSafeNumber(
-      typeof t.amount === "object" && t.amount?.$numberDecimal
-        ? t.amount.$numberDecimal
-        : t.amount
-    );
-    const currency = t.currency || t.accountId?.currency || metrics.primaryCurrency;
+    const amount = toSafeNumber(typeof t.amount === "object" && t.amount?.$numberDecimal ? t.amount.$numberDecimal : t.amount);
+    const currency = t.currency || t.accountId?.currency || cur;
+    const hasReceipt = t.receiptUrl || (t.attachments && t.attachments.length > 0);
+    const Icon = pres.Icon;
 
     return (
-      <div
+      <li
         key={t._id}
-        className="group flex items-center justify-between p-3.5 rounded-2xl bg-surface-container/60 hover:bg-surface-container-high/80 backdrop-blur-xl transition-all shadow-sm border border-transparent hover:border-surface-container-high"
+        className="group flex items-center justify-between gap-3 px-3 py-3 sm:px-4 hover:bg-surface-container-high/50 transition-colors"
       >
         <div className="flex items-center gap-3 min-w-0">
-          <div
-            className={`w-10 h-10 rounded-xl flex-shrink-0 flex items-center justify-center ${pres.badgeClass}`}
-          >
-            {pres.icon === "transfer" ? (
-              <ArrowLeftRight className="w-[18px] h-[18px]" />
-            ) : pres.icon === "invest" ? (
-              <Briefcase className="w-[18px] h-[18px]" />
-            ) : pres.icon === "up" ? (
-              <TrendingUp className="w-[18px] h-[18px]" />
-            ) : (
-              <TrendingDown className="w-[18px] h-[18px]" />
-            )}
-          </div>
-          <div className="flex flex-col min-w-0">
-            <span className="text-xs font-semibold text-on-surface truncate">{t.description}</span>
-            <span className="text-[10px] font-medium text-on-surface-variant flex items-center gap-1.5 flex-wrap">
-              <span>{t.accountId?.name || "Account"}</span>
-              <span>·</span>
-              <span>{formatDate(new Date(t.date))}</span>
-            </span>
+          <span className={`grid place-items-center w-10 h-10 rounded-xl shrink-0 ${pres.tone}`}>
+            <Icon className="w-[18px] h-[18px]" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-on-surface truncate">{t.description}</p>
+            <p className="text-[11px] text-on-surface-variant truncate flex items-center gap-1.5">
+              <span className={`px-1.5 py-px rounded font-medium ${pres.tone}`}>{pres.badge}</span>
+              <span className="truncate">{t.accountId?.name || "Account"}</span>
+            </p>
           </div>
         </div>
-        <div className="text-right flex-shrink-0 flex items-center gap-2 pl-2">
-          <div className="flex flex-col items-end text-right">
-            <span className={`text-sm font-bold ${pres.amountClass}`}>
-              {pres.sign}
-              {formatMoney(amount, currency)}
-            </span>
-            <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${pres.badgeClass}`}>
-              {pres.badge}
-            </span>
-          </div>
-          {(t.receiptUrl || (t.attachments && t.attachments.length > 0)) && (
+        <div className="flex items-center gap-1 shrink-0">
+          <span className={`text-sm font-bold tabular-nums ${pres.amountClass}`}>
+            {pres.sign}
+            {formatMoney(amount, currency)}
+          </span>
+          {hasReceipt && (
             <button
               type="button"
               onClick={(e) => openReceiptPreview(t, e)}
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-stitch-primary hover:bg-primary/10 transition-colors opacity-80 sm:opacity-0 sm:group-hover:opacity-100"
-              title="View Attachment"
+              aria-label={`View attachment for ${t.description}`}
+              className="grid place-items-center w-8 h-8 rounded-lg text-stitch-primary hover:bg-primary/10"
             >
               <ImageIcon className="w-4 h-4" />
             </button>
@@ -511,135 +572,228 @@ export default function MoneyClient({
           <button
             type="button"
             onClick={(e) => handleDeleteTransaction(t._id, e)}
-            aria-label="Delete transaction"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-error hover:bg-error/10 transition-colors opacity-80 sm:opacity-0 sm:group-hover:opacity-100"
+            aria-label={`Delete ${t.description}`}
+            className="grid place-items-center w-8 h-8 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
           >
             <Trash2 className="w-4 h-4" />
           </button>
         </div>
-      </div>
+      </li>
     );
   };
 
+  const renderGroupedList = (groups: Array<{ label: string; items: MoneyAny[] }>) => (
+    <div className="space-y-4">
+      {groups.map((g) => (
+        <section key={g.label} aria-label={g.label} className="space-y-1.5">
+          <h3 className="px-1 text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
+            {g.label}
+          </h3>
+          <ul className="rounded-2xl border border-surface-container-high bg-surface-container/60 divide-y divide-surface-container-high overflow-hidden">
+            {g.items.map(renderTxRow)}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+
+  const emptyState = (title: string, cta: string, href: string) => (
+    <div className="py-12 text-center rounded-2xl border border-dashed border-surface-container-high bg-surface-container/40">
+      <span className="mx-auto mb-3 grid place-items-center w-12 h-12 rounded-2xl bg-stitch-primary/10 text-stitch-primary">
+        <Receipt className="w-6 h-6" aria-hidden="true" />
+      </span>
+      <p className="text-sm font-medium text-on-surface">{title}</p>
+      <Link href={href} className="mt-1 inline-block text-xs font-semibold text-stitch-primary hover:underline">
+        {cta}
+      </Link>
+    </div>
+  );
+
+  const allocLiquid = Math.max(0, metrics.wealthSplit.liquidPercent);
+  const allocInv = Math.max(0, metrics.wealthSplit.investmentPercent);
+
+  const quickActions: Array<{ label: string; icon: LucideIcon; href?: string; onClick?: () => void; primary?: boolean }> = [
+    { label: "New entry", icon: PlusCircle, href: "/dashboard/money/transactions/new", primary: true },
+    { label: "Add account", icon: Building2, href: "/dashboard/money/accounts/new" },
+    {
+      label: "Add holding",
+      icon: Briefcase,
+      onClick: () => {
+        setActiveTab("investments");
+        setShowAddHolding(true);
+      },
+    },
+    { label: "Reminders", icon: CalendarClock, href: "/dashboard/money/reminders" },
+  ];
+
+  const inputCls =
+    "h-11 w-full px-3 rounded-xl bg-surface-container-high text-on-surface text-sm border border-transparent focus:border-stitch-primary focus:outline-none";
+
   return (
-    <div
-      className={`flex flex-col w-full space-y-5 pb-8 text-on-surface ${
-        pending ? "opacity-80" : ""
-      }`}
-    >
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div className="flex flex-col">
-          <span className="text-xs font-semibold uppercase tracking-wider text-stitch-primary">
-            Finance &amp; Wealth
-          </span>
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-on-surface">
-            Money &amp; Investments
-          </h1>
+    <div className={`flex flex-col w-full gap-5 sm:gap-6 pb-10 text-on-surface ${pending ? "opacity-80" : ""}`}>
+      {/* ───────── Header ───────── */}
+      <header className="flex flex-wrap items-end justify-between gap-3 pt-1">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-stitch-primary">Finance &amp; Wealth</p>
+          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-on-surface">Money &amp; Investments</h1>
         </div>
-        <div className="flex items-center gap-2">
-          <FilterSystem
-            filters={MONEY_FILTERS}
-            appliedState={filters}
-            onApply={(newFilters) => setFilters(newFilters)}
-          />
-          <Link
-            href="/dashboard/money/transactions/new"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-stitch-primary text-on-primary font-semibold text-xs shadow-md hover:opacity-90 transition-all active:scale-95"
-          >
-            <PlusCircle className="w-4 h-4" />
-            <span>New Entry</span>
-          </Link>
-        </div>
-      </div>
+        <FilterSystem filters={MONEY_FILTERS} appliedState={filters} onApply={(f) => setFilters(f)} />
+      </header>
 
-      {/* 4 Clear KPI Cards: Net Worth | Liquid Cash | Investments | Cashflow */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-2xl bg-surface-container/75 border border-surface-container-high p-4 shadow-md space-y-1">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-stitch-primary" />
-            Net Worth
-          </span>
-          <p className="text-2xl font-extrabold text-on-surface">
-            {formatMoney(metrics.netWorth, metrics.primaryCurrency)}
-          </p>
-          <p className="text-[11px] text-on-surface-variant">
-            Across {accounts.length} account{accounts.length !== 1 ? "s" : ""} &amp;{" "}
-            {investments.length} holding{investments.length !== 1 ? "s" : ""}
-          </p>
-        </div>
-
-        <div className="rounded-2xl bg-surface-container/75 border border-surface-container-high p-4 shadow-md space-y-1">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
-            <Wallet className="w-3.5 h-3.5 text-emerald-500" />
-            Liquid Cash
-          </span>
-          <p className="text-2xl font-extrabold text-emerald-500">
-            {formatMoney(metrics.liquidCashTotal, metrics.primaryCurrency)}
-          </p>
-          <p className="text-[11px] text-on-surface-variant">
-            Cash, Bank, Mobile &amp; Credit ({metrics.liquidAccounts.length + metrics.creditAccounts.length})
-          </p>
-        </div>
-
-        <div className="rounded-2xl bg-surface-container/75 border border-surface-container-high p-4 shadow-md space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-medium uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
-              <Briefcase className="w-3.5 h-3.5 text-indigo-400" />
-              Investments
-            </span>
-            <span
-              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                metrics.investmentRoiPercent >= 0
-                  ? "bg-emerald-500/15 text-emerald-500"
-                  : "bg-rose-500/15 text-rose-500"
-              }`}
-            >
-              {metrics.investmentRoiPercent >= 0 ? "+" : ""}
-              {metrics.investmentRoiPercent}% ROI
-            </span>
-          </div>
-          <p className="text-2xl font-extrabold text-indigo-400">
-            {formatMoney(metrics.totalPortfolioValue, metrics.primaryCurrency)}
-          </p>
-          <p className="text-[11px] text-on-surface-variant">
-            Returns: {formatMoney(metrics.totalInvestmentNetReturn, metrics.primaryCurrency)}
-          </p>
-        </div>
-
-        <div className="rounded-2xl bg-surface-container/75 border border-surface-container-high p-4 shadow-md space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">
-              Liquid Cashflow
-            </span>
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant">
-              Excl. Investments
-            </span>
-          </div>
-          <p
-            className={`text-2xl font-extrabold ${
-              metrics.netCashflow >= 0 ? "text-emerald-500" : "text-rose-500"
-            }`}
-          >
-            {metrics.netCashflow >= 0 ? "+" : ""}
-            {formatMoney(metrics.netCashflow, metrics.primaryCurrency)}
-          </p>
-          <p className="text-[11px] text-on-surface-variant truncate">
-            In +{formatMoney(metrics.liquidIncome, metrics.primaryCurrency)} · Out -
-            {formatMoney(metrics.liquidExpense, metrics.primaryCurrency)}
-          </p>
-        </div>
-      </div>
-
-      {/* Accessible Single-Row Tablist */}
-      <div
-        role="tablist"
-        aria-label="Money and Investments views"
-        className="flex items-center gap-1 overflow-x-auto border-b border-surface-container-high pb-0.5 no-scrollbar"
+      {/* ───────── Hero: Wealth command center ───────── */}
+      <section
+        aria-labelledby={`${tabsId}-networth`}
+        className="money-rise money-mesh relative overflow-hidden rounded-3xl border border-surface-container-high p-5 sm:p-7 shadow-xl"
       >
-        {tabItems.map(({ key, label, icon: Icon }, idx) => {
-          const selected = activeTab === key;
+        <div className="money-grain pointer-events-none absolute inset-0" aria-hidden="true" />
+        <div className="relative grid gap-6 lg:grid-cols-[1.4fr_1fr] lg:items-end">
+          <div className="space-y-4 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-surface-container/80 border border-surface-container-high px-2.5 py-1 text-[11px] font-semibold text-on-surface-variant">
+                <span className="w-1.5 h-1.5 rounded-full bg-stitch-primary" aria-hidden="true" />
+                {accounts.length} account{accounts.length !== 1 ? "s" : ""} · {investments.length} holding
+                {investments.length !== 1 ? "s" : ""}
+              </span>
+              {thisMonth && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                    thisMonth.net >= 0 ? "bg-emerald-500/15 text-emerald-500" : "bg-rose-500/15 text-rose-500"
+                  }`}
+                >
+                  {thisMonth.net >= 0 ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                  {thisMonth.net >= 0 ? "+" : ""}
+                  {formatMoney(thisMonth.net, cur)} this month
+                </span>
+              )}
+            </div>
+
+            <div>
+              <h2 id={`${tabsId}-networth`} className="text-xs font-medium uppercase tracking-wider text-on-surface-variant">
+                Total net worth
+              </h2>
+              <p className="mt-1 font-extrabold tracking-tight tabular-nums text-on-surface text-[clamp(2.1rem,7vw,3.5rem)] leading-none break-all">
+                {formatMoney(metrics.netWorth, cur)}
+              </p>
+            </div>
+
+            {/* Allocation bar */}
+            <div className="space-y-2 max-w-xl">
+              <div
+                className="flex h-3 w-full overflow-hidden rounded-full bg-surface-container-high"
+                role="img"
+                aria-label={`Wealth allocation: ${allocLiquid}% liquid cash, ${allocInv}% investments`}
+              >
+                <span className="money-bar-grow h-full bg-emerald-500" style={{ width: `${allocLiquid}%` }} />
+                <span
+                  className="money-bar-grow h-full bg-indigo-500"
+                  style={{ width: `${allocInv}%`, "--i": 2 } as React.CSSProperties}
+                />
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-on-surface-variant">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500" aria-hidden="true" />
+                  Liquid {allocLiquid}%
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-indigo-500" aria-hidden="true" />
+                  Investments {allocInv}%
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Right: trend + quick actions */}
+          <div className="space-y-4">
+            {metrics.monthlyCashflow.length > 1 && (
+              <div className="rounded-2xl border border-surface-container-high bg-surface-container/70 backdrop-blur p-3.5">
+                <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
+                  <span className="font-semibold">6-month net cashflow</span>
+                  <span>Savings rate {metrics.savingsRatePercent}%</span>
+                </div>
+                <NetSparkline series={metrics.monthlyCashflow} />
+              </div>
+            )}
+            <nav aria-label="Quick money actions" className="grid grid-cols-2 gap-2">
+              {quickActions.map((a) => {
+                const Icon = a.icon;
+                const cls = `inline-flex items-center justify-center gap-2 min-h-11 rounded-xl px-3 text-xs font-semibold transition-colors ${
+                  a.primary
+                    ? "bg-stitch-primary text-on-primary hover:brightness-110 shadow-lg shadow-stitch-primary/20"
+                    : "bg-surface-container/80 border border-surface-container-high text-on-surface hover:bg-surface-container-high"
+                }`;
+                return a.href ? (
+                  <Link key={a.label} href={a.href} className={cls}>
+                    <Icon className="w-4 h-4" aria-hidden="true" />
+                    {a.label}
+                  </Link>
+                ) : (
+                  <button key={a.label} type="button" onClick={a.onClick} className={cls}>
+                    <Icon className="w-4 h-4" aria-hidden="true" />
+                    {a.label}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        </div>
+      </section>
+
+      {/* ───────── KPI bento ───────── */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {[
+          {
+            label: "Liquid cash",
+            value: formatMoney(metrics.liquidCashTotal, cur),
+            sub: `Cash, bank, mobile & credit · ${metrics.liquidAccounts.length + metrics.creditAccounts.length} accounts`,
+            icon: Wallet,
+            tone: "bg-emerald-500/15 text-emerald-500",
+            valueCls: "text-on-surface",
+          },
+          {
+            label: "Investment portfolio",
+            value: formatMoney(metrics.totalPortfolioValue, cur),
+            sub: `${metrics.investmentRoiPercent >= 0 ? "+" : ""}${metrics.investmentRoiPercent}% ROI · return ${formatMoney(metrics.totalInvestmentNetReturn, cur)}`,
+            icon: Briefcase,
+            tone: "bg-indigo-500/15 text-indigo-400",
+            valueCls: "text-on-surface",
+          },
+          {
+            label: "Liquid cashflow",
+            value: `${metrics.netCashflow >= 0 ? "+" : ""}${formatMoney(metrics.netCashflow, cur)}`,
+            sub: `In ${formatMoney(metrics.liquidIncome, cur)} · Out ${formatMoney(metrics.liquidExpense, cur)} · excl. investments`,
+            icon: metrics.netCashflow >= 0 ? TrendingUp : TrendingDown,
+            tone: metrics.netCashflow >= 0 ? "bg-emerald-500/15 text-emerald-500" : "bg-rose-500/15 text-rose-500",
+            valueCls: metrics.netCashflow >= 0 ? "text-emerald-500" : "text-rose-500",
+          },
+        ].map((k, i) => {
+          const Icon = k.icon;
           return (
+            <article
+              key={k.label}
+              style={{ "--i": i + 1 } as React.CSSProperties}
+              className="money-rise rounded-2xl border border-surface-container-high bg-surface-container/70 p-4 flex items-start gap-3"
+            >
+              <span className={`grid place-items-center w-10 h-10 rounded-xl shrink-0 ${k.tone}`}>
+                <Icon className="w-5 h-5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">{k.label}</h2>
+                <p className={`text-xl font-extrabold tracking-tight tabular-nums truncate ${k.valueCls}`}>{k.value}</p>
+                <p className="text-[11px] text-on-surface-variant leading-snug">{k.sub}</p>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+
+      {/* ───────── Sticky tablist ───────── */}
+      <div className="sticky top-0 z-20 -mx-1 px-1 py-1.5 bg-stitch-background/80 backdrop-blur-xl">
+        <div
+          role="tablist"
+          aria-label="Money and Investments views"
+          className="flex gap-1 overflow-x-auto no-scrollbar rounded-2xl border border-surface-container-high bg-surface-container/70 p-1 scroll-px-2"
+        >
+          {tabItems.map(({ key, label, count, icon: Icon }, idx) => (
             <button
               key={key}
               id={`${tabsId}-tab-${key}`}
@@ -648,384 +802,176 @@ export default function MoneyClient({
               }}
               type="button"
               role="tab"
-              aria-selected={selected}
+              aria-selected={activeTab === key}
+              tabIndex={activeTab === key ? 0 : -1}
               onClick={() => setActiveTab(key)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
-              className="relative flex-none whitespace-nowrap inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-on-surface-variant hover:text-on-surface aria-selected:text-stitch-primary aria-selected:after:content-[''] aria-selected:after:absolute aria-selected:after:inset-x-0 aria-selected:after:bottom-0 aria-selected:after:border-b-2 aria-selected:after:border-stitch-primary focus-visible:outline-2 focus-visible:outline-stitch-primary cursor-pointer transition-colors"
+              className="relative flex-1 min-w-max inline-flex items-center justify-center gap-1.5 min-h-10 px-3.5 rounded-xl text-xs font-semibold text-on-surface-variant hover:text-on-surface transition-colors aria-selected:bg-surface-container-high aria-selected:text-on-surface aria-selected:after:absolute aria-selected:after:inset-x-4 aria-selected:after:bottom-1 aria-selected:after:border-b-2 aria-selected:after:border-stitch-primary aria-selected:after:content-[''] focus-visible:outline-2 focus-visible:outline-stitch-primary"
             >
-              <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>{label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Quick Actions Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <Link
-          href="/dashboard/money/transactions/new"
-          className="group flex items-center gap-2.5 p-3 rounded-xl bg-surface-container/60 hover:bg-surface-container-high/90 border border-surface-container-high transition-all text-left"
-        >
-          <div className="w-9 h-9 rounded-lg bg-primary/10 flex items-center justify-center text-stitch-primary shrink-0">
-            <Receipt className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-on-surface truncate">Record Entry</p>
-            <p className="text-[10px] text-on-surface-variant truncate">Expense, Income, Transfer</p>
-          </div>
-        </Link>
-        <Link
-          href="/dashboard/money/accounts/new"
-          className="group flex items-center gap-2.5 p-3 rounded-xl bg-surface-container/60 hover:bg-surface-container-high/90 border border-surface-container-high transition-all text-left"
-        >
-          <div className="w-9 h-9 rounded-lg bg-tertiary/10 flex items-center justify-center text-tertiary shrink-0">
-            <Building2 className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-on-surface truncate">Add Account</p>
-            <p className="text-[10px] text-on-surface-variant truncate">Bank, Mobile, Investment</p>
-          </div>
-        </Link>
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab("investments");
-            setShowAddHolding(true);
-          }}
-          className="group flex items-center gap-2.5 p-3 rounded-xl bg-surface-container/60 hover:bg-surface-container-high/90 border border-surface-container-high transition-all text-left"
-        >
-          <div className="w-9 h-9 rounded-lg bg-indigo-500/15 flex items-center justify-center text-indigo-400 shrink-0">
-            <Briefcase className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-on-surface truncate">Add Holding</p>
-            <p className="text-[10px] text-on-surface-variant truncate">Stock, ETF, Crypto, Bond</p>
-          </div>
-        </button>
-        <Link
-          href="/dashboard/money/reminders"
-          className="group flex items-center gap-2.5 p-3 rounded-xl bg-surface-container/60 hover:bg-surface-container-high/90 border border-surface-container-high transition-all text-left"
-        >
-          <div className="w-9 h-9 rounded-lg bg-amber-500/15 flex items-center justify-center text-amber-500 shrink-0">
-            <CalendarClock className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-on-surface truncate">Reminders</p>
-            <p className="text-[10px] text-on-surface-variant truncate">Bills, EMIs &amp; Maturities</p>
-          </div>
-        </Link>
-      </div>
-
-      {/* TAB 1: OVERVIEW */}
-      {activeTab === "overview" && (
-        <div
-          role="tabpanel"
-          aria-labelledby={`${tabsId}-tab-overview`}
-          tabIndex={0}
-          className="space-y-5"
-        >
-          <AccountsOverviewChart metrics={metrics} />
-          <CashflowTrendChart metrics={metrics} />
-
-          {/* Recent Activity */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold uppercase tracking-wider text-on-surface-variant">
-                Recent Activity
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveTab("transactions")}
-                className="text-xs font-medium text-stitch-primary hover:underline inline-flex items-center gap-1"
-              >
-                View All <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="space-y-2">
-              {filteredTransactions.length === 0 ? (
-                <div className="py-8 text-center text-on-surface-variant text-sm rounded-2xl bg-surface-container/60 border border-dashed border-surface-container-high">
-                  <Receipt className="w-8 h-8 opacity-40 mx-auto mb-2" />
-                  <p>No entries recorded yet.</p>
-                </div>
-              ) : (
-                filteredTransactions.slice(0, 6).map(renderTxRow)
+              <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+              {label}
+              {count !== undefined && (
+                <span className="rounded-md bg-surface-container px-1.5 py-px text-[10px] tabular-nums">{count}</span>
               )}
-            </div>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* ───────── TAB: Overview ───────── */}
+      {activeTab === "overview" && (
+        <div role="tabpanel" aria-labelledby={`${tabsId}-tab-overview`} tabIndex={0} className="space-y-5 focus:outline-none">
+          <AccountsOverviewChart metrics={metrics} />
+          <div className="grid gap-5 xl:grid-cols-[1.5fr_1fr]">
+            <CashflowTrendChart metrics={metrics} />
+            <section aria-labelledby={`${tabsId}-recent`} className="space-y-2.5 min-w-0">
+              <div className="flex items-center justify-between px-1">
+                <h2 id={`${tabsId}-recent`} className="text-sm font-bold text-on-surface">Recent activity</h2>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("transactions")}
+                  className="text-xs font-semibold text-stitch-primary hover:underline inline-flex items-center gap-1"
+                >
+                  View all <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              {filteredTransactions.length === 0 ? (
+                emptyState("No entries recorded yet", "Record your first entry", "/dashboard/money/transactions/new")
+              ) : (
+                <ul className="rounded-2xl border border-surface-container-high bg-surface-container/60 divide-y divide-surface-container-high overflow-hidden">
+                  {filteredTransactions.slice(0, 6).map(renderTxRow)}
+                </ul>
+              )}
+            </section>
           </div>
         </div>
       )}
 
-      {/* TAB 2: ACCOUNTS (Split cleanly between Liquid & Investment Accounts) */}
+      {/* ───────── TAB: Accounts ───────── */}
       {activeTab === "accounts" && (
-        <div
-          role="tabpanel"
-          aria-labelledby={`${tabsId}-tab-accounts`}
-          tabIndex={0}
-          className="space-y-5"
-        >
+        <div role="tabpanel" aria-labelledby={`${tabsId}-tab-accounts`} tabIndex={0} className="space-y-7 focus:outline-none">
           {accounts.length === 0 ? (
-            <div className="py-10 text-center rounded-2xl bg-surface-container/60 border border-dashed border-surface-container-high">
-              <Building2 className="w-10 h-10 text-on-surface-variant opacity-40 mx-auto mb-2" />
-              <p className="text-sm text-on-surface-variant">No accounts yet</p>
-              <Link
-                href="/dashboard/money/accounts/new"
-                className="text-xs text-stitch-primary font-medium hover:underline mt-1 inline-block"
-              >
-                Add your first account
-              </Link>
-            </div>
+            emptyState("No accounts yet", "Add your first account", "/dashboard/money/accounts/new")
           ) : (
             <>
-              {/* Liquid & Credit Accounts */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between px-1">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-on-surface-variant">
-                    Cash, Banking &amp; Credit Accounts (
-                    {metrics.liquidAccounts.length + metrics.creditAccounts.length})
-                  </h2>
-                  <span className="text-xs font-semibold text-emerald-500">
-                    {formatMoney(metrics.liquidCashTotal, metrics.primaryCurrency)}
-                  </span>
+              <section className="space-y-3">
+                <div className="flex items-baseline justify-between gap-2 px-1">
+                  <h2 className="text-sm font-bold text-on-surface">Cash, banking &amp; credit</h2>
+                  <span className="text-xs font-bold tabular-nums text-emerald-500">{formatMoney(metrics.liquidCashTotal, cur)}</span>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {[...metrics.liquidAccounts, ...metrics.creditAccounts].map((acc) => (
-                    <Link
-                      key={acc.id}
-                      href={`/dashboard/money/accounts/${acc.id}`}
-                      className="group p-4 rounded-2xl bg-surface-container/70 hover:bg-surface-container-high/80 border border-surface-container-high transition-all shadow-sm flex flex-col justify-between gap-3"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
-                            <Wallet className="w-5 h-5" />
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-bold text-on-surface truncate group-hover:text-stitch-primary transition-colors">
-                              {acc.name}
-                            </p>
-                            <p className="text-[11px] text-on-surface-variant capitalize">
-                              {acc.type} · {acc.sharePercent}% of wealth
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={(e) => handleDeleteAccount(acc.id, e)}
-                          aria-label={`Delete ${acc.name}`}
-                          className="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-error hover:bg-error/10 opacity-80 sm:opacity-0 sm:group-hover:opacity-100"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                      <div className="space-y-1.5">
-                        <div className="h-1.5 w-full rounded-full bg-surface-container-high overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-emerald-500"
-                            style={{ width: `${Math.min(100, Math.max(4, acc.sharePercent))}%` }}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span
-                            className={`text-base font-extrabold ${
-                              acc.balance < 0 ? "text-rose-500" : "text-on-surface"
-                            }`}
-                          >
-                            {formatMoney(acc.balance, acc.currency)}
-                          </span>
-                          <span className="text-[11px] font-medium text-stitch-primary inline-flex items-center gap-1">
-                            View Graph <ArrowRight className="w-3 h-3" />
-                          </span>
-                        </div>
-                      </div>
-                    </Link>
+                <div className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))]">
+                  {[...metrics.liquidAccounts, ...metrics.creditAccounts].map((acc, i) => (
+                    <AccountCard key={acc.id} acc={acc} index={i} onDelete={handleDeleteAccount} />
                   ))}
+                  <Link
+                    href="/dashboard/money/accounts/new"
+                    className="grid place-items-center min-h-36 rounded-2xl border-2 border-dashed border-surface-container-high text-on-surface-variant hover:text-stitch-primary hover:border-stitch-primary/50 transition-colors"
+                  >
+                    <span className="flex flex-col items-center gap-1.5 text-xs font-semibold">
+                      <Plus className="w-5 h-5" aria-hidden="true" />
+                      Add account
+                    </span>
+                  </Link>
                 </div>
-              </div>
+              </section>
 
-              {/* Investment Accounts */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between px-1">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-on-surface-variant">
-                    Investment Accounts ({metrics.investmentAccounts.length})
-                  </h2>
-                  <span className="text-xs font-semibold text-indigo-400">
-                    {formatMoney(metrics.investmentAccountsTotal, metrics.primaryCurrency)}
+              <section className="space-y-3">
+                <div className="flex items-baseline justify-between gap-2 px-1">
+                  <h2 className="text-sm font-bold text-on-surface">Investment accounts</h2>
+                  <span className="text-xs font-bold tabular-nums text-indigo-400">
+                    {formatMoney(metrics.investmentAccountsTotal, cur)}
                   </span>
                 </div>
                 {metrics.investmentAccounts.length === 0 ? (
-                  <div className="p-5 text-center rounded-2xl bg-surface-container/50 border border-dashed border-surface-container-high text-xs text-on-surface-variant">
-                    No dedicated investment accounts yet.{" "}
-                    <Link href="/dashboard/money/accounts/new" className="text-stitch-primary underline">
-                      Create an Investment account
+                  <p className="rounded-2xl border border-dashed border-surface-container-high bg-surface-container/40 p-5 text-center text-xs text-on-surface-variant">
+                    No investment accounts yet — create one for brokerage cash, FDR/DPS, or fund pools.{" "}
+                    <Link href="/dashboard/money/accounts/new" className="font-semibold text-stitch-primary underline">
+                      Create investment account
                     </Link>
-                  </div>
+                  </p>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {metrics.investmentAccounts.map((acc) => (
-                      <Link
-                        key={acc.id}
-                        href={`/dashboard/money/accounts/${acc.id}`}
-                        className="group p-4 rounded-2xl bg-surface-container/70 hover:bg-surface-container-high/80 border border-surface-container-high transition-all shadow-sm flex flex-col justify-between gap-3"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-10 h-10 rounded-xl bg-indigo-500/15 text-indigo-400 flex items-center justify-center shrink-0">
-                              <Briefcase className="w-5 h-5" />
-                            </div>
-                            <div className="min-w-0">
-                              <p className="text-sm font-bold text-on-surface truncate group-hover:text-stitch-primary transition-colors">
-                                {acc.name}
-                              </p>
-                              <p className="text-[11px] text-on-surface-variant">
-                                Investment Portfolio · {acc.sharePercent}% of wealth
-                              </p>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => handleDeleteAccount(acc.id, e)}
-                            aria-label={`Delete ${acc.name}`}
-                            className="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-error hover:bg-error/10 opacity-80 sm:opacity-0 sm:group-hover:opacity-100"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                        <div className="space-y-1.5">
-                          <div className="h-1.5 w-full rounded-full bg-surface-container-high overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-indigo-500"
-                              style={{ width: `${Math.min(100, Math.max(4, acc.sharePercent))}%` }}
-                            />
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <span className="text-base font-extrabold text-on-surface">
-                              {formatMoney(acc.balance, acc.currency)}
-                            </span>
-                            <span className="text-[11px] font-medium text-indigo-400 inline-flex items-center gap-1">
-                              Performance Graph <ArrowRight className="w-3 h-3" />
-                            </span>
-                          </div>
-                        </div>
-                      </Link>
+                  <div className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))]">
+                    {metrics.investmentAccounts.map((acc, i) => (
+                      <AccountCard key={acc.id} acc={acc} index={i} onDelete={handleDeleteAccount} />
                     ))}
                   </div>
                 )}
-              </div>
+              </section>
             </>
           )}
         </div>
       )}
 
-      {/* TAB 3: INVESTMENTS (Dedicated Portfolio Hub — No Income/Expense Confusion!) */}
+      {/* ───────── TAB: Investments ───────── */}
       {activeTab === "investments" && (
-        <div
-          role="tabpanel"
-          aria-labelledby={`${tabsId}-tab-investments`}
-          tabIndex={0}
-          className="space-y-5"
-        >
-          {/* Investment KPI Strip */}
+        <div role="tabpanel" aria-labelledby={`${tabsId}-tab-investments`} tabIndex={0} className="space-y-5 focus:outline-none">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="rounded-xl bg-surface-container/70 border border-surface-container-high p-3.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Portfolio Value
-              </span>
-              <p className="text-lg font-extrabold text-indigo-400 mt-0.5">
-                {formatMoney(metrics.totalPortfolioValue, metrics.primaryCurrency)}
-              </p>
-            </div>
-            <div className="rounded-xl bg-surface-container/70 border border-surface-container-high p-3.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Capital Invested
-              </span>
-              <p className="text-lg font-extrabold text-on-surface mt-0.5">
-                {formatMoney(metrics.investmentCapitalDeposited, metrics.primaryCurrency)}
-              </p>
-            </div>
-            <div className="rounded-xl bg-surface-container/70 border border-surface-container-high p-3.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Net Return / P&amp;L
-              </span>
-              <p
-                className={`text-lg font-extrabold mt-0.5 ${
-                  metrics.totalInvestmentNetReturn >= 0 ? "text-emerald-500" : "text-rose-500"
-                }`}
+            {[
+              { label: "Portfolio value", value: formatMoney(metrics.totalPortfolioValue, cur), cls: "text-indigo-400" },
+              { label: "Capital invested", value: formatMoney(metrics.investmentCapitalDeposited, cur), cls: "text-on-surface" },
+              {
+                label: "Net P&L",
+                value: `${metrics.totalInvestmentNetReturn >= 0 ? "+" : ""}${formatMoney(metrics.totalInvestmentNetReturn, cur)}`,
+                cls: metrics.totalInvestmentNetReturn >= 0 ? "text-emerald-500" : "text-rose-500",
+              },
+              {
+                label: "ROI",
+                value: `${metrics.investmentRoiPercent >= 0 ? "+" : ""}${metrics.investmentRoiPercent}%`,
+                cls: metrics.investmentRoiPercent >= 0 ? "text-emerald-500" : "text-rose-500",
+              },
+            ].map((k, i) => (
+              <article
+                key={k.label}
+                style={{ "--i": i } as React.CSSProperties}
+                className="money-rise rounded-2xl border border-surface-container-high bg-surface-container/70 p-3.5"
               >
-                {metrics.totalInvestmentNetReturn >= 0 ? "+" : ""}
-                {formatMoney(metrics.totalInvestmentNetReturn, metrics.primaryCurrency)}
-              </p>
-            </div>
-            <div className="rounded-xl bg-surface-container/70 border border-surface-container-high p-3.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Portfolio ROI
-              </span>
-              <p
-                className={`text-lg font-extrabold mt-0.5 ${
-                  metrics.investmentRoiPercent >= 0 ? "text-emerald-500" : "text-rose-500"
-                }`}
-              >
-                {metrics.investmentRoiPercent >= 0 ? "+" : ""}
-                {metrics.investmentRoiPercent}%
-              </p>
-            </div>
+                <h2 className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">{k.label}</h2>
+                <p className={`mt-0.5 text-lg font-extrabold tabular-nums truncate ${k.cls}`}>{k.value}</p>
+              </article>
+            ))}
           </div>
 
           <InvestmentAllocationChart metrics={metrics} />
 
-          {/* Asset Holdings Section */}
-          <div className="rounded-2xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Holdings */}
+          <section aria-labelledby={`${tabsId}-holdings`} className="rounded-3xl border border-surface-container-high bg-surface-container/60 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-bold text-on-surface">
-                  Asset Holdings ({investments.length})
+                <h2 id={`${tabsId}-holdings`} className="text-sm font-bold text-on-surface">
+                  Asset holdings <span className="text-on-surface-variant font-medium">({investments.length})</span>
                 </h2>
-                <p className="text-[11px] text-on-surface-variant">
-                  Track Stocks, ETFs, Mutual Funds, Crypto, and Bonds with Buy, Sell, Dividend &amp; Price updates
-                </p>
+                <p className="text-[11px] text-on-surface-variant">Stocks, ETFs, funds, crypto &amp; bonds — buy, sell, dividends and price updates</p>
               </div>
               <button
                 type="button"
+                aria-expanded={showAddHolding}
                 onClick={() => setShowAddHolding((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500 text-white text-xs font-semibold hover:bg-indigo-600 transition-colors"
+                className="inline-flex items-center gap-1.5 min-h-10 px-3.5 rounded-xl bg-indigo-500 text-white text-xs font-semibold hover:bg-indigo-600 transition-colors"
               >
-                <Plus className="w-3.5 h-3.5" />
-                {showAddHolding ? "Close Form" : "Add Holding"}
+                {showAddHolding ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                {showAddHolding ? "Close" : "Add holding"}
               </button>
             </div>
 
             {showAddHolding && (
               <form
                 onSubmit={handleCreateHolding}
-                className="rounded-xl bg-surface-container-low/80 border border-surface-container-high p-4 space-y-3"
+                aria-label="Add investment holding"
+                className="money-rise rounded-2xl border border-indigo-500/30 bg-indigo-500/5 p-4 space-y-3"
               >
                 {holdingError && (
-                  <p className="text-xs text-rose-500 font-medium">{holdingError}</p>
+                  <p role="alert" className="text-xs font-medium text-rose-500">
+                    {holdingError}
+                  </p>
                 )}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="flex flex-col gap-1">
-                    <label htmlFor="inv-name" className="text-[11px] font-medium text-on-surface-variant">
-                      Asset / Symbol
-                    </label>
-                    <input
-                      id="inv-name"
-                      type="text"
-                      required
-                      value={holdingName}
-                      onChange={(e) => setHoldingName(e.target.value)}
-                      placeholder="e.g. DSE GP, S&P 500 ETF, BTC"
-                      className="h-10 px-3 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                    />
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  <div className="flex flex-col gap-1 lg:col-span-1">
+                    <label htmlFor="inv-name" className="text-[11px] font-medium text-on-surface-variant">Asset / symbol</label>
+                    <input id="inv-name" type="text" required value={holdingName} onChange={(e) => setHoldingName(e.target.value)} placeholder="e.g. GP, S&P 500 ETF, BTC" className={inputCls} />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label htmlFor="inv-type" className="text-[11px] font-medium text-on-surface-variant">
-                      Asset Class
-                    </label>
-                    <select
-                      id="inv-type"
-                      value={holdingType}
-                      onChange={(e) => setHoldingType(e.target.value as typeof holdingType)}
-                      className="h-10 px-3 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                    >
+                    <label htmlFor="inv-type" className="text-[11px] font-medium text-on-surface-variant">Asset class</label>
+                    <select id="inv-type" value={holdingType} onChange={(e) => setHoldingType(e.target.value as typeof holdingType)} className={inputCls}>
                       <option value="Stock">Stock</option>
                       <option value="ETF">ETF</option>
                       <option value="Mutual Fund">Mutual Fund</option>
@@ -1035,81 +981,33 @@ export default function MoneyClient({
                     </select>
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label htmlFor="inv-currency" className="text-[11px] font-medium text-on-surface-variant">
-                      Currency
-                    </label>
-                    <select
-                      id="inv-currency"
-                      value={holdingCurrency}
-                      onChange={(e) => setHoldingCurrency(e.target.value)}
-                      className="h-10 px-3 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                    >
+                    <label htmlFor="inv-currency" className="text-[11px] font-medium text-on-surface-variant">Currency</label>
+                    <select id="inv-currency" value={holdingCurrency} onChange={(e) => setHoldingCurrency(e.target.value)} className={inputCls}>
                       <option value="BDT">BDT (৳)</option>
                       <option value="USD">USD ($)</option>
                       <option value="EUR">EUR (€)</option>
                       <option value="GBP">GBP (£)</option>
                     </select>
                   </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                   <div className="flex flex-col gap-1">
-                    <label htmlFor="inv-qty" className="text-[11px] font-medium text-on-surface-variant">
-                      Quantity / Units
-                    </label>
-                    <input
-                      id="inv-qty"
-                      type="number"
-                      step="any"
-                      min="0.0001"
-                      required
-                      value={holdingQty}
-                      onChange={(e) => setHoldingQty(e.target.value)}
-                      className="h-10 px-3 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                    />
+                    <label htmlFor="inv-qty" className="text-[11px] font-medium text-on-surface-variant">Quantity / units</label>
+                    <input id="inv-qty" type="number" step="any" min="0.0001" required inputMode="decimal" value={holdingQty} onChange={(e) => setHoldingQty(e.target.value)} className={inputCls} />
                   </div>
                   <div className="flex flex-col gap-1">
                     <label htmlFor="inv-cost" className="text-[11px] font-medium text-on-surface-variant">
-                      Avg Buy Price ({getCurrencySymbol(holdingCurrency)})
+                      Avg buy price ({getCurrencySymbol(holdingCurrency)})
                     </label>
-                    <input
-                      id="inv-cost"
-                      type="number"
-                      step="any"
-                      min="0"
-                      required
-                      value={holdingAvgCost}
-                      onChange={(e) => setHoldingAvgCost(e.target.value)}
-                      placeholder="100"
-                      className="h-10 px-3 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                    />
+                    <input id="inv-cost" type="number" step="any" min="0" required inputMode="decimal" value={holdingAvgCost} onChange={(e) => setHoldingAvgCost(e.target.value)} className={inputCls} />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label htmlFor="inv-cur" className="text-[11px] font-medium text-on-surface-variant">
-                      Current Market Price
-                    </label>
-                    <input
-                      id="inv-cur"
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={holdingCurPrice}
-                      onChange={(e) => setHoldingCurPrice(e.target.value)}
-                      placeholder="Defaults to buy price"
-                      className="h-10 px-3 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                    />
+                    <label htmlFor="inv-cur" className="text-[11px] font-medium text-on-surface-variant">Current market price</label>
+                    <input id="inv-cur" type="number" step="any" min="0" inputMode="decimal" aria-describedby="inv-cur-hint" value={holdingCurPrice} onChange={(e) => setHoldingCurPrice(e.target.value)} className={inputCls} />
+                    <span id="inv-cur-hint" className="text-[10px] text-on-surface-variant">Leave empty to use buy price</span>
                   </div>
-                  <div className="flex flex-col gap-1">
-                    <label htmlFor="inv-src" className="text-[11px] font-medium text-on-surface-variant">
-                      Deduct From Account (Optional)
-                    </label>
-                    <select
-                      id="inv-src"
-                      value={holdingSourceAcc}
-                      onChange={(e) => setHoldingSourceAcc(e.target.value)}
-                      className="h-10 px-3 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                    >
-                      <option value="">Track holding only</option>
+                  <div className="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
+                    <label htmlFor="inv-src" className="text-[11px] font-medium text-on-surface-variant">Pay from account (optional)</label>
+                    <select id="inv-src" value={holdingSourceAcc} onChange={(e) => setHoldingSourceAcc(e.target.value)} className={inputCls}>
+                      <option value="">Track holding only — don&apos;t move money</option>
                       {accounts.map((a: AnalyticsAccount) => (
                         <option key={a._id} value={a._id}>
                           {a.name} ({formatMoney(toSafeNumber(a.balance), a.currency)})
@@ -1118,321 +1016,249 @@ export default function MoneyClient({
                     </select>
                   </div>
                 </div>
-
                 <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowAddHolding(false)}
-                    className="px-3 py-1.5 rounded-lg text-xs text-on-surface-variant hover:text-on-surface"
-                  >
+                  <button type="button" onClick={() => setShowAddHolding(false)} className="min-h-10 px-3.5 rounded-xl text-xs font-medium text-on-surface-variant hover:text-on-surface">
                     Cancel
                   </button>
-                  <button
-                    type="submit"
-                    disabled={pending}
-                    className="px-4 py-1.5 rounded-lg bg-indigo-500 text-white text-xs font-semibold hover:bg-indigo-600 disabled:opacity-50"
-                  >
-                    Save Holding
+                  <button type="submit" disabled={pending} className="min-h-10 px-4 rounded-xl bg-indigo-500 text-white text-xs font-semibold hover:bg-indigo-600 disabled:opacity-50">
+                    Save holding
                   </button>
                 </div>
               </form>
             )}
 
             {investments.length === 0 ? (
-              <div className="py-8 text-center rounded-xl bg-surface-container-low/50 border border-dashed border-surface-container-high text-xs text-on-surface-variant">
-                No individual asset holdings added yet. Click &ldquo;Add Holding&rdquo; above to track Stocks, ETFs, Crypto, or Bonds.
-              </div>
+              <p className="py-8 text-center rounded-2xl border border-dashed border-surface-container-high text-xs text-on-surface-variant">
+                No asset holdings yet. Use &ldquo;Add holding&rdquo; to start tracking your portfolio.
+              </p>
             ) : (
-              <div className="space-y-2.5">
-                {investments.map((inv) => {
+              <ul className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))]">
+                {investments.map((inv, i) => {
                   const qty = toSafeNumber(inv.quantity);
                   const avg = toSafeNumber(inv.averageCost);
-                  const cur = toSafeNumber(inv.currentPrice);
+                  const curP = toSafeNumber(inv.currentPrice);
                   const costBasis = qty * avg;
-                  const marketVal = qty * cur;
+                  const marketVal = qty * curP;
                   const gain = marketVal - costBasis;
                   const roi = costBasis > 0 ? Math.round((gain / costBasis) * 1000) / 10 : 0;
-
+                  const up = gain >= 0;
                   return (
-                    <div
+                    <li
                       key={inv._id}
-                      className="rounded-xl bg-surface-container-low/75 border border-surface-container-high p-3.5 space-y-3"
+                      style={{ "--i": i } as React.CSSProperties}
+                      className="money-rise money-lift rounded-2xl border border-surface-container-high bg-surface-container-low/80 p-4 space-y-3"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm font-bold text-on-surface">{inv.assetName}</span>
-                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-400 font-semibold">
-                              {inv.assetType}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-on-surface-variant mt-0.5">
-                            {qty} units · Avg {formatMoney(avg, inv.currency)} · Current{" "}
-                            {formatMoney(cur, inv.currency)}
-                          </p>
-                        </div>
-
-                        <div className="flex items-center gap-3">
-                          <div className="text-right">
-                            <p className="text-sm font-extrabold text-on-surface">
-                              {formatMoney(marketVal, inv.currency)}
-                            </p>
-                            <p
-                              className={`text-[11px] font-semibold ${
-                                gain >= 0 ? "text-emerald-500" : "text-rose-500"
-                              }`}
-                            >
-                              {gain >= 0 ? "+" : ""}
-                              {formatMoney(gain, inv.currency)} ({roi >= 0 ? "+" : ""}
-                              {roi}%)
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="grid place-items-center w-10 h-10 rounded-xl bg-indigo-500/15 text-indigo-400 text-xs font-extrabold shrink-0">
+                            {inv.assetName.slice(0, 3).toUpperCase()}
+                          </span>
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-bold text-on-surface truncate">{inv.assetName}</h3>
+                            <p className="text-[11px] text-on-surface-variant">
+                              {inv.assetType} · {qty} units
                             </p>
                           </div>
-
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingPriceId(inv._id);
-                                setEditingPriceValue(String(cur));
-                              }}
-                              title="Update Market Price"
-                              className="px-2.5 py-1.5 rounded-lg bg-surface-container hover:bg-surface-container-high border border-surface-container-high text-[11px] font-medium text-on-surface inline-flex items-center gap-1"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              Price
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setActivityHoldingId((prev) => (prev === inv._id ? null : inv._id));
-                                setActivityPrice(String(cur));
-                              }}
-                              className="px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-[11px] font-semibold text-indigo-400"
-                            >
-                              Buy / Sell / Div
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteHolding(inv._id)}
-                              aria-label={`Delete ${inv.assetName}`}
-                              className="p-1.5 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
                         </div>
+                        <span className={`inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] font-bold ${up ? "bg-emerald-500/15 text-emerald-500" : "bg-rose-500/15 text-rose-500"}`}>
+                          {up ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                          {up ? "+" : ""}
+                          {roi}%
+                        </span>
+                      </div>
+
+                      <dl className="grid grid-cols-3 gap-2 text-[11px]">
+                        <div>
+                          <dt className="text-on-surface-variant">Value</dt>
+                          <dd className="font-bold text-on-surface tabular-nums truncate">{formatMoney(marketVal, inv.currency)}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-on-surface-variant">Avg / Now</dt>
+                          <dd className="font-semibold text-on-surface tabular-nums truncate">
+                            {formatMoney(avg, inv.currency)} / {formatMoney(curP, inv.currency)}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-on-surface-variant">P&amp;L</dt>
+                          <dd className={`font-bold tabular-nums truncate ${up ? "text-emerald-500" : "text-rose-500"}`}>
+                            {up ? "+" : ""}
+                            {formatMoney(gain, inv.currency)}
+                          </dd>
+                        </div>
+                      </dl>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          aria-expanded={editingPriceId === inv._id}
+                          onClick={() => {
+                            setEditingPriceId((p) => (p === inv._id ? null : inv._id));
+                            setEditingPriceValue(String(curP));
+                          }}
+                          className="inline-flex items-center gap-1 min-h-9 px-2.5 rounded-lg border border-surface-container-high bg-surface-container text-[11px] font-medium text-on-surface hover:bg-surface-container-high"
+                        >
+                          <RefreshCw className="w-3 h-3" /> Update price
+                        </button>
+                        <button
+                          type="button"
+                          aria-expanded={activityHoldingId === inv._id}
+                          onClick={() => {
+                            setActivityHoldingId((p) => (p === inv._id ? null : inv._id));
+                            setActivityPrice(String(curP));
+                          }}
+                          className="inline-flex items-center gap-1 min-h-9 px-2.5 rounded-lg bg-indigo-500/15 text-[11px] font-semibold text-indigo-400 hover:bg-indigo-500/25"
+                        >
+                          Buy / Sell / Dividend
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteHolding(inv._id)}
+                          aria-label={`Delete ${inv.assetName}`}
+                          className="ml-auto grid place-items-center w-9 h-9 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
 
                       {editingPriceId === inv._id && (
-                        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-surface-container-high">
-                          <label className="text-[11px] text-on-surface-variant">
-                            New market price ({inv.currency}):
-                          </label>
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            value={editingPriceValue}
-                            onChange={(e) => setEditingPriceValue(e.target.value)}
-                            className="h-8 w-32 px-2.5 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleSavePrice(inv._id)}
-                            className="h-8 px-2.5 rounded-lg bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1"
-                          >
+                        <div className="flex flex-wrap items-end gap-2 pt-3 border-t border-surface-container-high">
+                          <div className="flex flex-col gap-1 flex-1 min-w-32">
+                            <label htmlFor={`price-${inv._id}`} className="text-[10px] text-on-surface-variant">
+                              New market price ({inv.currency})
+                            </label>
+                            <input
+                              id={`price-${inv._id}`}
+                              type="number"
+                              step="any"
+                              min="0"
+                              inputMode="decimal"
+                              value={editingPriceValue}
+                              onChange={(e) => setEditingPriceValue(e.target.value)}
+                              className="h-10 px-2.5 rounded-lg bg-surface-container-high text-on-surface text-sm"
+                            />
+                          </div>
+                          <button type="button" onClick={() => handleSavePrice(inv._id)} className="h-10 px-3 rounded-lg bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1">
                             <Check className="w-3.5 h-3.5" /> Save
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingPriceId(null)}
-                            className="h-8 px-2 rounded-lg text-xs text-on-surface-variant"
-                          >
-                            <X className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       )}
 
                       {activityHoldingId === inv._id && (
-                        <form
-                          onSubmit={(e) => handleRecordHoldingActivity(e, inv._id)}
-                          className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-2 border-t border-surface-container-high items-end"
-                        >
+                        <form onSubmit={(e) => handleRecordHoldingActivity(e, inv._id)} className="grid grid-cols-2 gap-2 pt-3 border-t border-surface-container-high">
                           <div className="flex flex-col gap-1">
-                            <label className="text-[10px] text-on-surface-variant">Action</label>
-                            <select
-                              value={activityType}
-                              onChange={(e) => setActivityType(e.target.value as typeof activityType)}
-                              className="h-9 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                            >
-                              <option value="BUY">Buy More</option>
-                              <option value="SELL">Sell Units</option>
-                              <option value="DIVIDEND">Dividend / Profit</option>
+                            <label htmlFor={`act-type-${inv._id}`} className="text-[10px] text-on-surface-variant">Action</label>
+                            <select id={`act-type-${inv._id}`} value={activityType} onChange={(e) => setActivityType(e.target.value as typeof activityType)} className="h-10 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs">
+                              <option value="BUY">Buy more</option>
+                              <option value="SELL">Sell units</option>
+                              <option value="DIVIDEND">Dividend / profit</option>
                               <option value="FEE">Fee</option>
                             </select>
                           </div>
                           <div className="flex flex-col gap-1">
-                            <label className="text-[10px] text-on-surface-variant">
+                            <label htmlFor={`act-qty-${inv._id}`} className="text-[10px] text-on-surface-variant">
                               {activityType === "DIVIDEND" || activityType === "FEE" ? "Multiplier" : "Quantity"}
                             </label>
-                            <input
-                              type="number"
-                              step="any"
-                              min="0.0001"
-                              value={activityQty}
-                              onChange={(e) => setActivityQty(e.target.value)}
-                              className="h-9 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                            />
+                            <input id={`act-qty-${inv._id}`} type="number" step="any" min="0.0001" inputMode="decimal" value={activityQty} onChange={(e) => setActivityQty(e.target.value)} className="h-10 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs" />
                           </div>
                           <div className="flex flex-col gap-1">
-                            <label className="text-[10px] text-on-surface-variant">
-                              {activityType === "DIVIDEND" ? "Dividend Amount" : activityType === "FEE" ? "Fee Amount" : "Unit Price"}
+                            <label htmlFor={`act-price-${inv._id}`} className="text-[10px] text-on-surface-variant">
+                              {activityType === "DIVIDEND" ? "Dividend amount" : activityType === "FEE" ? "Fee amount" : "Unit price"}
                             </label>
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
-                              required
-                              value={activityPrice}
-                              onChange={(e) => setActivityPrice(e.target.value)}
-                              className="h-9 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                            />
+                            <input id={`act-price-${inv._id}`} type="number" step="any" min="0" required inputMode="decimal" value={activityPrice} onChange={(e) => setActivityPrice(e.target.value)} className="h-10 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs" />
                           </div>
                           <div className="flex flex-col gap-1">
-                            <label className="text-[10px] text-on-surface-variant">Notes</label>
-                            <input
-                              type="text"
-                              value={activityNotes}
-                              onChange={(e) => setActivityNotes(e.target.value)}
-                              placeholder="Optional note"
-                              className="h-9 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs"
-                            />
+                            <label htmlFor={`act-note-${inv._id}`} className="text-[10px] text-on-surface-variant">Note</label>
+                            <input id={`act-note-${inv._id}`} type="text" value={activityNotes} onChange={(e) => setActivityNotes(e.target.value)} placeholder="Optional" className="h-10 px-2 rounded-lg bg-surface-container-high text-on-surface text-xs" />
                           </div>
-                          <div className="flex gap-1.5">
-                            <button
-                              type="submit"
-                              className="flex-1 h-9 px-3 rounded-lg bg-indigo-500 text-white text-xs font-semibold"
-                            >
-                              Record
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setActivityHoldingId(null)}
-                              className="h-9 px-2.5 rounded-lg bg-surface-container-high text-xs text-on-surface-variant"
-                            >
+                          <div className="col-span-2 flex justify-end gap-2">
+                            <button type="button" onClick={() => setActivityHoldingId(null)} className="h-10 px-3 rounded-lg text-xs text-on-surface-variant">
                               Cancel
+                            </button>
+                            <button type="submit" className="h-10 px-4 rounded-lg bg-indigo-500 text-white text-xs font-semibold">
+                              Record
                             </button>
                           </div>
                         </form>
                       )}
-                    </div>
+                    </li>
                   );
                 })}
-              </div>
+              </ul>
             )}
-          </div>
+          </section>
 
-          {/* Investment Accounts Quick Access */}
-          <div className="space-y-2.5">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-on-surface-variant px-1">
-              Investment Accounts ({metrics.investmentAccounts.length})
-            </h2>
+          {/* Investment accounts quick access */}
+          <section className="space-y-3">
+            <h2 className="px-1 text-sm font-bold text-on-surface">Investment accounts</h2>
             {metrics.investmentAccounts.length === 0 ? (
-              <div className="p-4 rounded-2xl bg-surface-container/60 border border-dashed border-surface-container-high text-xs text-on-surface-variant text-center">
-                Want to track a brokerage cash pool, FDR/DPS, or mutual fund account?{" "}
-                <Link href="/dashboard/money/accounts/new" className="text-stitch-primary underline">
-                  Create an Investment Account
+              <p className="rounded-2xl border border-dashed border-surface-container-high bg-surface-container/40 p-4 text-center text-xs text-on-surface-variant">
+                Track a brokerage cash pool, FDR/DPS or fund account.{" "}
+                <Link href="/dashboard/money/accounts/new" className="font-semibold text-stitch-primary underline">
+                  Create investment account
                 </Link>
-              </div>
+              </p>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <ul className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))]">
                 {metrics.investmentAccounts.map((acc) => (
-                  <div
-                    key={acc.id}
-                    className="p-4 rounded-2xl bg-surface-container/70 border border-surface-container-high flex items-center justify-between gap-3"
-                  >
+                  <li key={acc.id} className="rounded-2xl border border-surface-container-high bg-surface-container/70 p-4 flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-sm font-bold text-on-surface truncate">{acc.name}</p>
-                      <p className="text-base font-extrabold text-indigo-400">
-                        {formatMoney(acc.balance, acc.currency)}
-                      </p>
+                      <p className="text-lg font-extrabold tabular-nums text-indigo-400">{formatMoney(acc.balance, acc.currency)}</p>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <Link
-                        href={`/dashboard/money/transactions/new?accountId=${acc.id}`}
-                        className="px-3 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-400 text-xs font-semibold"
-                      >
+                    <div className="flex gap-2">
+                      <Link href={`/dashboard/money/transactions/new?accountId=${acc.id}`} className="inline-flex items-center min-h-10 px-3 rounded-xl bg-indigo-500/15 text-indigo-400 text-xs font-semibold hover:bg-indigo-500/25">
                         Invest / Return
                       </Link>
-                      <Link
-                        href={`/dashboard/money/accounts/${acc.id}`}
-                        className="px-3 py-1.5 rounded-lg bg-surface-container-high text-on-surface text-xs font-medium"
-                      >
+                      <Link href={`/dashboard/money/accounts/${acc.id}`} className="inline-flex items-center min-h-10 px-3 rounded-xl bg-surface-container-high text-on-surface text-xs font-medium">
                         Graph
                       </Link>
                     </div>
-                  </div>
+                  </li>
                 ))}
-              </div>
+              </ul>
             )}
-          </div>
+          </section>
         </div>
       )}
 
-      {/* TAB 4: TRANSACTIONS */}
+      {/* ───────── TAB: Activity ───────── */}
       {activeTab === "transactions" && (
-        <div
-          role="tabpanel"
-          aria-labelledby={`${tabsId}-tab-transactions`}
-          tabIndex={0}
-          className="space-y-3"
-        >
-          <div className="flex flex-wrap items-center gap-1.5">
+        <div role="tabpanel" aria-labelledby={`${tabsId}-tab-transactions`} tabIndex={0} className="space-y-4 focus:outline-none">
+          <fieldset className="flex gap-1.5 overflow-x-auto no-scrollbar">
+            <legend className="sr-only">Filter activity by type</legend>
             {(
               [
-                { id: "all", label: "All Entries" },
-                { id: "cashflow", label: "Cashflow Only (Spending/Income)" },
-                { id: "investments", label: "Investment Entries" },
+                { id: "all", label: "All" },
+                { id: "cashflow", label: "Cashflow" },
+                { id: "investments", label: "Investments" },
                 { id: "transfers", label: "Transfers" },
               ] as const
             ).map((f) => (
-              <button
+              <label
                 key={f.id}
-                type="button"
-                onClick={() => setTxScopeFilter(f.id)}
-                className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
-                  txScopeFilter === f.id
-                    ? "bg-stitch-primary/15 border-stitch-primary text-stitch-primary"
-                    : "bg-surface-container border-surface-container-high text-on-surface-variant hover:text-on-surface"
-                }`}
+                className="shrink-0 cursor-pointer rounded-full border border-surface-container-high bg-surface-container px-3.5 py-2 text-xs font-medium text-on-surface-variant hover:text-on-surface has-[:checked]:border-stitch-primary has-[:checked]:bg-stitch-primary/15 has-[:checked]:text-stitch-primary has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-stitch-primary"
               >
+                <input
+                  type="radio"
+                  name="tx-scope"
+                  value={f.id}
+                  checked={txScopeFilter === f.id}
+                  onChange={() => setTxScopeFilter(f.id)}
+                  className="sr-only"
+                />
+                {txScopeFilter === f.id && <Check className="inline w-3 h-3 mr-1 -mt-0.5" aria-hidden="true" />}
                 {f.label}
-              </button>
+              </label>
             ))}
-          </div>
+          </fieldset>
 
-          {filteredTransactions.length === 0 ? (
-            <div className="py-8 text-center rounded-2xl bg-surface-container/60 border border-dashed border-surface-container-high">
-              <Receipt className="w-10 h-10 text-on-surface-variant opacity-40 mx-auto mb-2" />
-              <p className="text-sm text-on-surface-variant">No matching transactions</p>
-              <Link
-                href="/dashboard/money/transactions/new"
-                className="text-xs text-stitch-primary font-medium hover:underline mt-1 inline-block"
-              >
-                Record an entry
-              </Link>
-            </div>
-          ) : (
-            <div className="space-y-2">{filteredTransactions.map(renderTxRow)}</div>
-          )}
+          {filteredTransactions.length === 0
+            ? emptyState("No matching activity", "Record an entry", "/dashboard/money/transactions/new")
+            : renderGroupedList(groupedTransactions)}
         </div>
       )}
 
-      <FilePreviewModal
-        isOpen={!!previewFile}
-        onClose={() => setPreviewFile(null)}
-        file={previewFile}
-      />
+      <FilePreviewModal isOpen={!!previewFile} onClose={() => setPreviewFile(null)} file={previewFile} />
     </div>
   );
 }

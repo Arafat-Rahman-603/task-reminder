@@ -121,7 +121,7 @@ export default function McpScopeSelector({
         <span className="block text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
           Allowed Actions
         </span>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           {ACTION_OPTIONS.map((opt) => {
             const enabled = normalized[opt.key];
             return (

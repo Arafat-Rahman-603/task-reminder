@@ -18,7 +18,7 @@ export default async function AccountDetailPage(props: {
   }
 
   return (
-    <div className="w-full min-h-full max-w-lg mx-auto md:max-w-5xl">
+    <div className="w-full min-h-full max-w-5xl mx-auto">
       <AccountDetailClient account={account} transactions={transactions} />
     </div>
   );
