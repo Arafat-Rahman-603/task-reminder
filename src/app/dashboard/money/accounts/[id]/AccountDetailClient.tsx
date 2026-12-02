@@ -174,7 +174,6 @@ export default function AccountDetailClient({
 
       {/* Hero */}
       <section className="money-rise money-mesh relative overflow-hidden rounded-3xl p-5 sm:p-7 shadow-xl border border-surface-container-high space-y-5">
-        <div className="money-grain pointer-events-none absolute inset-0" aria-hidden="true" />
         <div className="relative flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-4 min-w-0">
             <span

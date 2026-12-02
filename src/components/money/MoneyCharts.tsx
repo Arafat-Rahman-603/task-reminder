@@ -36,8 +36,10 @@ function formatCompactAxis(value: number): string {
 
 export function AccountsOverviewChart({
   metrics,
+  showSplit = true,
 }: {
   metrics: MoneyOverviewMetrics;
+  showSplit?: boolean;
 }) {
   const titleId = useId();
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -50,11 +52,11 @@ export function AccountsOverviewChart({
   const invDash = (invPct / 100) * circumference;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <div className={`grid grid-cols-1 gap-4 ${showSplit ? "lg:grid-cols-3" : ""}`}>
       {/* All-Accounts Comparison Chart — fluid HTML/CSS bars so labels never clip on narrow viewports */}
       <figure
         aria-labelledby={titleId}
-        className="lg:col-span-2 rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-6 shadow-md space-y-4 min-w-0"
+        className={`${showSplit ? "lg:col-span-2 " : ""}rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-6 shadow-md space-y-4 min-w-0`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -172,6 +174,7 @@ export function AccountsOverviewChart({
       </figure>
 
       {/* Wealth Allocation Donut */}
+      {showSplit && (
       <figure className="rounded-3xl bg-surface-container/70 border border-surface-container-high p-4 sm:p-6 shadow-md flex flex-col justify-between space-y-4 min-w-0">
         <div>
           <h3 className="text-sm font-bold text-on-surface flex items-center gap-2">
@@ -259,6 +262,7 @@ export function AccountsOverviewChart({
           Liquid cash is {liquidPct}% and Investments are {invPct}% of total positive wealth.
         </figcaption>
       </figure>
+      )}
     </div>
   );
 }

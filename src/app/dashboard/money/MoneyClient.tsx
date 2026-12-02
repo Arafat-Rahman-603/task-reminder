@@ -11,7 +11,6 @@ import {
   TrendingUp,
   TrendingDown,
   Wallet,
-  LayoutList,
   Trash2,
   Image as ImageIcon,
   CalendarClock,
@@ -25,7 +24,6 @@ import {
   Smartphone,
   PiggyBank,
   Landmark,
-  Sparkles,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -519,11 +517,11 @@ export default function MoneyClient({
     return groups;
   }, [filteredTransactions]);
 
-  const tabItems: Array<{ key: MoneyTab; label: string; count?: number; icon: LucideIcon }> = [
-    { key: "overview", label: "Overview", icon: Sparkles },
-    { key: "accounts", label: "Accounts", count: accounts.length, icon: Building2 },
-    { key: "investments", label: "Investments", count: metrics.investmentAccounts.length + investments.length, icon: Briefcase },
-    { key: "transactions", label: "Activity", count: transactions.length, icon: LayoutList },
+  const tabItems: Array<{ key: MoneyTab; label: string; count?: number }> = [
+    { key: "overview", label: "Overview" },
+    { key: "accounts", label: "Accounts", count: accounts.length },
+    { key: "investments", label: "Investments", count: metrics.investmentAccounts.length + investments.length },
+    { key: "transactions", label: "Activity", count: transactions.length },
   ];
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
@@ -620,20 +618,13 @@ export default function MoneyClient({
     </div>
   );
 
+  const hasCashflow = metrics.monthlyCashflow.some((m) => m.income !== 0 || m.expense !== 0);
   const allocLiquid = Math.max(0, metrics.wealthSplit.liquidPercent);
   const allocInv = Math.max(0, metrics.wealthSplit.investmentPercent);
 
   const quickActions: Array<{ label: string; icon: LucideIcon; href?: string; onClick?: () => void; primary?: boolean }> = [
     { label: "New entry", icon: PlusCircle, href: "/dashboard/money/transactions/new", primary: true },
     { label: "Add account", icon: Building2, href: "/dashboard/money/accounts/new" },
-    {
-      label: "Add holding",
-      icon: Briefcase,
-      onClick: () => {
-        setActiveTab("investments");
-        setShowAddHolding(true);
-      },
-    },
     { label: "Reminders", icon: CalendarClock, href: "/dashboard/money/reminders" },
   ];
 
@@ -648,7 +639,9 @@ export default function MoneyClient({
           <p className="text-xs font-semibold uppercase tracking-[0.18em] text-stitch-primary">Finance &amp; Wealth</p>
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-on-surface">Money &amp; Investments</h1>
         </div>
-        <FilterSystem filters={MONEY_FILTERS} appliedState={filters} onApply={(f) => setFilters(f)} />
+        {activeTab === "transactions" && (
+          <FilterSystem filters={MONEY_FILTERS} appliedState={filters} onApply={(f) => setFilters(f)} />
+        )}
       </header>
 
       {/* ───────── Hero: Wealth command center ───────── */}
@@ -656,15 +649,9 @@ export default function MoneyClient({
         aria-labelledby={`${tabsId}-networth`}
         className="money-rise money-mesh relative overflow-hidden rounded-3xl border border-surface-container-high p-5 sm:p-7 shadow-xl"
       >
-        <div className="money-grain pointer-events-none absolute inset-0" aria-hidden="true" />
         <div className="relative grid gap-6 lg:grid-cols-[1.4fr_1fr] lg:items-end">
           <div className="space-y-4 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-surface-container/80 border border-surface-container-high px-2.5 py-1 text-[11px] font-semibold text-on-surface-variant">
-                <span className="w-1.5 h-1.5 rounded-full bg-stitch-primary" aria-hidden="true" />
-                {accounts.length} account{accounts.length !== 1 ? "s" : ""} · {investments.length} holding
-                {investments.length !== 1 ? "s" : ""}
-              </span>
+            <div className="flex flex-wrap items-center gap-2 empty:hidden">
               {thisMonth && thisMonth.net !== 0 && (
                 <span
                   className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold ${
@@ -721,7 +708,7 @@ export default function MoneyClient({
 
           {/* Right: trend + quick actions */}
           <div className="space-y-4">
-            {metrics.monthlyCashflow.some((m) => m.income !== 0 || m.expense !== 0) ? (
+            {hasCashflow && (
               <div className="rounded-2xl border border-surface-container-high bg-surface-container/70 backdrop-blur p-3.5">
                 <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
                   <span className="font-semibold">6-month net cashflow</span>
@@ -729,18 +716,8 @@ export default function MoneyClient({
                 </div>
                 <NetSparkline series={metrics.monthlyCashflow} />
               </div>
-            ) : (
-              <div className="rounded-2xl border border-dashed border-surface-container-high bg-surface-container/50 p-3.5 flex items-start gap-3">
-                <span className="grid place-items-center w-9 h-9 rounded-xl bg-stitch-primary/15 text-stitch-primary shrink-0">
-                  <Sparkles className="w-4 h-4" aria-hidden="true" />
-                </span>
-                <div className="text-[11px] leading-relaxed text-on-surface-variant">
-                  <p className="text-xs font-semibold text-on-surface">Your trend appears here</p>
-                  Record income, spending or investment activity and Manageo will chart your monthly cashflow.
-                </div>
-              </div>
             )}
-            <nav aria-label="Quick money actions" className="grid grid-cols-2 gap-2">
+            <nav aria-label="Quick money actions" className="grid grid-cols-2 gap-2 [&>:first-child]:col-span-2">
               {quickActions.map((a) => {
                 const Icon = a.icon;
                 const cls = `inline-flex items-center justify-center gap-2 min-h-11 rounded-xl px-3 text-xs font-semibold transition-colors ${
@@ -771,23 +748,23 @@ export default function MoneyClient({
           {
             label: "Liquid cash",
             value: formatMoney(metrics.liquidCashTotal, cur),
-            sub: `Cash, bank, mobile & credit · ${metrics.liquidAccounts.length + metrics.creditAccounts.length} accounts`,
+            sub: "Cash, bank, mobile & cards",
             icon: Wallet,
             tone: "bg-emerald-500/15 text-emerald-500",
             valueCls: "text-on-surface",
           },
           {
-            label: "Investment portfolio",
+            label: "Investments",
             value: formatMoney(metrics.totalPortfolioValue, cur),
-            sub: `${metrics.investmentRoiPercent >= 0 ? "+" : ""}${metrics.investmentRoiPercent}% ROI · return ${formatMoney(metrics.totalInvestmentNetReturn, cur)}`,
+            sub: `${metrics.investmentRoiPercent >= 0 ? "+" : ""}${metrics.investmentRoiPercent}% return`,
             icon: Briefcase,
             tone: "bg-indigo-500/15 text-indigo-400",
             valueCls: "text-on-surface",
           },
           {
-            label: "Liquid cashflow",
+            label: "Cashflow",
             value: `${metrics.netCashflow >= 0 ? "+" : ""}${formatMoney(metrics.netCashflow, cur)}`,
-            sub: `In ${formatMoney(metrics.liquidIncome, cur)} · Out ${formatMoney(metrics.liquidExpense, cur)} · excl. investments`,
+            sub: `In ${formatMoney(metrics.liquidIncome, cur)} · Out ${formatMoney(metrics.liquidExpense, cur)}`,
             icon: metrics.netCashflow >= 0 ? TrendingUp : TrendingDown,
             tone: metrics.netCashflow >= 0 ? "bg-emerald-500/15 text-emerald-500" : "bg-rose-500/15 text-rose-500",
             valueCls: metrics.netCashflow >= 0 ? "text-emerald-500" : "text-rose-500",
@@ -820,7 +797,7 @@ export default function MoneyClient({
           aria-label="Money and Investments views"
           className="flex gap-1 overflow-x-auto no-scrollbar rounded-2xl border border-surface-container-high bg-surface-container/70 p-1 scroll-px-2"
         >
-          {tabItems.map(({ key, label, count, icon: Icon }, idx) => (
+          {tabItems.map(({ key, label, count }, idx) => (
             <button
               key={key}
               id={`${tabsId}-tab-${key}`}
@@ -835,7 +812,6 @@ export default function MoneyClient({
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
               className="relative flex-1 min-w-max inline-flex items-center justify-center gap-1.5 min-h-10 px-3.5 rounded-xl text-xs font-semibold text-on-surface-variant hover:text-on-surface transition-colors aria-selected:bg-surface-container-high aria-selected:text-on-surface aria-selected:after:absolute aria-selected:after:inset-x-4 aria-selected:after:bottom-1 aria-selected:after:border-b-2 aria-selected:after:border-stitch-primary aria-selected:after:content-[''] focus-visible:outline-2 focus-visible:outline-stitch-primary"
             >
-              <Icon className="w-3.5 h-3.5" aria-hidden="true" />
               {label}
               {count !== undefined && (
                 <span className="rounded-md bg-surface-container px-1.5 py-px text-[10px] tabular-nums">{count}</span>
@@ -848,9 +824,9 @@ export default function MoneyClient({
       {/* ───────── TAB: Overview ───────── */}
       {activeTab === "overview" && (
         <div role="tabpanel" aria-labelledby={`${tabsId}-tab-overview`} tabIndex={0} className="space-y-5 focus:outline-none">
-          <AccountsOverviewChart metrics={metrics} />
-          <div className="grid gap-5 xl:grid-cols-[1.5fr_1fr]">
-            <CashflowTrendChart metrics={metrics} />
+          {accounts.length > 1 && <AccountsOverviewChart metrics={metrics} showSplit={false} />}
+          <div className={`grid gap-5 ${hasCashflow ? "xl:grid-cols-[1.5fr_1fr]" : ""}`}>
+            {hasCashflow && <CashflowTrendChart metrics={metrics} />}
             <section aria-labelledby={`${tabsId}-recent`} className="space-y-2.5 min-w-0">
               <div className="flex items-center justify-between px-1">
                 <h2 id={`${tabsId}-recent`} className="text-sm font-bold text-on-surface">Recent activity</h2>
