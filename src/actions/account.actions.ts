@@ -5,6 +5,14 @@ import Account from "@/models/Account";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+const createAccountSchema = z.object({
+  name: z.string().trim().min(1, "Account name is required").max(120),
+  type: z.enum(["cash", "checking", "savings", "mobile", "credit", "investment"]),
+  currency: z.string().trim().min(1).max(10).optional(),
+  balance: z.number().finite(),
+});
 
   interface AccountDoc {
   balance?: string | { $numberDecimal?: string } | { toString(): string };
@@ -30,13 +38,16 @@ export async function createAccount(data: {
       throw new Error("Unauthorized");
     }
 
+    const validated = createAccountSchema.parse(data);
     await dbConnect();
-  const userId = session.user.id;
+    const userId = session.user.id;
 
     const account = await Account.create({
-      ...data,
+      name: validated.name,
+      type: validated.type,
+      currency: validated.currency || "BDT",
       userId,
-      balance: data.balance.toString(),
+      balance: validated.balance.toString(),
     });
 
     revalidatePath("/dashboard/money");

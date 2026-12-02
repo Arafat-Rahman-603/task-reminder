@@ -149,6 +149,33 @@ describe("Money & Investment Analytics Engine", () => {
     expect(getCurrencySymbol("BDT")).toBe("৳");
   });
 
+  it("treats credit card bill payments as debt repayment, not household income", () => {
+    const metrics = computeMoneyOverviewMetrics({
+      accounts: [{ _id: "cc", name: "Visa", type: "credit", currency: "BDT", balance: -3000 }],
+      transactions: [
+        {
+          _id: "c1",
+          amount: 5000,
+          date: "2026-11-02T00:00:00.000Z",
+          description: "Online shopping",
+          type: "expense",
+          accountId: { _id: "cc", name: "Visa", type: "credit" },
+        },
+        {
+          _id: "c2",
+          amount: 2000,
+          date: "2026-11-20T00:00:00.000Z",
+          description: "Card bill payment",
+          type: "income",
+          accountId: { _id: "cc", name: "Visa", type: "credit" },
+        },
+      ],
+    });
+    expect(metrics.liquidExpense).toBe(5000);
+    expect(metrics.liquidIncome).toBe(0);
+    expect(metrics.netWorth).toBe(-3000);
+  });
+
   it("classifies legacy investment-account transactions heuristically when investmentAction is absent", () => {
     expect(
       classifyInvestmentTxKind({

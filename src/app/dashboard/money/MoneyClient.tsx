@@ -232,13 +232,24 @@ function AccountCard({
       </div>
 
       <div className="mt-4 flex flex-col @[15rem]:flex-row @[15rem]:items-end @[15rem]:justify-between gap-2">
-        <p
-          className={`text-xl font-extrabold tracking-tight tabular-nums ${
-            acc.balance < 0 ? "text-rose-500" : "text-on-surface"
-          }`}
-        >
-          {formatMoney(acc.balance, acc.currency)}
-        </p>
+        <div>
+          {isCredit && (
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">Outstanding due</p>
+          )}
+          <p
+            className={`text-xl font-extrabold tracking-tight tabular-nums ${
+              isCredit
+                ? acc.balance < 0
+                  ? "text-amber-500"
+                  : "text-on-surface"
+                : acc.balance < 0
+                ? "text-rose-500"
+                : "text-on-surface"
+            }`}
+          >
+            {formatMoney(isCredit ? Math.max(0, -acc.balance) : acc.balance, acc.currency)}
+          </p>
+        </div>
         <span className="text-[11px] font-medium text-stitch-primary inline-flex items-center gap-1">
           {isInv ? "Performance" : "Graph & ledger"}
           <ArrowRight className="w-3 h-3" aria-hidden="true" />
@@ -654,7 +665,7 @@ export default function MoneyClient({
                 {accounts.length} account{accounts.length !== 1 ? "s" : ""} · {investments.length} holding
                 {investments.length !== 1 ? "s" : ""}
               </span>
-              {thisMonth && (
+              {thisMonth && thisMonth.net !== 0 && (
                 <span
                   className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold ${
                     thisMonth.net >= 0 ? "bg-emerald-500/15 text-emerald-500" : "bg-rose-500/15 text-rose-500"
@@ -677,6 +688,11 @@ export default function MoneyClient({
             </div>
 
             {/* Allocation bar */}
+            {allocLiquid + allocInv === 0 ? (
+              <p className="max-w-xl text-xs text-on-surface-variant">
+                Add a balance to an account to see how your wealth splits between cash and investments.
+              </p>
+            ) : (
             <div className="space-y-2 max-w-xl">
               <div
                 className="flex h-3 w-full overflow-hidden rounded-full bg-surface-container-high"
@@ -700,17 +716,28 @@ export default function MoneyClient({
                 </span>
               </div>
             </div>
+            )}
           </div>
 
           {/* Right: trend + quick actions */}
           <div className="space-y-4">
-            {metrics.monthlyCashflow.length > 1 && (
+            {metrics.monthlyCashflow.some((m) => m.income !== 0 || m.expense !== 0) ? (
               <div className="rounded-2xl border border-surface-container-high bg-surface-container/70 backdrop-blur p-3.5">
                 <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
                   <span className="font-semibold">6-month net cashflow</span>
                   <span>Savings rate {metrics.savingsRatePercent}%</span>
                 </div>
                 <NetSparkline series={metrics.monthlyCashflow} />
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-surface-container-high bg-surface-container/50 p-3.5 flex items-start gap-3">
+                <span className="grid place-items-center w-9 h-9 rounded-xl bg-stitch-primary/15 text-stitch-primary shrink-0">
+                  <Sparkles className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <div className="text-[11px] leading-relaxed text-on-surface-variant">
+                  <p className="text-xs font-semibold text-on-surface">Your trend appears here</p>
+                  Record income, spending or investment activity and Manageo will chart your monthly cashflow.
+                </div>
               </div>
             )}
             <nav aria-label="Quick money actions" className="grid grid-cols-2 gap-2">

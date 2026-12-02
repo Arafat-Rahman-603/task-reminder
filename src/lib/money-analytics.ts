@@ -374,6 +374,11 @@ export function computeMoneyOverviewMetrics(input: {
       continue;
     }
 
+    // Credit card bill payments reduce debt — they are not household income
+    if (accType === "credit" && tx.type === "income") {
+      continue;
+    }
+
     // Spending / Banking / Cash / Credit cashflow
     if (tx.type === "income") {
       liquidIncomeCents += amtCents;

@@ -6,7 +6,7 @@ import Account from "@/models/Account";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
-import { calculateNewBalance } from "@/lib/finance";
+import { calculateNewBalance, toCents, toDecimal } from "@/lib/finance";
 import { z } from "zod";
 import { deleteAttachments, deleteImage } from "./cloudinary.actions";
 import { checkAccountLowBalance } from "./financialReminder.actions";
@@ -184,6 +184,82 @@ export async function createTransaction(data: {
   } catch (error: unknown) {
     const err = error as Error;
     return { success: false, error: err.message || "Failed to create transaction" };
+  }
+}
+
+const revalueInvestmentSchema = z.object({
+  accountId: z.string().min(1, "Account is required"),
+  newValue: z.number().min(0, "Current value cannot be negative"),
+  date: z.string().min(1, "Date is required"),
+  note: z.string().max(300).optional(),
+});
+
+/**
+ * Mark an investment account to its current market value.
+ * The difference vs. the stored balance is recorded as a Profit (return)
+ * or Loss entry so the account history and ROI stay accurate.
+ */
+export async function revalueInvestmentAccount(data: {
+  accountId: string;
+  newValue: number;
+  date: string;
+  note?: string;
+}) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session || !session.user) throw new Error("Unauthorized");
+
+    const validated = revalueInvestmentSchema.parse(data);
+    await dbConnect();
+    const userId = session.user.id;
+
+    const account = await Account.findOne({ _id: validated.accountId, userId });
+    if (!account) throw new Error("Account not found or access denied");
+    if (account.type !== "investment") {
+      throw new Error("Market value updates are only available for investment accounts");
+    }
+
+    const currentBalance = parseFloat(account.balance.toString());
+    const diffCents = toCents(validated.newValue) - toCents(currentBalance);
+    if (diffCents === 0) {
+      return { success: true, unchanged: true, difference: 0 };
+    }
+
+    const isGain = diffCents > 0;
+    const diff = toDecimal(Math.abs(diffCents));
+    const txType: "income" | "expense" = isGain ? "income" : "expense";
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    account.balance = calculateNewBalance(currentBalance, diff, txType).toString() as any;
+
+    const transaction = await Transaction.create({
+      userId,
+      amount: diff.toString(),
+      currency: account.currency,
+      date: new Date(validated.date),
+      accountId: account._id,
+      description:
+        validated.note?.trim() ||
+        (isGain ? "Market value gain (revaluation)" : "Market value loss (revaluation)"),
+      type: txType,
+      investmentAction: isGain ? "return" : "loss",
+      tags: ["revaluation"],
+    });
+
+    await account.save();
+
+    revalidatePath("/dashboard/money");
+    revalidatePath(`/dashboard/money/accounts/${validated.accountId}`);
+    revalidatePath("/dashboard");
+    return {
+      success: true,
+      unchanged: false,
+      difference: isGain ? diff : -diff,
+      transaction: serializeDoc(transaction),
+    };
+  } catch (error: unknown) {
+    const err = error as Error;
+    return { success: false, error: err.message || "Failed to update market value" };
   }
 }
 
