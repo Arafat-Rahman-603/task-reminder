@@ -3,7 +3,6 @@ import { getTransactionsByAccount } from "@/actions/transaction.actions";
 import AccountDetailClient from "./AccountDetailClient";
 import { notFound } from "next/navigation";
 
-
 export default async function AccountDetailPage(props: {
   params: Promise<{ id: string }>;
 }) {
@@ -11,7 +10,7 @@ export default async function AccountDetailPage(props: {
   const accountId = params.id;
   const [{ account }, { transactions }] = await Promise.all([
     getAccountById(accountId),
-    getTransactionsByAccount(accountId)
+    getTransactionsByAccount(accountId),
   ]);
 
   if (!account) {
@@ -19,7 +18,7 @@ export default async function AccountDetailPage(props: {
   }
 
   return (
-    <div className="w-full min-h-full max-w-lg mx-auto md:max-w-4xl">
+    <div className="w-full min-h-full max-w-lg mx-auto md:max-w-5xl">
       <AccountDetailClient account={account} transactions={transactions} />
     </div>
   );

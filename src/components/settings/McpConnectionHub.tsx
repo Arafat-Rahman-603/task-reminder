@@ -15,14 +15,22 @@ import {
   Trash2,
   Unplug,
   AlertTriangle,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   createUserOAuthClient,
   deleteUserOAuthClient,
   revokeUserOAuthSession,
+  updateUserOAuthSessionScopes,
   type SafeOAuthClientInfo,
   type SafeOAuthSessionInfo,
 } from "@/actions/mcp.actions";
+import McpScopeSelector from "@/components/settings/McpScopeSelector";
+import {
+  normalizeMcpScopes,
+  summarizeMcpRestrictions,
+  type NormalizedMcpScopes,
+} from "@/lib/mcp-scopes";
 
 type PlatformTabId = "chatgpt" | "claude" | "cursor" | "cli";
 
@@ -93,6 +101,9 @@ export default function McpConnectionHub({
     clientSecret?: string;
   } | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingSessionScopes, setEditingSessionScopes] =
+    useState<NormalizedMcpScopes | null>(null);
 
   const isLocalOrigin =
     originUrl.includes("localhost") || originUrl.includes("127.0.0.1");
@@ -233,6 +244,21 @@ export default function McpConnectionHub({
       setClientError(res.error || "Failed to disconnect OAuth app");
       return;
     }
+    await onRefresh();
+  };
+
+  const handleSaveSessionScopes = async (id: string) => {
+    if (!editingSessionScopes) return;
+    setBusyActionId(`session-scopes-${id}`);
+    setClientError(null);
+    const res = await updateUserOAuthSessionScopes(id, editingSessionScopes);
+    setBusyActionId(null);
+    if (!res.success) {
+      setClientError(res.error || "Failed to update connection restrictions");
+      return;
+    }
+    setEditingSessionId(null);
+    setEditingSessionScopes(null);
     await onRefresh();
   };
 
@@ -850,48 +876,114 @@ export default function McpConnectionHub({
           </p>
         ) : (
           <div className="space-y-2.5">
-            {oauthSessions.map((s) => (
-              <div
-                key={s.id}
-                className="rounded-xl bg-surface-container-low/60 border border-surface-container-high p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-bold text-on-surface">{s.clientName}</span>
-                    <span className="text-[11px] text-on-surface-variant">
-                      Workspace: {s.workspaceName}
-                    </span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-semibold">
-                      Connected
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-on-surface-variant">
-                    <span>Granted scopes:</span>
-                    {(["read", "write", "finance", "delete"] as const)
-                      .filter((sc) => s.scopes[sc])
-                      .map((sc) => (
-                        <span
-                          key={sc}
-                          className="px-1.5 py-0.5 rounded bg-surface-container border border-surface-container-high capitalize text-on-surface"
-                        >
-                          {sc}
-                        </span>
-                      ))}
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={busyActionId === `session-${s.id}`}
-                  onClick={() => handleRevokeSession(s.id)}
-                  aria-label={`Disconnect ${s.clientName}`}
-                  className="w-full sm:w-auto justify-center min-h-10 sm:min-h-8 shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-500/25 bg-red-500/5 hover:bg-red-500/15 text-xs font-medium text-red-500 disabled:opacity-50"
+            {oauthSessions.map((s) => {
+              const summary = summarizeMcpRestrictions(s.scopes);
+              const isEditingThis = editingSessionId === s.id && editingSessionScopes;
+              return (
+                <div
+                  key={s.id}
+                  className="rounded-xl bg-surface-container-low/60 border border-surface-container-high p-3.5 space-y-3"
                 >
-                  <Unplug className="w-3.5 h-3.5" />
-                  Disconnect
-                </button>
-              </div>
-            ))}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold text-on-surface">{s.clientName}</span>
+                        <span className="text-[11px] text-on-surface-variant">
+                          Workspace: {s.workspaceName}
+                        </span>
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-semibold">
+                          Connected
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-on-surface-variant">
+                        <span>Actions:</span>
+                        {(["read", "write", "delete"] as const)
+                          .filter((sc) => s.scopes[sc])
+                          .map((sc) => (
+                            <span
+                              key={sc}
+                              className="px-1.5 py-0.5 rounded bg-surface-container border border-surface-container-high capitalize text-on-surface"
+                            >
+                              {sc}
+                            </span>
+                          ))}
+                        <span className="mx-0.5">|</span>
+                        {summary.blockedModules.length === 0 ? (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500 font-medium">
+                            All non-Vault modules
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-500 font-medium">
+                            Blocked: {summary.blockedModules.map((b) => b.label.split(" ")[0]).join(", ")}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isEditingThis) {
+                            setEditingSessionId(null);
+                            setEditingSessionScopes(null);
+                          } else {
+                            setEditingSessionId(s.id);
+                            setEditingSessionScopes(
+                              normalizeMcpScopes(s.scopes, Boolean(s.scopes.finance))
+                            );
+                          }
+                        }}
+                        className="flex-1 sm:flex-initial justify-center min-h-10 sm:min-h-8 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-surface-container-high bg-surface-container hover:bg-surface-container-high text-xs font-medium text-on-surface"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-stitch-primary" />
+                        {isEditingThis ? "Close" : "Restrictions"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyActionId === `session-${s.id}`}
+                        onClick={() => handleRevokeSession(s.id)}
+                        aria-label={`Disconnect ${s.clientName}`}
+                        className="flex-1 sm:flex-initial justify-center min-h-10 sm:min-h-8 shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-500/25 bg-red-500/5 hover:bg-red-500/15 text-xs font-medium text-red-500 disabled:opacity-50"
+                      >
+                        <Unplug className="w-3.5 h-3.5" />
+                        Disconnect
+                      </button>
+                    </div>
+                  </div>
+
+                  {isEditingThis && (
+                    <div className="pt-3 border-t border-surface-container-high space-y-3">
+                      <McpScopeSelector
+                        compact
+                        value={editingSessionScopes}
+                        onChange={setEditingSessionScopes}
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSessionId(null);
+                            setEditingSessionScopes(null);
+                          }}
+                          className="px-3 py-1.5 rounded-lg text-xs text-on-surface-variant"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyActionId === `session-scopes-${s.id}`}
+                          onClick={() => handleSaveSessionScopes(s.id)}
+                          className="px-3.5 py-1.5 rounded-lg bg-stitch-primary text-on-primary text-xs font-semibold disabled:opacity-50"
+                        >
+                          Save Restrictions
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>

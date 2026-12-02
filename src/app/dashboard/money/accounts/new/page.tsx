@@ -5,11 +5,13 @@ import { useRouter } from "next/navigation";
 import { createAccount } from "@/actions/account.actions";
 import Link from "next/link";
 import { ArrowLeft, Loader2, Building2 } from "lucide-react";
+import { getCurrencySymbol } from "@/lib/money-analytics";
 
 export default function NewAccountPage() {
   const router = useRouter();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [currency, setCurrency] = useState("BDT");
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -104,7 +106,8 @@ export default function NewAccountPage() {
               <select
                 id="currency"
                 name="currency"
-                defaultValue="BDT"
+                value={currency}
+                onChange={(e) => setCurrency(e.target.value)}
                 className="w-full h-12 px-3.5 rounded-xl bg-surface-container-high/60 text-on-surface text-sm focus:outline-none focus:bg-surface-container-high transition-all"
               >
                 <option value="BDT">BDT (৳)</option>
@@ -120,7 +123,7 @@ export default function NewAccountPage() {
           <div className="flex flex-col gap-1.5">
             <label htmlFor="balance" className="text-xs font-medium text-on-surface-variant">Starting Balance</label>
             <div className="relative">
-              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-on-surface-variant font-medium text-sm">৳</span>
+              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-on-surface-variant font-medium text-sm">{getCurrencySymbol(currency)}</span>
               <input
                 id="balance"
                 name="balance"

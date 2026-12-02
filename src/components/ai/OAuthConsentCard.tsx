@@ -1,7 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { ShieldCheck, Check, X, Layers, Lock, AlertTriangle } from "lucide-react";
+import { ShieldCheck, X, Layers, Lock, AlertTriangle } from "lucide-react";
+import McpScopeSelector from "@/components/settings/McpScopeSelector";
+import {
+  normalizeMcpScopes,
+  type IMcpKeyScopes,
+  type NormalizedMcpScopes,
+} from "@/lib/mcp-scopes";
 
 export interface OAuthConsentWorkspace {
   id: string;
@@ -10,12 +16,7 @@ export interface OAuthConsentWorkspace {
   role: string;
 }
 
-export interface OAuthConsentScopes {
-  read: boolean;
-  write: boolean;
-  delete: boolean;
-  finance: boolean;
-}
+export type OAuthConsentScopes = IMcpKeyScopes;
 
 interface OAuthConsentCardProps {
   clientId: string;
@@ -31,33 +32,6 @@ interface OAuthConsentCardProps {
   workspaces: OAuthConsentWorkspace[];
   initialScopes: OAuthConsentScopes;
 }
-
-const SCOPE_OPTIONS: {
-  key: keyof OAuthConsentScopes;
-  label: string;
-  description: string;
-}[] = [
-  {
-    key: "read",
-    label: "Read workspace data",
-    description: "View tasks, routines, notes, ideas, custom sections, and summary insights.",
-  },
-  {
-    key: "write",
-    label: "Create & update items",
-    description: "Create or modify tasks, toggle completions, and update notes or custom records.",
-  },
-  {
-    key: "finance",
-    label: "Access finance overview",
-    description: "Read personal accounts, transactions, and record entries when authorized.",
-  },
-  {
-    key: "delete",
-    label: "Delete records",
-    description: "Remove tasks or workspace items when explicitly instructed.",
-  },
-];
 
 export function OAuthConsentCard({
   clientId,
@@ -76,7 +50,9 @@ export function OAuthConsentCard({
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(
     workspaces[0]?.id ?? ""
   );
-  const [scopes, setScopes] = useState<OAuthConsentScopes>(initialScopes);
+  const [scopes, setScopes] = useState<NormalizedMcpScopes>(() =>
+    normalizeMcpScopes(initialScopes, Boolean(initialScopes.finance))
+  );
   const [submitting, setSubmitting] = useState<"approve" | "deny" | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -133,12 +109,8 @@ export function OAuthConsentCard({
     }
   }
 
-  function toggleScope(key: keyof OAuthConsentScopes) {
-    setScopes((prev) => ({ ...prev, [key]: !prev[key] }));
-  }
-
   return (
-    <div className="w-full max-w-lg rounded-2xl border border-outline-variant bg-surface-container p-6 sm:p-8 shadow-xl">
+    <div className="w-full max-w-2xl rounded-2xl border border-outline-variant bg-surface-container p-6 sm:p-8 shadow-xl">
       <div className="flex items-start gap-3.5 mb-6">
         <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary-container text-on-primary-container">
           <ShieldCheck className="h-5 w-5" />
@@ -149,7 +121,7 @@ export function OAuthConsentCard({
           </h1>
           <p className="mt-1 text-sm text-on-surface-variant">
             <span className="font-medium text-on-surface">{clientName}</span> wants to
-            connect to your Manageo MCP server.
+            connect to your Manageo MCP server. Choose which workspace and modules to share.
           </p>
         </div>
       </div>
@@ -195,49 +167,12 @@ export function OAuthConsentCard({
         )}
       </div>
 
-      <div className="mb-6">
-        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-on-surface-variant mb-2.5">
+      <div className="mb-6 space-y-3">
+        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-on-surface-variant">
           <Lock className="h-3.5 w-3.5" />
-          Requested Permissions
+          Permissions &amp; Module Restrictions
         </div>
-        <div className="space-y-2">
-          {SCOPE_OPTIONS.map((item) => {
-            const enabled = scopes[item.key];
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => toggleScope(item.key)}
-                className={`w-full flex items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
-                  enabled
-                    ? "border-stitch-primary/60 bg-primary-container/25"
-                    : "border-outline-variant bg-surface-container-low opacity-75"
-                }`}
-              >
-                <div
-                  className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
-                    enabled
-                      ? "border-stitch-primary bg-stitch-primary text-on-primary"
-                      : "border-outline-variant bg-surface-container"
-                  }`}
-                >
-                  {enabled && <Check className="h-3.5 w-3.5" />}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-on-surface">
-                    {item.label}
-                  </div>
-                  <div className="text-xs text-on-surface-variant mt-0.5">
-                    {item.description}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-        <p className="mt-2.5 text-xs text-on-surface-variant">
-          Vault items and encrypted secrets are always excluded from MCP access.
-        </p>
+        <McpScopeSelector value={scopes} onChange={setScopes} />
       </div>
 
       {errorMsg && (

@@ -19,7 +19,9 @@ const createTransactionSchema = z.object({
   categoryId: z.string().optional(),
   description: z.string().min(1, "Description is required"),
   type: z.enum(["income", "expense", "transfer"]),
+  investmentAction: z.enum(["deposit", "return", "withdraw", "loss"]).optional(),
   toAccountId: z.string().optional(), // required when type === 'transfer'
+  tags: z.array(z.string()).optional(),
   receiptUrl: z.string().optional(),
   receiptPublicId: z.string().optional(),
   attachments: z.array(z.object({
@@ -47,7 +49,9 @@ export async function createTransaction(data: {
   categoryId?: string;
   description: string;
   type: "income" | "expense" | "transfer";
+  investmentAction?: "deposit" | "return" | "withdraw" | "loss";
   toAccountId?: string;
+  tags?: string[];
   receiptUrl?: string;
   receiptPublicId?: string;
   attachments?: { url: string; publicId: string; resourceType?: string; originalFilename?: string; }[];
@@ -75,6 +79,9 @@ export async function createTransaction(data: {
       if (!validated.toAccountId) {
         throw new Error("toAccountId is required for transfer");
       }
+      if (validated.toAccountId === validated.accountId) {
+        throw new Error("Source and destination accounts must be different");
+      }
       const toAccount = await Account.findOne({ _id: validated.toAccountId, userId });
       if (!toAccount) {
         throw new Error("Destination account not found or access denied");
@@ -94,23 +101,27 @@ export async function createTransaction(data: {
         Transaction.create({
           userId,
           amount: validated.amount.toString(),
-          currency: validated.currency,
+          currency: validated.currency || account.currency,
           date: new Date(validated.date),
           accountId: validated.accountId,
+          toAccountId: validated.toAccountId,
           categoryId: validated.categoryId,
           description: validated.description,
           type: "transfer",
+          tags: validated.tags || [],
         }),
       ]);
       const txIn = await Transaction.create({
         userId,
         amount: validated.amount.toString(),
-        currency: validated.currency,
+        currency: validated.currency || toAccount.currency,
         date: new Date(validated.date),
         accountId: validated.toAccountId,
+        toAccountId: validated.accountId,
         description: `Transfer from: ${validated.description}`,
         type: "transfer",
         transferId: txOut._id,
+        tags: validated.tags || [],
       });
       // Link them
       txOut.transferId = txIn._id;
@@ -120,24 +131,41 @@ export async function createTransaction(data: {
       await checkAccountLowBalance(userId, account._id.toString(), parseFloat(account.balance.toString()));
 
       revalidatePath("/dashboard/money");
+      revalidatePath(`/dashboard/money/accounts/${validated.accountId}`);
+      revalidatePath(`/dashboard/money/accounts/${validated.toAccountId}`);
       revalidatePath("/dashboard");
       return { success: true, transaction: serializeDoc(txOut) };
     }
 
+    // Normalize investmentAction for investment accounts so balance math aligns
+    let resolvedType: "income" | "expense" = validated.type as "income" | "expense";
+    let resolvedInvestmentAction = validated.investmentAction;
+    if (account.type === "investment") {
+      if (resolvedInvestmentAction === "deposit" || resolvedInvestmentAction === "return") {
+        resolvedType = "income";
+      } else if (resolvedInvestmentAction === "withdraw" || resolvedInvestmentAction === "loss") {
+        resolvedType = "expense";
+      } else {
+        resolvedInvestmentAction = resolvedType === "income" ? "deposit" : "withdraw";
+      }
+    }
+
     // Income or Expense
-    const newBalance = calculateNewBalance(currentBalance, validated.amount, validated.type as "income" | "expense");
+    const newBalance = calculateNewBalance(currentBalance, validated.amount, resolvedType);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     account.balance = newBalance.toString() as any;
 
     const transaction = await Transaction.create({
       userId,
       amount: validated.amount.toString(),
-      currency: validated.currency,
+      currency: validated.currency || account.currency,
       date: new Date(validated.date),
       accountId: validated.accountId,
       categoryId: validated.categoryId,
       description: validated.description,
-      type: validated.type,
+      type: resolvedType,
+      ...(resolvedInvestmentAction ? { investmentAction: resolvedInvestmentAction } : {}),
+      ...(validated.tags ? { tags: validated.tags } : {}),
       receiptUrl: validated.receiptUrl,
       receiptPublicId: validated.receiptPublicId,
       attachments: validated.attachments,
@@ -145,11 +173,12 @@ export async function createTransaction(data: {
 
     await account.save();
 
-    if (validated.type === "expense") {
+    if (resolvedType === "expense") {
       await checkAccountLowBalance(userId, account._id.toString(), newBalance);
     }
 
     revalidatePath("/dashboard/money");
+    revalidatePath(`/dashboard/money/accounts/${validated.accountId}`);
     revalidatePath("/dashboard");
     return { success: true, transaction: serializeDoc(transaction) };
   } catch (error: unknown) {
@@ -172,7 +201,8 @@ export async function getRecentTransactions(limit = 10) {
     const transactions = await Transaction.find({ userId })
       .sort({ date: -1, createdAt: -1 })
       .limit(safeLimit)
-      .populate("accountId", "name")
+      .populate("accountId", "name type currency")
+      .populate("toAccountId", "name type currency")
       .lean();
 
     return { transactions: transactions.map(serializeDoc) };
@@ -191,7 +221,8 @@ export async function getTransactionsByAccount(accountId: string) {
 
     const transactions = await Transaction.find({ userId, accountId })
       .sort({ date: -1, createdAt: -1 })
-      .populate("accountId", "name")
+      .populate("accountId", "name type currency")
+      .populate("toAccountId", "name type currency")
       .lean();
 
     return { transactions: transactions.map(serializeDoc) };

@@ -24,6 +24,7 @@ import {
   Volume2,
   Square,
   Mic,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   getAiAndMcpSettings,
@@ -38,8 +39,14 @@ import {
   SafeOAuthSessionInfo,
 } from "@/actions/mcp.actions";
 import McpConnectionHub from "@/components/settings/McpConnectionHub";
+import McpScopeSelector from "@/components/settings/McpScopeSelector";
 import PlatformAiConfigCard from "@/components/admin/PlatformAiConfigCard";
 import type { WorkspaceInfo } from "@/components/WorkspaceSwitcher";
+import {
+  normalizeMcpScopes,
+  summarizeMcpRestrictions,
+  type NormalizedMcpScopes,
+} from "@/lib/mcp-scopes";
 import {
   getSharedVoiceAudioContext,
   selectBestSpeechVoice,
@@ -167,12 +174,17 @@ export default function AiAndMcpSettings({
 
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyWorkspaceId, setNewKeyWorkspaceId] = useState(activeWorkspace?._id || "");
-  const [newKeyScopes, setNewKeyScopes] = useState({
-    read: true,
-    write: true,
-    delete: false,
-    finance: true,
-  });
+  const [newKeyScopes, setNewKeyScopes] = useState<NormalizedMcpScopes>(() =>
+    normalizeMcpScopes({
+      read: true,
+      write: true,
+      delete: false,
+      finance: true,
+    })
+  );
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editingKeyScopes, setEditingKeyScopes] = useState<NormalizedMcpScopes | null>(null);
+  const [savingKeyScopes, setSavingKeyScopes] = useState(false);
   const [creatingKey, setCreatingKey] = useState(false);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -471,10 +483,23 @@ export default function AiAndMcpSettings({
 
   const handleScopeToggle = async (
     k: SafeMcpKeyInfo,
-    scope: keyof SafeMcpKeyInfo["scopes"]
+    scope: "read" | "write" | "delete" | "finance"
   ) => {
-    const nextScopes = { ...k.scopes, [scope]: !k.scopes[scope] };
+    const nextScopes = normalizeMcpScopes(
+      { ...k.scopes, [scope]: !k.scopes[scope] },
+      scope === "finance" ? !k.scopes.finance : k.scopes.finance
+    );
     await updateMcpApiKeyScopes(k.id, nextScopes);
+    await loadData();
+  };
+
+  const handleSaveKeyRestrictions = async (keyId: string) => {
+    if (!editingKeyScopes) return;
+    setSavingKeyScopes(true);
+    await updateMcpApiKeyScopes(keyId, editingKeyScopes);
+    setSavingKeyScopes(false);
+    setEditingKeyId(null);
+    setEditingKeyScopes(null);
     await loadData();
   };
 
@@ -1037,33 +1062,20 @@ export default function AiAndMcpSettings({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div className="flex flex-wrap items-center gap-4 text-xs text-on-surface">
-              {(["read", "write", "delete", "finance"] as const).map((sc) => (
-                <label key={sc} className="flex items-center gap-1.5 cursor-pointer capitalize">
-                  <input
-                    type="checkbox"
-                    checked={newKeyScopes[sc]}
-                    onChange={(e) =>
-                      setNewKeyScopes((prev) => ({ ...prev, [sc]: e.target.checked }))
-                    }
-                    className="rounded accent-stitch-primary"
-                  />
-                  <span>{sc}</span>
-                </label>
-              ))}
-            </div>
+          <McpScopeSelector value={newKeyScopes} onChange={setNewKeyScopes} />
+
+          <div className="flex justify-end pt-1">
             <button
               type="submit"
               disabled={creatingKey || !newKeyName.trim()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-stitch-primary text-on-primary text-xs font-semibold hover:brightness-105 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-stitch-primary text-on-primary text-xs font-semibold hover:brightness-105 disabled:opacity-50"
             >
               {creatingKey ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Plus className="w-3.5 h-3.5" />
               )}
-              Generate MCP Key
+              Generate Restricted MCP Key
             </button>
           </div>
         </form>
@@ -1102,69 +1114,134 @@ export default function AiAndMcpSettings({
               No MCP API keys yet. Generate one above to connect Claude Desktop, Cursor, or any MCP client.
             </p>
           ) : (
-            keys.map((k) => (
-              <div
-                key={k.id}
-                className="rounded-xl bg-surface-container-low/60 border border-surface-container-high p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-bold text-on-surface">{k.name}</span>
-                    <code className="text-[11px] px-2 py-0.5 rounded bg-surface-container text-on-surface-variant">
-                      {k.keyPrefix}
-                    </code>
-                    <span className="text-[11px] text-on-surface-variant">
-                      Workspace: {k.workspaceName}
-                    </span>
-                    <span
-                      className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
-                        k.isActive
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                          : "bg-red-500/15 text-red-500"
-                      }`}
-                    >
-                      {k.isActive ? "Active" : "Paused"}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-on-surface-variant">
-                    <span>Scopes:</span>
-                    {(["read", "write", "delete", "finance"] as const).map((sc) => (
-                      <button
-                        key={sc}
-                        type="button"
-                        onClick={() => handleScopeToggle(k, sc)}
-                        className={`px-2 py-0.5 rounded-md border text-[10px] font-medium capitalize transition-colors ${
-                          k.scopes[sc]
-                            ? "border-stitch-primary/40 bg-stitch-primary/10 text-stitch-primary"
-                            : "border-surface-container-high bg-surface-container text-on-surface-variant"
-                        }`}
-                      >
-                        {sc}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+            keys.map((k) => {
+              const summary = summarizeMcpRestrictions(k.scopes);
+              const isEditingThis = editingKeyId === k.id && editingKeyScopes;
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleToggleKey(k)}
-                    title={k.isActive ? "Pause key" : "Resume key"}
-                    className="p-2 rounded-lg border border-surface-container-high hover:bg-surface-container text-on-surface-variant hover:text-on-surface"
-                  >
-                    <Power className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleRevokeKey(k)}
-                    title="Revoke key"
-                    className="p-2 rounded-lg border border-red-500/20 hover:bg-red-500/10 text-red-500"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+              return (
+                <div
+                  key={k.id}
+                  className="rounded-xl bg-surface-container-low/60 border border-surface-container-high p-3.5 space-y-3"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold text-on-surface">{k.name}</span>
+                        <code className="text-[11px] px-2 py-0.5 rounded bg-surface-container text-on-surface-variant">
+                          {k.keyPrefix}
+                        </code>
+                        <span className="text-[11px] text-on-surface-variant">
+                          Workspace: {k.workspaceName}
+                        </span>
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                            k.isActive
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                              : "bg-red-500/15 text-red-500"
+                          }`}
+                        >
+                          {k.isActive ? "Active" : "Paused"}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-on-surface-variant">
+                        <span>Actions:</span>
+                        {(["read", "write", "delete"] as const).map((sc) => (
+                          <button
+                            key={sc}
+                            type="button"
+                            onClick={() => handleScopeToggle(k, sc)}
+                            className={`px-2 py-0.5 rounded-md border text-[10px] font-medium capitalize transition-colors ${
+                              k.scopes[sc]
+                                ? "border-stitch-primary/40 bg-stitch-primary/10 text-stitch-primary"
+                                : "border-surface-container-high bg-surface-container text-on-surface-variant"
+                            }`}
+                          >
+                            {sc}
+                          </button>
+                        ))}
+                        <span className="mx-1 text-on-surface-variant/50">|</span>
+                        <span>Modules:</span>
+                        {summary.blockedModules.length === 0 ? (
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-500 text-[10px] font-medium">
+                            All Non-Vault Modules Allowed
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-500 text-[10px] font-medium">
+                            {summary.allowedModules.length} allowed · {summary.blockedModules.length} blocked ({summary.blockedModules.map((b) => b.label.split(" ")[0]).join(", ")})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isEditingThis) {
+                            setEditingKeyId(null);
+                            setEditingKeyScopes(null);
+                          } else {
+                            setEditingKeyId(k.id);
+                            setEditingKeyScopes(normalizeMcpScopes(k.scopes, k.scopes.finance));
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-surface-container-high hover:bg-surface-container text-[11px] font-medium text-on-surface"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-stitch-primary" />
+                        {isEditingThis ? "Close" : "Restrictions"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleKey(k)}
+                        title={k.isActive ? "Pause key" : "Resume key"}
+                        className="p-2 rounded-lg border border-surface-container-high hover:bg-surface-container text-on-surface-variant hover:text-on-surface"
+                      >
+                        <Power className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRevokeKey(k)}
+                        title="Revoke key"
+                        className="p-2 rounded-lg border border-red-500/20 hover:bg-red-500/10 text-red-500"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isEditingThis && (
+                    <div className="pt-3 border-t border-surface-container-high space-y-3">
+                      <McpScopeSelector
+                        compact
+                        value={editingKeyScopes}
+                        onChange={setEditingKeyScopes}
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingKeyId(null);
+                            setEditingKeyScopes(null);
+                          }}
+                          className="px-3 py-1.5 rounded-lg text-xs text-on-surface-variant hover:text-on-surface"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingKeyScopes}
+                          onClick={() => handleSaveKeyRestrictions(k.id)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-stitch-primary text-on-primary text-xs font-semibold disabled:opacity-50"
+                        >
+                          {savingKeyScopes && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          Save Restrictions
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </section>

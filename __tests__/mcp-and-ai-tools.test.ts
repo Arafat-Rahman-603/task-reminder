@@ -138,9 +138,27 @@ describe("AI Assistant Permission Gates & Streamable HTTP MCP Server", () => {
     expect(shouldRequireApproval("delete", "turbo")).toBe(false);
   });
 
-  it("excludes encrypted Vault items from all exposed AI/MCP tools", () => {
+  it("excludes encrypted Vault items from all exposed AI/MCP tools and registers full non-Vault coverage", () => {
     const vaultTool = MANAGEO_TOOLS.find((t) => t.name.toLowerCase().includes("vault"));
     expect(vaultTool).toBeUndefined();
+
+    const names = new Set(MANAGEO_TOOLS.map((t) => t.name));
+    for (const expectedTool of [
+      "create_account",
+      "list_investments",
+      "create_investment",
+      "record_investment_transaction",
+      "list_financial_reminders",
+      "update_financial_reminder",
+      "list_invoices",
+      "update_routine",
+      "list_custom_records",
+      "update_custom_record",
+      "delete_custom_record",
+      "restore_trash_item",
+    ]) {
+      expect(names.has(expectedTool)).toBe(true);
+    }
   });
 
   it("rejects unauthenticated MCP requests and serves initialize/tools/resources/prompts when authorized", async () => {
@@ -305,5 +323,110 @@ describe("AI Assistant Permission Gates & Streamable HTTP MCP Server", () => {
     });
     expect(turboDelete.status).toBe("executed");
     expect(turboDelete.ok).toBe(true);
+  });
+
+  it("enforces granular per-module restrictions on MCP tools/list, tools/call, and resources/read", async () => {
+    const scopedPair = generateMcpToken();
+    await McpApiKey.create({
+      userId,
+      workspaceId,
+      name: "Tasks-Only Restricted Key",
+      keyPrefix: scopedPair.keyPrefix,
+      keyHash: scopedPair.keyHash,
+      scopes: {
+        read: true,
+        write: true,
+        delete: false,
+        finance: false,
+        modules: {
+          tasks: true,
+          routines: false,
+          notes: false,
+          ideas: false,
+          finance: false,
+          customSections: false,
+          documents: false,
+          trash: false,
+        },
+      },
+      isActive: true,
+    });
+
+    // 1. tools/list excludes blocked modules (notes, finance, investments, trash)
+    const listRes = await mcpPost(
+      new NextRequest("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${scopedPair.rawToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }),
+      })
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = await listRes.json();
+    const exposedNames = (listJson.result.tools as Array<{ name: string }>).map((t) => t.name);
+    expect(exposedNames).toContain("list_tasks");
+    expect(exposedNames).toContain("create_task");
+    expect(exposedNames).not.toContain("list_notes");
+    expect(exposedNames).not.toContain("list_investments");
+    expect(exposedNames).not.toContain("restore_trash_item");
+
+    // 2. tools/call rejects blocked module call cleanly
+    const blockedNotesCall = await mcpPost(
+      new NextRequest("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${scopedPair.rawToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: { name: "list_notes", arguments: {} },
+        }),
+      })
+    );
+    const blockedNotesJson = await blockedNotesCall.json();
+    expect(blockedNotesJson.result.isError).toBe(true);
+    expect(blockedNotesJson.result.content[0].text).toContain("notes");
+
+    // 3. resources/read allows tasks but blocks notes and finance
+    const allowedTasksRes = await mcpPost(
+      new NextRequest("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${scopedPair.rawToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "resources/read",
+          params: { uri: "manageo://workspace/tasks" },
+        }),
+      })
+    );
+    const allowedTasksJson = await allowedTasksRes.json();
+    expect(allowedTasksJson.error).toBeUndefined();
+
+    const blockedNotesRes = await mcpPost(
+      new NextRequest("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${scopedPair.rawToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "resources/read",
+          params: { uri: "manageo://workspace/notes" },
+        }),
+      })
+    );
+    const blockedNotesResJson = await blockedNotesRes.json();
+    expect(blockedNotesResJson.error.code).toBe(-32003);
   });
 });

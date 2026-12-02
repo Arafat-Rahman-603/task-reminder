@@ -4,6 +4,7 @@ import Task from "@/models/Task";
 import Idea from "@/models/Idea";
 import Routine from "@/models/Routine";
 import Account from "@/models/Account";
+import Investment from "@/models/Investment";
 import FinancialReminder from "@/models/FinancialReminder";
 import {
   executeManageoTool,
@@ -68,7 +69,7 @@ interface IntentClassification {
 function routeIntent(latestUserText: string): IntentClassification {
   const q = latestUserText.toLowerCase();
   const isFinance =
-    /\b(balance|account|money|expense|income|spend|spent|transaction|bill|reminder|budget|loan|taka|bdt|usd)\b/i.test(
+    /\b(balance|account|money|expense|income|spend|spent|transaction|bill|reminder|budget|loan|taka|bdt|usd|invest|investment|portfolio|stock|etf|crypto|dividend|roi|invoice|net worth|profit|return)\b/i.test(
       q
     );
   const isTask =
@@ -104,7 +105,7 @@ async function hydrateRagAndSnapshot(params: {
   const wsObjId = new mongoose.Types.ObjectId(params.workspaceId);
   const userObjId = new mongoose.Types.ObjectId(params.userId);
 
-  const [ragHits, pendingTasks, activeRoutines, activeIdeas, accounts, upcomingBills] =
+  const [ragHits, pendingTasks, activeRoutines, activeIdeas, accounts, investments, upcomingBills] =
     await Promise.all([
       retrieveHybridContext({
         userId: params.userId,
@@ -138,6 +139,12 @@ async function hydrateRagAndSnapshot(params: {
         : Promise.resolve([]),
       params.intent.includeFinance
         ? Account.find({ userId: userObjId }).select("name type currency balance").lean()
+        : Promise.resolve([]),
+      params.intent.includeFinance
+        ? Investment.find({ userId: userObjId })
+            .select("assetName assetType quantity averageCost currentPrice currency")
+            .limit(15)
+            .lean()
         : Promise.resolve([]),
       params.intent.includeFinance
         ? FinancialReminder.find({ userId: userObjId, status: "active" })
@@ -189,6 +196,18 @@ async function hydrateRagAndSnapshot(params: {
     );
   }
 
+  if (investments.length > 0) {
+    sections.push(
+      `Investment Holdings:\n${investments
+        .map((inv) => {
+          const qty = parseFloat(inv.quantity?.toString() || "0");
+          const cur = parseFloat(inv.currentPrice?.toString() || "0");
+          return `- [${inv._id}] ${inv.assetName} (${inv.assetType}): ${qty} units @ ${cur} ${inv.currency}`;
+        })
+        .join("\n")}`
+    );
+  }
+
   if (upcomingBills.length > 0) {
     sections.push(
       `Active Bills/Reminders:\n${upcomingBills
@@ -234,6 +253,7 @@ function buildAgentSystemPrompt(params: {
     buildFounderKnowledgePrompt(Boolean(params.voiceMode)),
     `INSTRUCTIONS:`,
     `- When live snapshot context already lists the exact pending tasks/items requested, answer concisely and directly without redundant tool calls unless the user asks for fresh filtered queries or modifications.`,
+    `- You have full tools for all non-Vault Manageo modules: Tasks, Routines, Notes, Ideas, Money & Investments (accounts, transactions, holdings, reminders, invoices), Custom Sections & Records, Cloud Documents, and Trash restore.`,
     `- When creating, updating, or soft-deleting items, ALWAYS execute the real Manageo function tool rather than claiming you did it.`,
     `- For update/delete calls where you need an ID, use the ID shown in <manageo_live_context> or call list_tasks/list_ideas/list_notes/list_routines/list_finance_summary first.`,
     `- LANGUAGE RULE: Reply strictly in the SAME language as the user's latest message. If the user writes in English, reply 100% in English (never output Bengali unless the user wrote in Bengali or Banglish).`,

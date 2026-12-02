@@ -1,11 +1,11 @@
 import mongoose, { Schema, Document, Types } from "mongoose";
+import type {
+  IMcpKeyScopes,
+  McpModuleScopeKey,
+  McpModuleScopes,
+} from "@/lib/mcp-scopes";
 
-export interface IMcpKeyScopes {
-  read: boolean;
-  write: boolean;
-  delete: boolean;
-  finance: boolean;
-}
+export type { IMcpKeyScopes, McpModuleScopeKey, McpModuleScopes };
 
 export interface IMcpApiKey extends Document {
   userId: Types.ObjectId;
@@ -33,6 +33,16 @@ const McpApiKeySchema = new Schema<IMcpApiKey>(
       write: { type: Boolean, default: true },
       delete: { type: Boolean, default: false },
       finance: { type: Boolean, default: true },
+      modules: {
+        tasks: { type: Boolean, default: true },
+        routines: { type: Boolean, default: true },
+        notes: { type: Boolean, default: true },
+        ideas: { type: Boolean, default: true },
+        finance: { type: Boolean, default: true },
+        customSections: { type: Boolean, default: true },
+        documents: { type: Boolean, default: true },
+        trash: { type: Boolean, default: true },
+      },
     },
     isActive: { type: Boolean, default: true, index: true },
     lastUsedAt: { type: Date, default: null },

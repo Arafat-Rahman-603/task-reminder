@@ -7,9 +7,12 @@ import McpApiKey, { IMcpKeyScopes } from "@/models/McpApiKey";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
 import { hashMcpToken } from "@/lib/server-crypto";
 import { executeManageoTool, toMcpToolsList } from "@/lib/ai/tools";
+import { isModuleAllowedForScopes, normalizeMcpScopes } from "@/lib/mcp-scopes";
 import Task from "@/models/Task";
 import Idea from "@/models/Idea";
 import Note from "@/models/Note";
+import Account from "@/models/Account";
+import Investment from "@/models/Investment";
 
 export const dynamic = "force-dynamic";
 
@@ -107,7 +110,7 @@ async function authenticateMcpRequest(req: NextRequest): Promise<{
     return {
       userId: oauthToken.userId.toString(),
       workspaceId: oauthToken.workspaceId.toString(),
-      scopes: oauthToken.scopes,
+      scopes: normalizeMcpScopes(oauthToken.scopes, Boolean(oauthToken.scopes?.finance)),
       keyId: oauthToken._id.toString(),
     };
   }
@@ -138,12 +141,7 @@ async function authenticateMcpRequest(req: NextRequest): Promise<{
   return {
     userId: keyDoc.userId.toString(),
     workspaceId: keyDoc.workspaceId.toString(),
-    scopes: {
-      read: keyDoc.scopes?.read !== false,
-      write: keyDoc.scopes?.write !== false,
-      delete: Boolean(keyDoc.scopes?.delete),
-      finance: keyDoc.scopes?.finance !== false,
-    },
+    scopes: normalizeMcpScopes(keyDoc.scopes, keyDoc.scopes?.finance !== false),
     keyId: keyDoc._id.toString(),
   };
 }
@@ -234,37 +232,65 @@ async function handleSingleRpc(
   }
 
   if (method === "resources/list") {
+    const resources: Array<{
+      uri: string;
+      name: string;
+      description: string;
+      mimeType: string;
+    }> = [
+      {
+        uri: "manageo://workspace/overview",
+        name: "Manageo Workspace Overview",
+        description: "Summary of permitted non-Vault workspace modules.",
+        mimeType: "application/json",
+      },
+    ];
+
+    if (isModuleAllowedForScopes(auth.scopes, "tasks")) {
+      resources.push({
+        uri: "manageo://workspace/tasks",
+        name: "Workspace Tasks",
+        description: "Active tasks in the scoped workspace.",
+        mimeType: "application/json",
+      });
+    }
+    if (isModuleAllowedForScopes(auth.scopes, "notes")) {
+      resources.push({
+        uri: "manageo://workspace/notes",
+        name: "Workspace Notes",
+        description: "Notes in the scoped workspace.",
+        mimeType: "application/json",
+      });
+    }
+    if (isModuleAllowedForScopes(auth.scopes, "ideas")) {
+      resources.push({
+        uri: "manageo://workspace/ideas",
+        name: "Workspace Ideas",
+        description: "Ideas in the scoped workspace.",
+        mimeType: "application/json",
+      });
+    }
+    if (isModuleAllowedForScopes(auth.scopes, "finance")) {
+      resources.push(
+        {
+          uri: "manageo://workspace/finance",
+          name: "Personal Money & Accounts",
+          description: "Personal accounts, liquid cashflow & investment overview.",
+          mimeType: "application/json",
+        },
+        {
+          uri: "manageo://workspace/investments",
+          name: "Investment Holdings Portfolio",
+          description: "Personal investment accounts & asset holdings.",
+          mimeType: "application/json",
+        }
+      );
+    }
+
     return {
       jsonrpc: "2.0",
       id: id ?? null,
-      result: {
-        resources: [
-          {
-            uri: "manageo://workspace/overview",
-            name: "Manageo Workspace Overview",
-            description: "Summary of tasks, notes, ideas, routines, and personal accounts.",
-            mimeType: "application/json",
-          },
-          {
-            uri: "manageo://workspace/tasks",
-            name: "Workspace Tasks",
-            description: "Active tasks in the scoped workspace.",
-            mimeType: "application/json",
-          },
-          {
-            uri: "manageo://workspace/notes",
-            name: "Workspace Notes",
-            description: "Notes in the scoped workspace.",
-            mimeType: "application/json",
-          },
-          {
-            uri: "manageo://workspace/ideas",
-            name: "Workspace Ideas",
-            description: "Ideas in the scoped workspace.",
-            mimeType: "application/json",
-          },
-        ],
-      },
+      result: { resources },
     };
   }
 
@@ -275,6 +301,7 @@ async function handleSingleRpc(
     }
 
     const wsObjId = new mongoose.Types.ObjectId(auth.workspaceId);
+    const userObjId = new mongoose.Types.ObjectId(auth.userId);
     let payload: unknown = null;
     if (uri === "manageo://workspace/overview") {
       const ov = await executeManageoTool("get_workspace_overview", {}, {
@@ -285,11 +312,30 @@ async function handleSingleRpc(
       });
       payload = ov.ok ? ov.data : { error: ov.error };
     } else if (uri === "manageo://workspace/tasks") {
+      if (!isModuleAllowedForScopes(auth.scopes, "tasks")) {
+        return jsonRpcError(id, -32003, "MCP connection restricts access to 'tasks'");
+      }
       payload = await Task.find({ workspaceId: wsObjId }).sort({ createdAt: -1 }).limit(50).lean();
     } else if (uri === "manageo://workspace/notes") {
+      if (!isModuleAllowedForScopes(auth.scopes, "notes")) {
+        return jsonRpcError(id, -32003, "MCP connection restricts access to 'notes'");
+      }
       payload = await Note.find({ workspaceId: wsObjId }).sort({ updatedAt: -1 }).limit(50).lean();
     } else if (uri === "manageo://workspace/ideas") {
+      if (!isModuleAllowedForScopes(auth.scopes, "ideas")) {
+        return jsonRpcError(id, -32003, "MCP connection restricts access to 'ideas'");
+      }
       payload = await Idea.find({ workspaceId: wsObjId }).sort({ createdAt: -1 }).limit(50).lean();
+    } else if (uri === "manageo://workspace/finance") {
+      if (!isModuleAllowedForScopes(auth.scopes, "finance")) {
+        return jsonRpcError(id, -32003, "MCP connection restricts access to 'finance'");
+      }
+      payload = await Account.find({ userId: userObjId }).sort({ createdAt: -1 }).lean();
+    } else if (uri === "manageo://workspace/investments") {
+      if (!isModuleAllowedForScopes(auth.scopes, "finance")) {
+        return jsonRpcError(id, -32003, "MCP connection restricts access to 'finance'");
+      }
+      payload = await Investment.find({ userId: userObjId }).sort({ createdAt: -1 }).lean();
     } else {
       return jsonRpcError(id, -32602, `Unknown resource URI: ${uri}`);
     }

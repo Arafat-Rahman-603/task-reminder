@@ -2,7 +2,7 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import { z } from "zod";
 import dbConnect from "@/lib/db";
-import { calculateNewBalance } from "@/lib/finance";
+import { calculateNewBalance, toCents, toDecimal } from "@/lib/finance";
 import { executeInTransaction } from "@/lib/db-transaction";
 import "@/models/Workspace";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
@@ -14,12 +14,17 @@ import Routine from "@/models/Routine";
 import Account from "@/models/Account";
 import Category from "@/models/Category";
 import Transaction from "@/models/Transaction";
+import Investment from "@/models/Investment";
+import InvestmentTransaction from "@/models/InvestmentTransaction";
 import FinancialReminder from "@/models/FinancialReminder";
+import Invoice from "@/models/Invoice";
 import CustomSection from "@/models/custom/CustomSection";
 import CustomRecord from "@/models/custom/CustomRecord";
 import DocumentModel from "@/models/Document";
 import TrashItem from "@/models/TrashItem";
 import type { IMcpKeyScopes } from "@/models/McpApiKey";
+import { isModuleAllowedForScopes, type McpModuleScopeKey } from "@/lib/mcp-scopes";
+import { computeMoneyOverviewMetrics, type AnalyticsAccount, type AnalyticsInvestment, type AnalyticsInvestmentTx, type AnalyticsTransaction } from "@/lib/money-analytics";
 import { invalidateKnowledgeCache, retrieveHybridContext } from "@/lib/ai/rag";
 
 export type PermissionMode = "review" | "default_approved" | "turbo";
@@ -36,10 +41,77 @@ export interface ManageoToolDefinition {
   name: string;
   description: string;
   mutability: ToolMutability;
+  module?: McpModuleScopeKey | "workspace";
   isFinance?: boolean;
   parameters: Record<string, unknown>;
   schema: z.ZodTypeAny;
   execute: (args: Record<string, unknown>, ctx: ToolExecutionContext) => Promise<unknown>;
+}
+
+const TOOL_MODULE_BY_NAME: Record<string, McpModuleScopeKey | "workspace"> = {
+  get_workspace_overview: "workspace",
+  list_workspaces: "workspace",
+  list_tasks: "tasks",
+  create_task: "tasks",
+  update_task: "tasks",
+  delete_task: "tasks",
+  list_ideas: "ideas",
+  create_idea: "ideas",
+  update_idea: "ideas",
+  delete_idea: "ideas",
+  list_notes: "notes",
+  create_note: "notes",
+  update_note: "notes",
+  delete_note: "notes",
+  list_routines: "routines",
+  create_routine: "routines",
+  update_routine: "routines",
+  delete_routine: "routines",
+  list_finance_summary: "finance",
+  create_account: "finance",
+  create_transaction: "finance",
+  delete_transaction: "finance",
+  list_investments: "finance",
+  create_investment: "finance",
+  record_investment_transaction: "finance",
+  list_financial_reminders: "finance",
+  create_financial_reminder: "finance",
+  update_financial_reminder: "finance",
+  list_invoices: "finance",
+  list_custom_sections: "customSections",
+  create_custom_record: "customSections",
+  list_custom_records: "customSections",
+  update_custom_record: "customSections",
+  delete_custom_record: "customSections",
+  list_documents: "documents",
+  list_trash_items: "trash",
+  restore_trash_item: "trash",
+  search_workspace_knowledge: "workspace",
+};
+
+export function getToolModule(tool: ManageoToolDefinition): McpModuleScopeKey | "workspace" {
+  return tool.module || TOOL_MODULE_BY_NAME[tool.name] || "workspace";
+}
+
+function getRagEntityModule(entityType: string): McpModuleScopeKey | "workspace" {
+  switch (entityType) {
+    case "task":
+      return "tasks";
+    case "idea":
+      return "ideas";
+    case "note":
+      return "notes";
+    case "routine":
+      return "routines";
+    case "custom_record":
+      return "customSections";
+    case "account":
+    case "transaction":
+    case "financial_reminder":
+      return "finance";
+    default:
+      return "workspace";
+  }
 }
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -65,7 +137,7 @@ export function shouldRequireApproval(
   return mutability === "delete";
 }
 
-export function getToolScopeRequirement(tool: ManageoToolDefinition): keyof IMcpKeyScopes {
+export function getToolScopeRequirement(tool: ManageoToolDefinition): "read" | "write" | "delete" {
   if (tool.mutability === "delete") return "delete";
   if (tool.mutability === "write") return "write";
   return "read";
@@ -224,7 +296,13 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     execute: async (args, ctx) => {
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
       const userObjId = new mongoose.Types.ObjectId(ctx.userId);
-      const includeFinance = ctx.allowedScopes?.finance !== false;
+      const allowTasks = isModuleAllowedForScopes(ctx.allowedScopes, "tasks");
+      const allowIdeas = isModuleAllowedForScopes(ctx.allowedScopes, "ideas");
+      const allowNotes = isModuleAllowedForScopes(ctx.allowedScopes, "notes");
+      const allowRoutines = isModuleAllowedForScopes(ctx.allowedScopes, "routines");
+      const allowCustom = isModuleAllowedForScopes(ctx.allowedScopes, "customSections");
+      const allowDocs = isModuleAllowedForScopes(ctx.allowedScopes, "documents");
+      const includeFinance = isModuleAllowedForScopes(ctx.allowedScopes, "finance");
 
       const [
         totalTasks,
@@ -238,20 +316,26 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
         accounts,
         upcomingReminders,
       ] = await Promise.all([
-        Task.countDocuments({ workspaceId: ws.workspaceId }),
-        Task.countDocuments({
-          workspaceId: ws.workspaceId,
-          status: { $nin: ["Completed", "Done", "Cancelled"] },
-        }),
-        Task.countDocuments({
-          workspaceId: ws.workspaceId,
-          status: { $in: ["Completed", "Done"] },
-        }),
-        Idea.countDocuments({ workspaceId: ws.workspaceId }),
-        Note.countDocuments({ workspaceId: ws.workspaceId }),
-        Routine.countDocuments({ workspaceId: ws.workspaceId }),
-        CustomSection.countDocuments({ workspaceId: ws.workspaceId }),
-        DocumentModel.countDocuments({ workspaceId: ws.workspaceId }),
+        allowTasks ? Task.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
+        allowTasks
+          ? Task.countDocuments({
+              workspaceId: ws.workspaceId,
+              status: { $nin: ["Completed", "Done", "Cancelled"] },
+            })
+          : Promise.resolve(0),
+        allowTasks
+          ? Task.countDocuments({
+              workspaceId: ws.workspaceId,
+              status: { $in: ["Completed", "Done"] },
+            })
+          : Promise.resolve(0),
+        allowIdeas ? Idea.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
+        allowNotes ? Note.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
+        allowRoutines ? Routine.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
+        allowCustom
+          ? CustomSection.countDocuments({ workspaceId: ws.workspaceId })
+          : Promise.resolve(0),
+        allowDocs ? DocumentModel.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
         includeFinance ? Account.find({ userId: userObjId }).lean() : Promise.resolve([]),
         includeFinance
           ? FinancialReminder.countDocuments({ userId: userObjId, status: "active" })
@@ -1110,6 +1194,88 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     },
   },
   {
+    name: "update_routine",
+    description: "Update an existing routine's name, schedule, time, checklist items, or active status by ID.",
+    mutability: "write",
+    module: "routines",
+    parameters: {
+      type: "object",
+      properties: {
+        routineId: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        startTime: { type: "string" },
+        endTime: { type: "string" },
+        recurrence: { type: "string" },
+        schedule: { type: "array", items: { type: "string" } },
+        isActive: { type: "boolean" },
+        items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              durationMinutes: { type: "number" },
+              completed: { type: "boolean" },
+            },
+          },
+        },
+        workspaceId: { type: "string" },
+      },
+      required: ["routineId"],
+    },
+    schema: z.object({
+      routineId: z.string().min(1),
+      name: z.string().trim().min(1).max(200).optional(),
+      description: z.string().max(2000).optional(),
+      startTime: z.string().optional(),
+      endTime: z.string().optional(),
+      recurrence: z.string().optional(),
+      schedule: z.array(z.string()).optional(),
+      isActive: z.boolean().optional(),
+      items: z
+        .array(
+          z.object({
+            title: z.string().min(1),
+            durationMinutes: z.number().optional(),
+            completed: z.boolean().optional(),
+          })
+        )
+        .optional(),
+      workspaceId: z.string().optional(),
+    }),
+    execute: async (args, ctx) => {
+      const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "member");
+      if (!isObjectId(String(args.routineId))) throw new Error("Invalid routineId");
+
+      const updates: Record<string, unknown> = {};
+      if (args.name !== undefined) updates.name = String(args.name).trim();
+      if (args.description !== undefined) updates.description = String(args.description);
+      if (args.startTime !== undefined) updates.startTime = String(args.startTime);
+      if (args.endTime !== undefined) updates.endTime = String(args.endTime);
+      if (args.recurrence !== undefined) updates.recurrence = String(args.recurrence);
+      if (args.schedule !== undefined) updates.schedule = args.schedule;
+      if (args.isActive !== undefined) updates.isActive = Boolean(args.isActive);
+      if (args.items !== undefined) updates.items = args.items;
+
+      const updated = await Routine.findOneAndUpdate(
+        { _id: args.routineId, workspaceId: ws.workspaceId },
+        { $set: updates },
+        { new: true }
+      ).lean();
+      if (!updated) throw new Error("Routine not found");
+
+      return {
+        routine: {
+          id: normalizeId(updated._id),
+          name: updated.name,
+          recurrence: updated.recurrence,
+          isActive: Boolean(updated.isActive),
+        },
+      };
+    },
+  },
+  {
     name: "delete_routine",
     description: "Soft-delete a routine (moves to 7-day Trash) by ID.",
     mutability: "delete",
@@ -1164,40 +1330,137 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     }),
     execute: async (args, ctx) => {
       const userObjId = new mongoose.Types.ObjectId(ctx.userId);
-      const [accounts, categories, transactions, reminders] = await Promise.all([
-        Account.find({ userId: userObjId }).sort({ createdAt: 1 }).lean(),
-        Category.find({ userId: userObjId }).lean(),
-        Transaction.find({ userId: userObjId })
-          .sort({ date: -1, createdAt: -1 })
-          .limit(Number(args.limit) || 20)
-          .lean(),
-        FinancialReminder.find({ userId: userObjId, status: "active" })
-          .sort({ dueDate: 1 })
-          .limit(20)
-          .lean(),
-      ]);
+      const [accounts, categories, transactions, reminders, investments, investmentTxs] =
+        await Promise.all([
+          Account.find({ userId: userObjId }).sort({ createdAt: 1 }).lean(),
+          Category.find({ userId: userObjId }).lean(),
+          Transaction.find({ userId: userObjId })
+            .sort({ date: -1, createdAt: -1 })
+            .limit(Number(args.limit) || 30)
+            .populate("accountId", "name type currency")
+            .lean(),
+          FinancialReminder.find({ userId: userObjId, status: "active" })
+            .sort({ dueDate: 1 })
+            .limit(20)
+            .lean(),
+          Investment.find({ userId: userObjId }).sort({ createdAt: -1 }).lean(),
+          InvestmentTransaction.find({ userId: userObjId })
+            .sort({ date: -1 })
+            .limit(50)
+            .lean(),
+        ]);
+
+      const serializedAccounts: AnalyticsAccount[] = accounts.map((a) => ({
+        _id: normalizeId(a._id),
+        name: a.name,
+        type: a.type,
+        currency: a.currency,
+        balance: decimalToNumber(a.balance),
+      }));
+      const serializedTxs: AnalyticsTransaction[] = transactions.map((tx) => {
+        const popAcc = tx.accountId as unknown as {
+          _id?: mongoose.Types.ObjectId;
+          name?: string;
+          type?: string;
+          currency?: string;
+        } | null;
+        return {
+          _id: normalizeId(tx._id),
+          type: tx.type,
+          investmentAction: tx.investmentAction,
+          amount: decimalToNumber(tx.amount),
+          currency: tx.currency,
+          description: tx.description,
+          accountId: popAcc?._id
+            ? {
+                _id: normalizeId(popAcc._id),
+                name: popAcc.name || "Account",
+                type: popAcc.type,
+                currency: popAcc.currency,
+              }
+            : normalizeId(tx.accountId),
+          date: tx.date ? new Date(tx.date).toISOString() : new Date().toISOString(),
+        };
+      });
+      const serializedInvestments: AnalyticsInvestment[] = investments.map((inv) => ({
+        _id: normalizeId(inv._id),
+        assetName: inv.assetName,
+        assetType: inv.assetType,
+        quantity: decimalToNumber(inv.quantity),
+        averageCost: decimalToNumber(inv.averageCost),
+        currentPrice: decimalToNumber(inv.currentPrice),
+        currency: inv.currency,
+      }));
+      const serializedInvTxs: AnalyticsInvestmentTx[] = investmentTxs.map((itx) => ({
+        _id: normalizeId(itx._id),
+        investmentId: normalizeId(itx.investmentId),
+        type: itx.type,
+        quantity: decimalToNumber(itx.quantity),
+        unitPrice: decimalToNumber(itx.unitPrice),
+        fees: decimalToNumber(itx.fees),
+        amount: decimalToNumber(itx.amount),
+        currency: itx.currency,
+        date: itx.date ? new Date(itx.date).toISOString() : new Date().toISOString(),
+      }));
+
+      const analytics = computeMoneyOverviewMetrics({
+        accounts: serializedAccounts,
+        transactions: serializedTxs,
+        investments: serializedInvestments,
+        investmentTransactions: serializedInvTxs,
+      });
 
       return {
-        accounts: accounts.map((a) => ({
-          id: normalizeId(a._id),
+        overview: {
+          primaryCurrency: analytics.primaryCurrency,
+          netWorth: analytics.netWorth,
+          liquidCashTotal: analytics.liquidCashTotal,
+          investmentPortfolioTotal: analytics.totalPortfolioValue,
+          liquidCashflow: {
+            income: analytics.liquidIncome,
+            expense: analytics.liquidExpense,
+            net: analytics.netCashflow,
+            savingsRatePercent: analytics.savingsRatePercent,
+            note: "Excludes investment accounts and inter-account transfers",
+          },
+          investmentsSummary: {
+            investmentAccountsTotal: analytics.investmentAccountsTotal,
+            holdingsCurrentValue: analytics.holdingsCurrentValue,
+            capitalDeposited: analytics.investmentCapitalDeposited,
+            netReturn: analytics.totalInvestmentNetReturn,
+            roiPercent: analytics.investmentRoiPercent,
+          },
+        },
+        accounts: serializedAccounts.map((a) => ({
+          id: a._id,
           name: a.name,
           type: a.type,
           currency: a.currency,
-          balance: decimalToNumber(a.balance),
+          balance: a.balance,
+        })),
+        investments: serializedInvestments.map((inv) => ({
+          id: inv._id,
+          assetName: inv.assetName,
+          assetType: inv.assetType,
+          quantity: inv.quantity,
+          averageCost: inv.averageCost,
+          currentPrice: inv.currentPrice,
+          currency: inv.currency,
         })),
         categories: categories.map((c) => ({
           id: normalizeId(c._id),
           name: c.name,
           type: c.type,
         })),
-        recentTransactions: transactions.map((tx) => ({
-          id: normalizeId(tx._id),
+        recentTransactions: serializedTxs.map((tx) => ({
+          id: tx._id,
           type: tx.type,
-          amount: decimalToNumber(tx.amount),
+          investmentAction: tx.investmentAction || null,
+          amount: tx.amount,
           currency: tx.currency,
           description: tx.description,
-          accountId: normalizeId(tx.accountId),
-          date: tx.date ? new Date(tx.date).toISOString() : null,
+          accountId: typeof tx.accountId === "string" ? tx.accountId : tx.accountId._id,
+          date: tx.date,
         })),
         reminders: reminders.map((r) => ({
           id: normalizeId(r._id),
@@ -1475,6 +1738,437 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       };
     },
   },
+  {
+    name: "create_account",
+    description: "Create a personal cash, checking, savings, mobile banking, credit, or investment account.",
+    mutability: "write",
+    module: "finance",
+    isFinance: true,
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        type: {
+          type: "string",
+          enum: ["cash", "checking", "savings", "mobile", "investment", "credit"],
+        },
+        currency: { type: "string", description: "e.g. 'BDT', 'USD', 'EUR'" },
+        balance: { type: "number", description: "Starting balance (default 0)." },
+      },
+      required: ["name", "type"],
+    },
+    schema: z.object({
+      name: z.string().trim().min(1).max(120),
+      type: z.enum(["cash", "checking", "savings", "mobile", "investment", "credit"]),
+      currency: z.string().trim().min(1).max(10).optional(),
+      balance: z.number().optional(),
+    }),
+    execute: async (args, ctx) => {
+      const userObjId = new mongoose.Types.ObjectId(ctx.userId);
+      const startBalance = Number(args.balance ?? 0);
+      const account = await Account.create({
+        userId: userObjId,
+        name: String(args.name).trim(),
+        type: args.type,
+        currency: (args.currency as string) || "BDT",
+        balance: startBalance.toString(),
+      });
+      return {
+        account: {
+          id: normalizeId(account._id),
+          name: account.name,
+          type: account.type,
+          currency: account.currency,
+          balance: decimalToNumber(account.balance),
+        },
+      };
+    },
+  },
+  {
+    name: "list_investments",
+    description:
+      "List the user's investment asset holdings (stocks, ETFs, crypto, mutual funds, bonds) and investment accounts with ROI metrics.",
+    mutability: "read",
+    module: "finance",
+    isFinance: true,
+    parameters: { type: "object", properties: {} },
+    schema: z.object({}),
+    execute: async (_args, ctx) => {
+      const userObjId = new mongoose.Types.ObjectId(ctx.userId);
+      const [holdings, accounts, invTxs] = await Promise.all([
+        Investment.find({ userId: userObjId }).sort({ createdAt: -1 }).lean(),
+        Account.find({ userId: userObjId, type: "investment" }).lean(),
+        InvestmentTransaction.find({ userId: userObjId }).sort({ date: -1 }).limit(30).lean(),
+      ]);
+
+      return {
+        investmentAccounts: accounts.map((a) => ({
+          id: normalizeId(a._id),
+          name: a.name,
+          currency: a.currency,
+          balance: decimalToNumber(a.balance),
+        })),
+        holdings: holdings.map((h) => {
+          const qty = decimalToNumber(h.quantity);
+          const avg = decimalToNumber(h.averageCost);
+          const cur = decimalToNumber(h.currentPrice);
+          const costBasis = toDecimal(Math.round(qty * avg * 100));
+          const marketValue = toDecimal(Math.round(qty * cur * 100));
+          const gainLoss = toDecimal(toCents(marketValue) - toCents(costBasis));
+          const roiPercent = costBasis > 0 ? Math.round((gainLoss / costBasis) * 1000) / 10 : 0;
+          return {
+            id: normalizeId(h._id),
+            assetName: h.assetName,
+            assetType: h.assetType,
+            quantity: qty,
+            averageCost: avg,
+            currentPrice: cur,
+            costBasis,
+            marketValue,
+            gainLoss,
+            roiPercent,
+            currency: h.currency,
+          };
+        }),
+        recentActivity: invTxs.map((t) => ({
+          id: normalizeId(t._id),
+          investmentId: normalizeId(t.investmentId),
+          type: t.type,
+          quantity: decimalToNumber(t.quantity),
+          unitPrice: decimalToNumber(t.unitPrice),
+          amount: decimalToNumber(t.amount),
+          currency: t.currency,
+          date: t.date ? new Date(t.date).toISOString() : null,
+          notes: t.notes || "",
+        })),
+      };
+    },
+  },
+  {
+    name: "create_investment",
+    description:
+      "Create an investment holding (Stock, ETF, Mutual Fund, Crypto, Bond) and optionally deduct cost from an account.",
+    mutability: "write",
+    module: "finance",
+    isFinance: true,
+    parameters: {
+      type: "object",
+      properties: {
+        assetName: { type: "string" },
+        assetType: {
+          type: "string",
+          enum: ["Stock", "Bond", "Crypto", "Mutual Fund", "ETF", "Other"],
+        },
+        quantity: { type: "number" },
+        averageCost: { type: "number" },
+        currentPrice: { type: "number" },
+        currency: { type: "string" },
+        sourceAccountId: { type: "string", description: "Optional cash account ID to deduct cost from." },
+      },
+      required: ["assetName", "quantity", "averageCost"],
+    },
+    schema: z.object({
+      assetName: z.string().trim().min(1).max(120),
+      assetType: z.enum(["Stock", "Bond", "Crypto", "Mutual Fund", "ETF", "Other"]).optional(),
+      quantity: z.number().positive(),
+      averageCost: z.number().nonnegative(),
+      currentPrice: z.number().nonnegative().optional(),
+      currency: z.string().optional(),
+      sourceAccountId: z.string().optional(),
+    }),
+    execute: async (args, ctx) => {
+      const userObjId = new mongoose.Types.ObjectId(ctx.userId);
+      const qty = Number(args.quantity);
+      const avg = Number(args.averageCost);
+      const cur = args.currentPrice !== undefined ? Number(args.currentPrice) : avg;
+      const totalCost = toDecimal(Math.round(qty * avg * 100));
+
+      let linkedAccId: mongoose.Types.ObjectId | undefined;
+      if (args.sourceAccountId && isObjectId(String(args.sourceAccountId))) {
+        const account = await Account.findOne({ _id: args.sourceAccountId, userId: userObjId });
+        if (!account) throw new Error("Source account not found");
+        const bal = decimalToNumber(account.balance);
+        account.balance = mongoose.Types.Decimal128.fromString(
+          calculateNewBalance(bal, totalCost, "expense").toString()
+        );
+        await account.save();
+        linkedAccId = account._id;
+      }
+
+      const holding = await Investment.create({
+        userId: userObjId,
+        assetName: String(args.assetName).trim(),
+        assetType: (args.assetType as string) || "Stock",
+        quantity: qty.toString(),
+        averageCost: avg.toString(),
+        currentPrice: cur.toString(),
+        currency: (args.currency as string) || "BDT",
+      });
+
+      await InvestmentTransaction.create({
+        userId: userObjId,
+        investmentId: holding._id,
+        ...(linkedAccId ? { accountId: linkedAccId } : {}),
+        type: "BUY",
+        quantity: qty.toString(),
+        unitPrice: avg.toString(),
+        fees: "0",
+        amount: totalCost.toString(),
+        currency: holding.currency,
+        date: new Date(),
+        notes: "Created via AI/MCP tool",
+      });
+
+      return {
+        holding: {
+          id: normalizeId(holding._id),
+          assetName: holding.assetName,
+          assetType: holding.assetType,
+          quantity: qty,
+          averageCost: avg,
+          currentPrice: cur,
+          currency: holding.currency,
+        },
+      };
+    },
+  },
+  {
+    name: "record_investment_transaction",
+    description:
+      "Record a BUY, SELL, DIVIDEND, FEE, or UPDATE_PRICE action on an existing investment holding.",
+    mutability: "write",
+    module: "finance",
+    isFinance: true,
+    parameters: {
+      type: "object",
+      properties: {
+        investmentId: { type: "string" },
+        action: { type: "string", enum: ["BUY", "SELL", "DIVIDEND", "FEE", "UPDATE_PRICE"] },
+        quantity: { type: "number" },
+        price: { type: "number", description: "Unit price, market price, or dividend/fee amount." },
+        fee: { type: "number" },
+        notes: { type: "string" },
+      },
+      required: ["investmentId", "action", "price"],
+    },
+    schema: z.object({
+      investmentId: z.string().min(1),
+      action: z.enum(["BUY", "SELL", "DIVIDEND", "FEE", "UPDATE_PRICE"]),
+      quantity: z.number().nonnegative().optional(),
+      price: z.number().nonnegative(),
+      fee: z.number().nonnegative().optional(),
+      notes: z.string().max(400).optional(),
+    }),
+    execute: async (args, ctx) => {
+      const userObjId = new mongoose.Types.ObjectId(ctx.userId);
+      if (!isObjectId(String(args.investmentId))) throw new Error("Invalid investmentId");
+
+      const holding = await Investment.findOne({ _id: args.investmentId, userId: userObjId });
+      if (!holding) throw new Error("Investment holding not found");
+
+      const action = String(args.action);
+      const price = Number(args.price);
+      const qty = Number(args.quantity ?? 1);
+      const fee = Number(args.fee ?? 0);
+
+      if (action === "UPDATE_PRICE") {
+        holding.currentPrice = mongoose.Types.Decimal128.fromString(price.toString());
+        await holding.save();
+        return {
+          holding: {
+            id: normalizeId(holding._id),
+            assetName: holding.assetName,
+            currentPrice: price,
+          },
+        };
+      }
+
+      const prevQty = decimalToNumber(holding.quantity);
+      const prevAvg = decimalToNumber(holding.averageCost);
+      let amount = 0;
+
+      if (action === "BUY") {
+        if (qty <= 0) throw new Error("BUY requires positive quantity");
+        amount = toDecimal(Math.round(qty * price * 100) + toCents(fee));
+        const newQty = prevQty + qty;
+        const newAvg = newQty > 0 ? (prevQty * prevAvg + qty * price) / newQty : price;
+        holding.quantity = mongoose.Types.Decimal128.fromString(Number(newQty.toFixed(6)).toString());
+        holding.averageCost = mongoose.Types.Decimal128.fromString(Number(newAvg.toFixed(4)).toString());
+        holding.currentPrice = mongoose.Types.Decimal128.fromString(price.toString());
+      } else if (action === "SELL") {
+        if (qty <= 0 || qty > prevQty + 1e-8) {
+          throw new Error("SELL quantity exceeds holding quantity");
+        }
+        amount = toDecimal(Math.max(0, Math.round(qty * price * 100) - toCents(fee)));
+        const newQty = Math.max(0, prevQty - qty);
+        holding.quantity = mongoose.Types.Decimal128.fromString(Number(newQty.toFixed(6)).toString());
+        if (price > 0) {
+          holding.currentPrice = mongoose.Types.Decimal128.fromString(price.toString());
+        }
+      } else if (action === "DIVIDEND") {
+        amount = toDecimal(Math.max(0, toCents(price * qty) - toCents(fee)));
+      } else if (action === "FEE") {
+        amount = toDecimal(toCents(fee > 0 ? fee : price));
+      }
+
+      await holding.save();
+      const itx = await InvestmentTransaction.create({
+        userId: userObjId,
+        investmentId: holding._id,
+        type: action,
+        quantity: qty.toString(),
+        unitPrice: price.toString(),
+        fees: fee.toString(),
+        amount: amount.toString(),
+        currency: holding.currency || "BDT",
+        date: new Date(),
+        notes: args.notes ? String(args.notes) : undefined,
+      });
+
+      return {
+        holding: {
+          id: normalizeId(holding._id),
+          assetName: holding.assetName,
+          quantity: decimalToNumber(holding.quantity),
+          averageCost: decimalToNumber(holding.averageCost),
+          currentPrice: decimalToNumber(holding.currentPrice),
+        },
+        transactionId: normalizeId(itx._id),
+        amount,
+      };
+    },
+  },
+  {
+    name: "list_financial_reminders",
+    description: "List financial reminders, recurring bills, EMIs, and investment reminders.",
+    mutability: "read",
+    module: "finance",
+    isFinance: true,
+    parameters: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["active", "paused", "completed", "cancelled"] },
+      },
+    },
+    schema: z.object({
+      status: z.enum(["active", "paused", "completed", "cancelled"]).optional(),
+    }),
+    execute: async (args, ctx) => {
+      const query: Record<string, unknown> = {
+        userId: new mongoose.Types.ObjectId(ctx.userId),
+      };
+      if (args.status) query.status = args.status;
+      const reminders = await FinancialReminder.find(query)
+        .sort({ dueDate: 1 })
+        .limit(50)
+        .lean();
+      return {
+        reminders: reminders.map((r) => ({
+          id: normalizeId(r._id),
+          title: r.title,
+          category: r.category,
+          amount: decimalToNumber(r.amount),
+          currency: r.currency,
+          status: r.status,
+          dueDate: r.dueDate ? new Date(r.dueDate).toISOString() : null,
+          recurrence: r.recurrence,
+        })),
+      };
+    },
+  },
+  {
+    name: "update_financial_reminder",
+    description: "Update a financial reminder's status (e.g., mark completed/paused), amount, or dueDate.",
+    mutability: "write",
+    module: "finance",
+    isFinance: true,
+    parameters: {
+      type: "object",
+      properties: {
+        reminderId: { type: "string" },
+        status: { type: "string", enum: ["active", "paused", "completed", "cancelled"] },
+        amount: { type: "number" },
+        dueDate: { type: "string" },
+        notes: { type: "string" },
+      },
+      required: ["reminderId"],
+    },
+    schema: z.object({
+      reminderId: z.string().min(1),
+      status: z.enum(["active", "paused", "completed", "cancelled"]).optional(),
+      amount: z.number().nonnegative().optional(),
+      dueDate: z.string().optional(),
+      notes: z.string().max(1000).optional(),
+    }),
+    execute: async (args, ctx) => {
+      if (!isObjectId(String(args.reminderId))) throw new Error("Invalid reminderId");
+      const updates: Record<string, unknown> = {};
+      if (args.status !== undefined) updates.status = args.status;
+      if (args.amount !== undefined) updates.amount = Number(args.amount);
+      if (args.dueDate !== undefined) {
+        const d = new Date(String(args.dueDate));
+        updates.dueDate = d;
+        updates.nextDueDate = d;
+      }
+      if (args.notes !== undefined) updates.notes = String(args.notes);
+
+      const updated = await FinancialReminder.findOneAndUpdate(
+        { _id: args.reminderId, userId: new mongoose.Types.ObjectId(ctx.userId) },
+        { $set: updates },
+        { new: true }
+      ).lean();
+      if (!updated) throw new Error("Financial reminder not found");
+      return {
+        reminder: {
+          id: normalizeId(updated._id),
+          title: updated.title,
+          status: updated.status,
+          amount: decimalToNumber(updated.amount),
+          dueDate: updated.dueDate ? new Date(updated.dueDate).toISOString() : null,
+        },
+      };
+    },
+  },
+  {
+    name: "list_invoices",
+    description: "List the user's generated invoices and payment statuses.",
+    mutability: "read",
+    module: "finance",
+    isFinance: true,
+    parameters: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["draft", "issued", "paid", "voided"] },
+        limit: { type: "number" },
+      },
+    },
+    schema: z.object({
+      status: z.enum(["draft", "issued", "paid", "voided"]).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }),
+    execute: async (args, ctx) => {
+      const query: Record<string, unknown> = {
+        userId: new mongoose.Types.ObjectId(ctx.userId),
+      };
+      if (args.status) query.status = args.status;
+      const invoices = await Invoice.find(query)
+        .sort({ createdAt: -1 })
+        .limit(Number(args.limit) || 30)
+        .lean();
+      return {
+        invoices: invoices.map((inv) => ({
+          id: normalizeId(inv._id),
+          invoiceNumber: inv.invoiceNumber,
+          clientName: inv.clientName,
+          status: inv.status,
+          totalAmount: decimalToNumber(inv.totalAmount),
+          currency: inv.currency,
+          issueDate: inv.issueDate ? new Date(inv.issueDate).toISOString() : null,
+          dueDate: inv.dueDate ? new Date(inv.dueDate).toISOString() : null,
+        })),
+      };
+    },
+  },
 
   // =========================================================================
   // 7. CUSTOM SECTIONS & RECORDS
@@ -1572,6 +2266,137 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       };
     },
   },
+  {
+    name: "list_custom_records",
+    description: "List records inside a CustomSection with optional text search.",
+    mutability: "read",
+    module: "customSections",
+    parameters: {
+      type: "object",
+      properties: {
+        sectionId: { type: "string" },
+        search: { type: "string" },
+        limit: { type: "number" },
+        workspaceId: { type: "string" },
+      },
+      required: ["sectionId"],
+    },
+    schema: z.object({
+      sectionId: z.string().min(1),
+      search: z.string().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      workspaceId: z.string().optional(),
+    }),
+    execute: async (args, ctx) => {
+      const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
+      if (!isObjectId(String(args.sectionId))) throw new Error("Invalid sectionId");
+      const query: Record<string, unknown> = {
+        workspaceId: ws.workspaceId,
+        sectionId: new mongoose.Types.ObjectId(String(args.sectionId)),
+      };
+      if (args.search) {
+        const rx = new RegExp(String(args.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        query.title = rx;
+      }
+      const docs = await CustomRecord.find(query)
+        .sort({ createdAt: -1 })
+        .limit(Number(args.limit) || 40)
+        .lean();
+      return {
+        records: docs.map((r) => ({
+          id: normalizeId(r._id),
+          title: r.title,
+          slug: r.slug,
+          data: r.data instanceof Map ? Object.fromEntries(r.data.entries()) : r.data || {},
+        })),
+      };
+    },
+  },
+  {
+    name: "update_custom_record",
+    description: "Update a CustomRecord's title or data fields by ID.",
+    mutability: "write",
+    module: "customSections",
+    parameters: {
+      type: "object",
+      properties: {
+        recordId: { type: "string" },
+        title: { type: "string" },
+        data: { type: "object", additionalProperties: true },
+        workspaceId: { type: "string" },
+      },
+      required: ["recordId"],
+    },
+    schema: z.object({
+      recordId: z.string().min(1),
+      title: z.string().trim().min(1).max(200).optional(),
+      data: z.record(z.string(), z.unknown()).optional(),
+      workspaceId: z.string().optional(),
+    }),
+    execute: async (args, ctx) => {
+      const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "member");
+      if (!isObjectId(String(args.recordId))) throw new Error("Invalid recordId");
+
+      const existing = await CustomRecord.findOne({
+        _id: args.recordId,
+        workspaceId: ws.workspaceId,
+      });
+      if (!existing) throw new Error("CustomRecord not found");
+
+      if (args.title !== undefined) existing.title = String(args.title).trim();
+      if (args.data && typeof args.data === "object") {
+        const current =
+          existing.data instanceof Map
+            ? Object.fromEntries(existing.data.entries())
+            : ((existing.data as Record<string, unknown>) || {});
+        existing.data = { ...current, ...(args.data as Record<string, unknown>) };
+      }
+      await existing.save();
+
+      return {
+        record: {
+          id: normalizeId(existing._id),
+          title: existing.title,
+          slug: existing.slug,
+        },
+      };
+    },
+  },
+  {
+    name: "delete_custom_record",
+    description: "Soft-delete a CustomRecord (moves to 7-day Trash) by ID.",
+    mutability: "delete",
+    module: "customSections",
+    parameters: {
+      type: "object",
+      properties: {
+        recordId: { type: "string" },
+        workspaceId: { type: "string" },
+      },
+      required: ["recordId"],
+    },
+    schema: z.object({
+      recordId: z.string().min(1),
+      workspaceId: z.string().optional(),
+    }),
+    execute: async (args, ctx) => {
+      const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "member");
+      if (!isObjectId(String(args.recordId))) throw new Error("Invalid recordId");
+      const rec = await CustomRecord.findOne({
+        _id: args.recordId,
+        workspaceId: ws.workspaceId,
+      }).lean();
+      if (!rec) throw new Error("CustomRecord not found");
+      return softDeleteEntity({
+        model: CustomRecord,
+        entityType: "CustomRecord",
+        moduleName: "Custom Sections",
+        item: rec,
+        userId: ctx.userId,
+        workspaceId: normalizeId(ws.workspaceId),
+      });
+    },
+  },
 
   // =========================================================================
   // 8. DOCUMENTS & TRASH
@@ -1612,8 +2437,9 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
   },
   {
     name: "list_trash_items",
-    description: "List soft-deleted items currently in the 7-day Trash bin.",
+    description: "List non-Vault soft-deleted items currently in the 7-day Trash bin.",
     mutability: "read",
+    module: "trash",
     parameters: {
       type: "object",
       properties: {
@@ -1628,6 +2454,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       const items = await TrashItem.find({
         workspaceId: ws.workspaceId,
         status: "active",
+        entityType: { $ne: "VaultItem" },
       })
         .sort({ deletedAt: -1 })
         .limit(40)
@@ -1646,10 +2473,86 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     },
   },
   {
+    name: "restore_trash_item",
+    description:
+      "Restore a soft-deleted non-Vault item (Task, Idea, Note, Routine, CustomRecord, Document) from Trash back to active status.",
+    mutability: "write",
+    module: "trash",
+    parameters: {
+      type: "object",
+      properties: {
+        trashItemId: { type: "string", description: "TrashItem ID or entityId to restore." },
+        workspaceId: { type: "string" },
+      },
+      required: ["trashItemId"],
+    },
+    schema: z.object({
+      trashItemId: z.string().min(1),
+      workspaceId: z.string().optional(),
+    }),
+    execute: async (args, ctx) => {
+      const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "member");
+      if (!isObjectId(String(args.trashItemId))) throw new Error("Invalid trashItemId");
+
+      const trashDoc = await TrashItem.findOne({
+        $or: [{ _id: args.trashItemId }, { entityId: args.trashItemId }],
+        workspaceId: ws.workspaceId,
+        status: "active",
+      });
+      if (!trashDoc) throw new Error("Active Trash item not found");
+
+      if (String(trashDoc.entityType).toLowerCase().includes("vault")) {
+        throw new Error("Vault items are excluded from AI & MCP access");
+      }
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const modelMap: Record<string, mongoose.Model<any>> = {
+        Task,
+        Idea,
+        Note,
+        NoteGroup,
+        Routine,
+        CustomSection,
+        CustomRecord,
+        Document: DocumentModel,
+        Investment,
+        Account,
+        FinancialReminder,
+        Invoice,
+      };
+      const targetModel = modelMap[trashDoc.entityType];
+      if (!targetModel) {
+        throw new Error(
+          `Direct AI/MCP restore is not enabled for ${trashDoc.entityType}; restore it from the Trash page.`
+        );
+      }
+
+      await targetModel.updateOne(
+        { _id: trashDoc.entityId },
+        {
+          $set: { isDeleted: false },
+          $unset: { deletedAt: 1, purgeAt: 1, deletedBy: 1, deletionBatchId: 1 },
+        }
+      );
+      trashDoc.status = "restored";
+      await trashDoc.save();
+
+      return {
+        restored: {
+          trashItemId: normalizeId(trashDoc._id),
+          entityId: normalizeId(trashDoc.entityId),
+          entityType: trashDoc.entityType,
+          title: trashDoc.title,
+        },
+      };
+    },
+  },
+  {
     name: "search_workspace_knowledge",
     description:
       "Semantically search across tasks, notes, ideas, routines, custom records, and personal finance (excluding Vault) using Manageo's hybrid vector + BM25 RAG index.",
     mutability: "read",
+    module: "workspace",
     parameters: {
       type: "object",
       properties: {
@@ -1666,14 +2569,17 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     }),
     execute: async (args, ctx) => {
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
-      const includeFinance = ctx.allowedScopes?.finance !== false;
-      const hits = await retrieveHybridContext({
+      const includeFinance = isModuleAllowedForScopes(ctx.allowedScopes, "finance");
+      const rawHits = await retrieveHybridContext({
         userId: ctx.userId,
         workspaceId: normalizeId(ws.workspaceId),
         query: String(args.query),
         topK: Number(args.topK) || 8,
         includeFinance,
       });
+      const hits = ctx.allowedScopes
+        ? rawHits.filter((h) => isModuleAllowedForScopes(ctx.allowedScopes, getRagEntityModule(h.entityType)))
+        : rawHits;
       return { hits };
     },
   },
@@ -1689,6 +2595,8 @@ export function getAllowedToolsForScopes(scopes?: Partial<IMcpKeyScopes>): Manag
     const reqScope = getToolScopeRequirement(tool);
     if (scopes[reqScope] === false) return false;
     if (tool.isFinance && scopes.finance === false) return false;
+    const mod = getToolModule(tool);
+    if (!isModuleAllowedForScopes(scopes, mod)) return false;
     return true;
   });
 }
@@ -1751,6 +2659,13 @@ export async function executeManageoTool(
     }
     if (tool.isFinance && ctx.allowedScopes.finance === false) {
       return { ok: false, error: `API key lacks 'finance' scope required for ${toolName}` };
+    }
+    const mod = getToolModule(tool);
+    if (mod !== "workspace" && !isModuleAllowedForScopes(ctx.allowedScopes, mod)) {
+      return {
+        ok: false,
+        error: `MCP connection restricts access to the '${mod}' module required for ${toolName}`,
+      };
     }
   }
 

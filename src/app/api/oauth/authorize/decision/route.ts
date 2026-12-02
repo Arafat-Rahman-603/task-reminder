@@ -13,6 +13,7 @@ import {
   parseOAuthScopes,
   resolveOAuthClient,
 } from "@/lib/oauth-mcp";
+import { normalizeMcpScopes } from "@/lib/mcp-scopes";
 import { OAuthAuthCode } from "@/models/OAuthAuthCode";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
 
@@ -30,6 +31,18 @@ const AuthorizeDecisionSchema = z.object({
       write: z.boolean(),
       delete: z.boolean(),
       finance: z.boolean(),
+      modules: z
+        .object({
+          tasks: z.boolean().optional(),
+          routines: z.boolean().optional(),
+          notes: z.boolean().optional(),
+          ideas: z.boolean().optional(),
+          finance: z.boolean().optional(),
+          customSections: z.boolean().optional(),
+          documents: z.boolean().optional(),
+          trash: z.boolean().optional(),
+        })
+        .optional(),
     })
     .optional(),
   state: z.string().optional(),
@@ -109,7 +122,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const resolvedScopes = data.scopes ?? parseOAuthScopes(data.scope).scopes;
+  const rawScopes = data.scopes ?? parseOAuthScopes(data.scope).scopes;
+  const resolvedScopes = normalizeMcpScopes(rawScopes, Boolean(rawScopes.finance));
   if (
     !resolvedScopes.read &&
     !resolvedScopes.write &&

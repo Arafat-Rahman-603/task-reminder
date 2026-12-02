@@ -4,7 +4,7 @@ import { applySoftDeleteMiddleware } from '@/lib/soft-delete';
 export interface IAccount extends Document {
   userId: Types.ObjectId;
   name: string;
-  type: 'checking' | 'savings' | 'credit' | 'investment' | 'cash';
+  type: 'checking' | 'savings' | 'credit' | 'investment' | 'cash' | 'mobile';
   currency: string;
   balance: mongoose.Types.Decimal128;
   lowBalanceThreshold?: mongoose.Types.Decimal128;
@@ -23,7 +23,7 @@ const AccountSchema: Schema = new Schema({
   name: { type: String, required: true },
   type: { 
     type: String, 
-    enum: ['checking', 'savings', 'credit', 'investment', 'cash'], 
+    enum: ['checking', 'savings', 'credit', 'investment', 'cash', 'mobile'], 
     required: true 
   },
   currency: { type: String, default: 'BDT' },

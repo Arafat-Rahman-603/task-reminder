@@ -6,6 +6,7 @@ import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import PlatformAiConfig, { PlatformAiProviderId } from "@/models/PlatformAiConfig";
 import McpApiKey, { IMcpKeyScopes } from "@/models/McpApiKey";
+import { normalizeMcpScopes } from "@/lib/mcp-scopes";
 import { OAuthClient } from "@/models/OAuthClient";
 import { OAuthAccessToken } from "@/models/OAuthAccessToken";
 import { OAuthAuthCode } from "@/models/OAuthAuthCode";
@@ -71,6 +72,19 @@ const UpdatePlatformAiSchema = z.object({
   clearCustomApiKey: z.boolean().optional(),
 });
 
+const ModuleScopesSchema = z
+  .object({
+    tasks: z.boolean().optional(),
+    routines: z.boolean().optional(),
+    notes: z.boolean().optional(),
+    ideas: z.boolean().optional(),
+    finance: z.boolean().optional(),
+    customSections: z.boolean().optional(),
+    documents: z.boolean().optional(),
+    trash: z.boolean().optional(),
+  })
+  .optional();
+
 const CreateMcpKeySchema = z.object({
   name: z.string().trim().min(1).max(80),
   workspaceId: z.string().min(1),
@@ -79,6 +93,7 @@ const CreateMcpKeySchema = z.object({
     write: z.boolean(),
     delete: z.boolean(),
     finance: z.boolean(),
+    modules: ModuleScopesSchema,
   }),
 });
 
@@ -234,12 +249,7 @@ export async function getAiAndMcpSettings() {
     keyPrefix: k.keyPrefix,
     workspaceId: k.workspaceId.toString(),
     workspaceName: workspaceMap.get(k.workspaceId.toString()) || "Workspace",
-    scopes: {
-      read: k.scopes?.read !== false,
-      write: k.scopes?.write !== false,
-      delete: Boolean(k.scopes?.delete),
-      finance: k.scopes?.finance !== false,
-    },
+    scopes: normalizeMcpScopes(k.scopes, k.scopes?.finance !== false),
     isActive: k.isActive !== false,
     lastUsedAt: k.lastUsedAt ? new Date(k.lastUsedAt).toISOString() : null,
     createdAt: k.createdAt ? new Date(k.createdAt).toISOString() : new Date().toISOString(),
@@ -271,12 +281,7 @@ export async function getAiAndMcpSettings() {
       clientName: clientNameMap.get(tok.clientId) || fallbackName,
       workspaceId: tok.workspaceId.toString(),
       workspaceName: workspaceMap.get(tok.workspaceId.toString()) || "Workspace",
-      scopes: {
-        read: tok.scopes?.read !== false,
-        write: tok.scopes?.write !== false,
-        delete: Boolean(tok.scopes?.delete),
-        finance: Boolean(tok.scopes?.finance),
-      },
+      scopes: normalizeMcpScopes(tok.scopes, Boolean(tok.scopes?.finance)),
       lastUsedAt: tok.lastUsedAt ? new Date(tok.lastUsedAt).toISOString() : null,
       expiresAt: tok.expiresAt ? new Date(tok.expiresAt).toISOString() : new Date().toISOString(),
       createdAt: tok.createdAt ? new Date(tok.createdAt).toISOString() : new Date().toISOString(),
@@ -618,6 +623,10 @@ export async function createMcpApiKey(input: z.infer<typeof CreateMcpKeySchema>)
     return { success: false, error: "You do not belong to that workspace" };
   }
 
+  const normalizedScopes = normalizeMcpScopes(
+    parsed.data.scopes,
+    parsed.data.scopes.finance
+  );
   const { rawToken, keyPrefix, keyHash } = generateMcpToken();
   const created = await McpApiKey.create({
     userId: new mongoose.Types.ObjectId(session.user.id),
@@ -625,7 +634,7 @@ export async function createMcpApiKey(input: z.infer<typeof CreateMcpKeySchema>)
     name: parsed.data.name,
     keyPrefix,
     keyHash,
-    scopes: parsed.data.scopes,
+    scopes: normalizedScopes,
     isActive: true,
   });
 
@@ -639,7 +648,7 @@ export async function createMcpApiKey(input: z.infer<typeof CreateMcpKeySchema>)
       name: created.name,
       keyPrefix: created.keyPrefix,
       workspaceId: created.workspaceId.toString(),
-      scopes: parsed.data.scopes,
+      scopes: normalizedScopes,
       isActive: true,
     },
   };
@@ -667,17 +676,14 @@ export async function updateMcpApiKeyScopes(keyId: string, scopes: IMcpKeyScopes
   if (!session?.user?.id) return { success: false, error: "Unauthorized" };
   if (!mongoose.Types.ObjectId.isValid(keyId)) return { success: false, error: "Invalid key ID" };
 
+  const normalizedScopes = normalizeMcpScopes(scopes, Boolean(scopes.finance));
+
   await dbConnect();
   const updated = await McpApiKey.findOneAndUpdate(
     { _id: keyId, userId: new mongoose.Types.ObjectId(session.user.id) },
     {
       $set: {
-        scopes: {
-          read: Boolean(scopes.read),
-          write: Boolean(scopes.write),
-          delete: Boolean(scopes.delete),
-          finance: Boolean(scopes.finance),
-        },
+        scopes: normalizedScopes,
       },
     },
     { new: true }
@@ -685,7 +691,35 @@ export async function updateMcpApiKeyScopes(keyId: string, scopes: IMcpKeyScopes
 
   if (!updated) return { success: false, error: "MCP API key not found" };
   revalidatePath("/dashboard/settings");
-  return { success: true, scopes: updated.scopes };
+  return { success: true, scopes: normalizedScopes };
+}
+
+export async function updateUserOAuthSessionScopes(sessionId: string, scopes: IMcpKeyScopes) {
+  const session = await getServerSession(authOptions);
+  if (!session?.user?.id) return { success: false, error: "Unauthorized" };
+  if (!mongoose.Types.ObjectId.isValid(sessionId)) {
+    return { success: false, error: "Invalid OAuth session ID" };
+  }
+
+  const normalizedScopes = normalizeMcpScopes(scopes, Boolean(scopes.finance));
+
+  await dbConnect();
+  const updated = await OAuthAccessToken.findOneAndUpdate(
+    {
+      _id: sessionId,
+      userId: new mongoose.Types.ObjectId(session.user.id),
+      revokedAt: null,
+    },
+    { $set: { scopes: normalizedScopes } },
+    { returnDocument: "after" }
+  ).lean();
+
+  if (!updated) {
+    return { success: false, error: "Active OAuth connection not found" };
+  }
+
+  revalidatePath("/dashboard/settings");
+  return { success: true, scopes: normalizedScopes };
 }
 
 export async function revokeMcpApiKey(keyId: string) {

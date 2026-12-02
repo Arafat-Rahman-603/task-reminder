@@ -1,15 +1,19 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
 import { applySoftDeleteMiddleware } from '@/lib/soft-delete';
 
+export type InvestmentTransactionAction = 'deposit' | 'return' | 'withdraw' | 'loss';
+
 export interface ITransaction extends Document {
   userId: Types.ObjectId;
   amount: mongoose.Types.Decimal128;
   currency: string;
   date: Date;
   accountId: Types.ObjectId;
+  toAccountId?: Types.ObjectId;
   categoryId?: Types.ObjectId;
   description: string;
   type: 'income' | 'expense' | 'transfer';
+  investmentAction?: InvestmentTransactionAction;
   transferId?: Types.ObjectId; // Links the two sides of a transfer
   tags: string[];
   receiptUrl?: string;
@@ -36,12 +40,17 @@ const TransactionSchema: Schema = new Schema({
   currency: { type: String, default: 'BDT' },
   date: { type: Date, required: true },
   accountId: { type: Schema.Types.ObjectId, ref: 'Account', required: true, index: true },
+  toAccountId: { type: Schema.Types.ObjectId, ref: 'Account' },
   categoryId: { type: Schema.Types.ObjectId, ref: 'Category' },
   description: { type: String, required: true },
   type: { 
     type: String, 
     enum: ['income', 'expense', 'transfer'], 
     required: true 
+  },
+  investmentAction: {
+    type: String,
+    enum: ['deposit', 'return', 'withdraw', 'loss'],
   },
   transferId: { type: Schema.Types.ObjectId },
   tags: { type: [String], default: [] },

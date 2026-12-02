@@ -3,6 +3,7 @@ import type { NextRequest } from "next/server";
 import { z } from "zod";
 import dbConnect from "@/lib/db";
 import type { IMcpKeyScopes } from "@/models/McpApiKey";
+import { normalizeMcpScopes } from "@/lib/mcp-scopes";
 import { OAuthClient } from "@/models/OAuthClient";
 
 export interface ResolvedOAuthClient {
@@ -114,12 +115,15 @@ export function parseOAuthScopes(rawScope?: string | null): {
   const hasDelete = tokens.includes("mcp:delete");
   const hasFinance = tokens.includes("mcp:finance");
 
-  const scopes: IMcpKeyScopes = {
-    read: hasRead,
-    write: hasWrite,
-    delete: hasDelete,
-    finance: hasFinance,
-  };
+  const scopes: IMcpKeyScopes = normalizeMcpScopes(
+    {
+      read: hasRead,
+      write: hasWrite,
+      delete: hasDelete,
+      finance: hasFinance,
+    },
+    hasFinance
+  );
 
   return {
     scopes,
