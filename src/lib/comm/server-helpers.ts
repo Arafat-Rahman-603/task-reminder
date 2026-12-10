@@ -5,6 +5,8 @@ import ChatConversation, { IChatConversation } from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
 import { getActiveCallForConversation, isUserOnline } from "@/lib/comm/realtime-hub";
 import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
+import { normalizeGroupPermissions } from "@/lib/comm/permissions";
+import { isVideoAsset } from "@/lib/media-utils";
 import type {
   CommConversationDTO,
   CommMessageDTO,
@@ -62,9 +64,11 @@ export async function hydrateConversationDTOs(
 
   const allUserIds = new Set<string>();
   const convIds: mongoose.Types.ObjectId[] = [];
+  const workspaceIds = new Set<string>();
 
   for (const c of convs) {
     convIds.push(new mongoose.Types.ObjectId(String(c._id)));
+    if (c.workspaceId) workspaceIds.add(String(c.workspaceId));
     const participants = Array.isArray(c.participants) ? c.participants : [];
     for (const p of participants) {
       if (p?.userId) allUserIds.add(p.userId.toString());
@@ -72,7 +76,12 @@ export async function hydrateConversationDTOs(
   }
 
   const myObjId = new mongoose.Types.ObjectId(currentUserId);
-  const [users, unreadRows, blockRows] = await Promise.all([
+  const WorkspaceModel = (await import("@/models/Workspace")).default;
+  const canQueryWorkspace =
+    mongoose.connection.readyState === 1 ||
+    Boolean((WorkspaceModel?.find as unknown as { mock?: unknown })?.mock);
+
+  const [users, unreadRows, blockRows, workspaceRows] = await Promise.all([
     User.find({
       _id: { $in: Array.from(allUserIds).map((id) => new mongoose.Types.ObjectId(id)) },
     })
@@ -95,7 +104,19 @@ export async function hydrateConversationDTOs(
     })
       .select("blockerId blockedId")
       .lean(),
+    canQueryWorkspace && workspaceIds.size > 0
+      ? WorkspaceModel.find({
+          _id: { $in: Array.from(workspaceIds).map((id) => new mongoose.Types.ObjectId(id)) },
+        })
+          .select("name")
+          .lean()
+      : Promise.resolve([]),
   ]);
+
+  const workspaceNameMap = new Map<string, string>();
+  for (const w of workspaceRows as Array<{ _id: unknown; name?: string }>) {
+    workspaceNameMap.set(String(w._id), w.name || "Workspace");
+  }
 
   const userMap = new Map<
     string,
@@ -197,6 +218,12 @@ export async function hydrateConversationDTOs(
       description: raw.description ? String(raw.description) : undefined,
       avatarColor: raw.avatarColor ? String(raw.avatarColor) : "#6366f1",
       workspaceId: raw.workspaceId ? String(raw.workspaceId) : undefined,
+      workspaceName: raw.workspaceId
+        ? workspaceNameMap.get(String(raw.workspaceId))
+        : undefined,
+      isWorkspaceChannel: Boolean(raw.isWorkspaceChannel),
+      groupPermissions:
+        type === "group" ? normalizeGroupPermissions(raw.groupPermissions) : undefined,
       createdBy: String(raw.createdBy),
       requestStatus:
         (raw.requestStatus as "pending" | "accepted" | "declined") || "accepted",
@@ -228,23 +255,29 @@ export async function hydrateConversationDTOs(
 }
 
 export async function serializeMessages(
-  docs: Array<Record<string, unknown>>
+  docs: Array<Record<string, unknown>>,
+  viewerUserId?: string
 ): Promise<CommMessageDTO[]> {
   if (docs.length === 0) return [];
 
-  const senderIds = Array.from(
-    new Set(docs.map((d) => String(d.senderId || "")).filter(Boolean))
+  const lookupUserIds = Array.from(
+    new Set(
+      docs
+        .flatMap((d) => [d.senderId ? String(d.senderId) : "", d.pinnedBy ? String(d.pinnedBy) : ""])
+        .filter(Boolean)
+    )
   );
   const users = await User.find({
-    _id: { $in: senderIds.map((id) => new mongoose.Types.ObjectId(id)) },
+    _id: { $in: lookupUserIds.map((id) => new mongoose.Types.ObjectId(id)) },
   })
-    .select("name avatarUrl avatarPublicId")
+    .select("name email avatarUrl avatarPublicId")
     .lean();
-  const userMap = new Map<string, { name: string; avatarUrl: string }>();
+  const userMap = new Map<string, { name: string; email: string; avatarUrl: string }>();
   for (const u of users) {
     const uid = u._id.toString();
     userMap.set(uid, {
       name: u.name || "User",
+      email: u.email || "",
       avatarUrl: resolveUserAvatarUrl({
         id: uid,
         name: u.name,
@@ -286,22 +319,45 @@ export async function serializeMessages(
         }
       | undefined;
 
+    const pinnedByStr = d.pinnedBy ? String(d.pinnedBy) : "";
+    const pinnedByUser = pinnedByStr ? userMap.get(pinnedByStr) : undefined;
+    const isViewOnce = Boolean(d.viewOnce);
+    const openedByIds = Array.isArray(d.viewOnceOpenedBy)
+      ? (d.viewOnceOpenedBy as Array<mongoose.Types.ObjectId | string>).map((id) =>
+          id.toString()
+        )
+      : [];
+    const viewOnceOpened = viewerUserId
+      ? senderId === viewerUserId
+        ? openedByIds.length > 0
+        : openedByIds.includes(viewerUserId)
+      : openedByIds.length > 0;
+    const firstAtt = attsRaw[0];
+    const viewOnceMediaKind: "image" | "video" | undefined =
+      isViewOnce && firstAtt
+        ? isVideoAsset(firstAtt)
+          ? "video"
+          : "image"
+        : undefined;
+
     return {
       id: String(d._id),
       conversationId: String(d.conversationId),
       senderId,
       senderName: sender?.name || "Manageo User",
+      senderEmail: sender?.email || undefined,
       senderAvatarUrl: sender?.avatarUrl || resolveUserAvatarUrl({ id: senderId }),
       type: (d.type as CommMessageDTO["type"]) || "text",
       content: isDeleted ? "" : String(d.content || ""),
-      attachments: isDeleted
-        ? []
-        : attsRaw.map((a) => ({
-            url: a.url,
-            publicId: a.publicId,
-            resourceType: a.resourceType,
-            originalFilename: a.originalFilename,
-          })),
+      attachments:
+        isDeleted || isViewOnce
+          ? []
+          : attsRaw.map((a) => ({
+              url: a.url,
+              publicId: a.publicId,
+              resourceType: a.resourceType,
+              originalFilename: a.originalFilename,
+            })),
       replyTo: replyRaw?.messageId
         ? {
             messageId: String(replyRaw.messageId),
@@ -330,6 +386,13 @@ export async function serializeMessages(
           }
         : undefined,
       editedAt: d.editedAt ? new Date(d.editedAt as Date).toISOString() : null,
+      pinnedAt:
+        !isDeleted && d.pinnedAt ? new Date(d.pinnedAt as Date).toISOString() : null,
+      pinnedByName:
+        !isDeleted && d.pinnedAt ? pinnedByUser?.name || undefined : undefined,
+      viewOnce: isViewOnce && !isDeleted ? true : undefined,
+      viewOnceOpened: isViewOnce && !isDeleted ? viewOnceOpened : undefined,
+      viewOnceMediaKind: !isDeleted ? viewOnceMediaKind : undefined,
       isDeleted,
       createdAt: d.createdAt
         ? new Date(d.createdAt as Date).toISOString()

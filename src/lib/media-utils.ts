@@ -1,7 +1,8 @@
 export type CloudinaryResourceType = "image" | "video" | "raw";
 
 const IMAGE_EXT_REGEX = /\.(?:jpe?g|png|webp|gif|svg|bmp|avif|ico)$/i;
-const VIDEO_OR_AUDIO_EXT_REGEX = /\.(?:mp4|webm|ogg|mov|mkv|mp3|wav|m4a|flac)$/i;
+const AUDIO_EXT_REGEX = /\.(?:mp3|wav|m4a|ogg|aac|flac|opus)$/i;
+const VIDEO_OR_AUDIO_EXT_REGEX = /\.(?:mp4|webm|ogg|mov|mkv|mp3|wav|m4a|flac|aac|opus)$/i;
 const RAW_EXT_REGEX = /\.(?:docx?|xlsx?|pptx?|csv|txt|md|json|log|xml|yml|yaml|zip|rar|7z)$/i;
 
 /**
@@ -59,6 +60,49 @@ export function isImageAsset(input: {
     IMAGE_EXT_REGEX.test(stripUrlParams(input.originalFilename)) ||
     IMAGE_EXT_REGEX.test(stripUrlParams(input.url))
   );
+}
+
+/**
+ * Checks whether an attachment is a voice note or audio file.
+ */
+export function isAudioAsset(input: {
+  resourceType?: string | null;
+  mimeType?: string | null;
+  originalFilename?: string | null;
+  url?: string | null;
+}): boolean {
+  const mime = (input.mimeType || "").trim().toLowerCase();
+  if (mime.startsWith("audio/")) return true;
+  const filename = stripUrlParams(input.originalFilename);
+  const url = stripUrlParams(input.url);
+  if (/^voice-note-/i.test(filename) || AUDIO_EXT_REGEX.test(filename) || AUDIO_EXT_REGEX.test(url)) {
+    return true;
+  }
+  if (/\.webm$/i.test(filename) && /voice|audio|ringtone/i.test(filename)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an attachment is a video file (excluding voice notes / audio-only assets).
+ */
+export function isVideoAsset(input: {
+  resourceType?: string | null;
+  mimeType?: string | null;
+  originalFilename?: string | null;
+  url?: string | null;
+}): boolean {
+  if (isAudioAsset(input)) return false;
+  const rt = (input.resourceType || "").trim().toLowerCase();
+  const mime = (input.mimeType || "").trim().toLowerCase();
+  if (mime.startsWith("video/")) return true;
+  const filename = stripUrlParams(input.originalFilename);
+  const url = stripUrlParams(input.url);
+  if (/\.(?:mp4|mov|mkv|avi|webm|m4v)$/i.test(filename) || /\.(?:mp4|mov|mkv|avi|webm|m4v)$/i.test(url)) {
+    return true;
+  }
+  return rt === "video" && !AUDIO_EXT_REGEX.test(filename);
 }
 
 /**

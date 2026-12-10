@@ -6,6 +6,7 @@ export type CommRingtonePreset =
   | "crystal_marimba"
   | "soft_piano"
   | "digital_pulse"
+  | "custom"
   | "silent";
 
 export interface RingtonePresetMeta {
@@ -47,10 +48,18 @@ export const RINGTONE_PRESETS: RingtonePresetMeta[] = [
   },
 ];
 
+const VALID_RINGTONE_IDS = new Set<string>([
+  ...RINGTONE_PRESETS.map((p) => p.id),
+  "custom",
+]);
+
 export interface RingtoneRuntimeConfig {
   ringtone: CommRingtonePreset;
   ringtoneVolume: number; // 0..1
   muteMessageChime: boolean;
+  customRingtoneUrl?: string;
+  customRingtonePublicId?: string;
+  customRingtoneName?: string;
 }
 
 const STORAGE_KEY = "manageo_comm_settings";
@@ -63,6 +72,7 @@ const DEFAULT_CONFIG: RingtoneRuntimeConfig = {
 
 class CommRingtoneManager {
   private audioCtx: AudioContext | null = null;
+  private customAudioEl: HTMLAudioElement | null = null;
   private loopTimer: number | null = null;
   private previewTimer: number | null = null;
   private activeMode: "incoming" | "outgoing" | "incident" | null = null;
@@ -77,14 +87,18 @@ class CommRingtoneManager {
       if (!raw) return;
       const parsed = JSON.parse(raw) as Partial<RingtoneRuntimeConfig>;
       this.config = {
-        ringtone: RINGTONE_PRESETS.some((p) => p.id === parsed.ringtone)
-          ? (parsed.ringtone as CommRingtonePreset)
-          : DEFAULT_CONFIG.ringtone,
+        ringtone:
+          parsed.ringtone && VALID_RINGTONE_IDS.has(parsed.ringtone)
+            ? (parsed.ringtone as CommRingtonePreset)
+            : DEFAULT_CONFIG.ringtone,
         ringtoneVolume:
           typeof parsed.ringtoneVolume === "number"
             ? Math.min(1, Math.max(0, parsed.ringtoneVolume))
             : DEFAULT_CONFIG.ringtoneVolume,
         muteMessageChime: Boolean(parsed.muteMessageChime),
+        customRingtoneUrl: parsed.customRingtoneUrl,
+        customRingtonePublicId: parsed.customRingtonePublicId,
+        customRingtoneName: parsed.customRingtoneName,
       };
     } catch {
       // ignore storage errors
@@ -98,9 +112,13 @@ class CommRingtoneManager {
 
   setConfig(next: Partial<RingtoneRuntimeConfig>): RingtoneRuntimeConfig {
     this.ensureConfigLoaded();
+    const hasCustomUrlKey = "customRingtoneUrl" in next;
+    const hasCustomPubKey = "customRingtonePublicId" in next;
+    const hasCustomNameKey = "customRingtoneName" in next;
+
     this.config = {
       ringtone:
-        next.ringtone && RINGTONE_PRESETS.some((p) => p.id === next.ringtone)
+        next.ringtone && VALID_RINGTONE_IDS.has(next.ringtone)
           ? next.ringtone
           : this.config.ringtone,
       ringtoneVolume:
@@ -111,6 +129,15 @@ class CommRingtoneManager {
         typeof next.muteMessageChime === "boolean"
           ? next.muteMessageChime
           : this.config.muteMessageChime,
+      customRingtoneUrl: hasCustomUrlKey
+        ? next.customRingtoneUrl
+        : this.config.customRingtoneUrl,
+      customRingtonePublicId: hasCustomPubKey
+        ? next.customRingtonePublicId
+        : this.config.customRingtonePublicId,
+      customRingtoneName: hasCustomNameKey
+        ? next.customRingtoneName
+        : this.config.customRingtoneName,
     };
 
     if (typeof window !== "undefined") {
@@ -140,6 +167,43 @@ class CommRingtoneManager {
       return this.audioCtx;
     } catch {
       return null;
+    }
+  }
+
+  private stopCustomAudio() {
+    if (!this.customAudioEl) return;
+    try {
+      this.customAudioEl.pause();
+      this.customAudioEl.currentTime = 0;
+      this.customAudioEl.removeAttribute("src");
+      this.customAudioEl.load();
+    } catch {
+      // ignore cleanup error
+    }
+    this.customAudioEl = null;
+  }
+
+  private playCustomAudioFile(url: string, volume: number, loop: boolean): boolean {
+    if (typeof window === "undefined" || typeof Audio === "undefined" || !url) {
+      return false;
+    }
+    try {
+      this.stopCustomAudio();
+      const audio = new Audio(url);
+      audio.loop = loop;
+      audio.volume = Math.min(1, Math.max(0, volume));
+      this.customAudioEl = audio;
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          // Fallback to Web Audio chime if custom file fails or autoplay is blocked
+          this.stopCustomAudio();
+          this.playPresetBurst("manageo_chime", volume);
+        });
+      }
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -226,8 +290,17 @@ class CommRingtoneManager {
       window.clearTimeout(this.previewTimer);
       this.previewTimer = null;
     }
+    this.stopCustomAudio();
     this.ensureConfigLoaded();
     const vol = typeof volume === "number" ? volume : this.config.ringtoneVolume;
+    if (preset === "custom" && this.config.customRingtoneUrl) {
+      this.playCustomAudioFile(this.config.customRingtoneUrl, vol, false);
+      this.previewTimer = window.setTimeout(() => {
+        this.stopCustomAudio();
+        this.previewTimer = null;
+      }, 3600);
+      return;
+    }
     this.playPresetBurst(preset, vol);
   }
 
@@ -239,6 +312,15 @@ class CommRingtoneManager {
     if (this.config.ringtone === "silent" || this.config.ringtoneVolume <= 0.01) return;
 
     this.activeMode = "incoming";
+    if (this.config.ringtone === "custom" && this.config.customRingtoneUrl) {
+      const started = this.playCustomAudioFile(
+        this.config.customRingtoneUrl,
+        this.config.ringtoneVolume,
+        true
+      );
+      if (started) return;
+    }
+
     const burst = () => {
       if (this.activeMode !== "incoming") return;
       this.playPresetBurst(this.config.ringtone, this.config.ringtoneVolume);
@@ -259,7 +341,6 @@ class CommRingtoneManager {
     const amp = 0.11 * vol;
     const burst = () => {
       if (this.activeMode !== "incident") return;
-      // Distinct urgent two-tone AI alert ring
       this.playTone(740, 0.18, 0, amp, "triangle");
       this.playTone(987.77, 0.22, 0.2, amp, "triangle");
       this.playTone(740, 0.18, 0.55, amp, "triangle");
@@ -299,6 +380,7 @@ class CommRingtoneManager {
 
   stopAllTones(): void {
     this.activeMode = null;
+    this.stopCustomAudio();
     if (this.previewTimer !== null && typeof window !== "undefined") {
       window.clearTimeout(this.previewTimer);
       this.previewTimer = null;

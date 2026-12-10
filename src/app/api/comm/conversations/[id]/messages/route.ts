@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import ChatMessage from "@/models/ChatMessage";
 import {
@@ -14,9 +13,14 @@ import {
   serializeMessages,
 } from "@/lib/comm/server-helpers";
 import { checkCommRateLimit } from "@/lib/comm/rate-limit";
+import { hasGroupPermission } from "@/lib/comm/permissions";
 import { publishCommEventToMany } from "@/lib/notifications/sse-service";
 
 export const dynamic = "force-dynamic";
+
+function escapeSearchRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 const AttachmentSchema = z.object({
   url: z.string().min(1),
@@ -29,6 +33,7 @@ const SendMessageSchema = z.object({
   content: z.string().max(5000).optional().default(""),
   attachments: z.array(AttachmentSchema).max(10).optional().default([]),
   replyToMessageId: z.string().optional(),
+  viewOnce: z.boolean().optional().default(false),
 });
 
 export async function GET(
@@ -36,7 +41,7 @@ export async function GET(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -51,11 +56,30 @@ export async function GET(
     const limitParam = Number(req.nextUrl.searchParams.get("limit") || "40");
     const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 80) : 40;
     const cursor = req.nextUrl.searchParams.get("cursor");
+    const q = (req.nextUrl.searchParams.get("q") || "").trim();
+    const mediaOnly = req.nextUrl.searchParams.get("mediaOnly") === "1";
+    const pinnedOnly = req.nextUrl.searchParams.get("pinnedOnly") === "1";
 
     const query: Record<string, unknown> = {
       conversationId: conv._id,
       deletedForUserIds: { $ne: new mongoose.Types.ObjectId(session.user.id) },
     };
+    if (q) {
+      const regex = new RegExp(escapeSearchRegex(q), "i");
+      query.isDeleted = { $ne: true };
+      query.$or = [
+        { content: { $regex: regex } },
+        { "attachments.originalFilename": { $regex: regex } },
+      ];
+    }
+    if (mediaOnly) {
+      query.isDeleted = { $ne: true };
+      query["attachments.0"] = { $exists: true };
+    }
+    if (pinnedOnly) {
+      query.isDeleted = { $ne: true };
+      query.pinnedAt = { $ne: null };
+    }
     if (cursor) {
       if (isValidObjectId(cursor)) {
         query._id = { $lt: new mongoose.Types.ObjectId(cursor) };
@@ -68,15 +92,16 @@ export async function GET(
     }
 
     const rawDesc = await ChatMessage.find(query)
-      .sort({ _id: -1 })
+      .sort(pinnedOnly ? { pinnedAt: -1 } : { _id: -1 })
       .limit(limit + 1)
       .lean();
 
     const hasMore = rawDesc.length > limit;
     const sliced = hasMore ? rawDesc.slice(0, limit) : rawDesc;
-    const chronological = sliced.reverse();
+    const chronological = pinnedOnly ? sliced : sliced.reverse();
     const messages = await serializeMessages(
-      chronological as unknown as Array<Record<string, unknown>>
+      chronological as unknown as Array<Record<string, unknown>>,
+      session.user.id
     );
     const nextCursor = hasMore && messages.length > 0 ? messages[0].id : null;
 
@@ -96,7 +121,7 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -130,6 +155,13 @@ export async function POST(
     const conv = await assertConversationMember(id, myId);
     if (!conv) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    if (conv.type === "group" && !hasGroupPermission(conv, myId, "sendMessages")) {
+      return NextResponse.json(
+        { error: "You do not have permission to send messages in this group" },
+        { status: 403 }
+      );
     }
 
     if (conv.type === "direct") {
@@ -201,6 +233,7 @@ export async function POST(
     const myObjId = new mongoose.Types.ObjectId(myId);
     const msgType = attachments.length > 0 && !text ? "attachment" : "text";
     const senderName = session.user.name || "User";
+    const isViewOnce = Boolean(parsed.data.viewOnce && attachments.length > 0);
 
     const created = await ChatMessage.create({
       conversationId: conv._id,
@@ -208,15 +241,19 @@ export async function POST(
       type: msgType,
       content: text,
       attachments,
+      viewOnce: isViewOnce,
+      viewOnceOpenedBy: [],
       replyTo,
       readBy: [{ userId: myObjId, readAt: now }],
     });
 
     const summaryText =
       text ||
-      (attachments.length === 1
-        ? `Sent ${attachments[0].originalFilename || "an attachment"}`
-        : `Sent ${attachments.length} attachments`);
+      (isViewOnce
+        ? "View-once media"
+        : attachments.length === 1
+          ? `Sent ${attachments[0].originalFilename || "an attachment"}`
+          : `Sent ${attachments.length} attachments`);
 
     conv.lastMessage = {
       messageId: created._id,
@@ -233,9 +270,10 @@ export async function POST(
     }
     await conv.save();
 
-    const [messageDto] = await serializeMessages([
-      created.toObject() as unknown as Record<string, unknown>,
-    ]);
+    const [messageDto] = await serializeMessages(
+      [created.toObject() as unknown as Record<string, unknown>],
+      myId
+    );
 
     const audience = getParticipantUserIds(conv);
     publishCommEventToMany(audience, {

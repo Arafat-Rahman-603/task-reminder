@@ -19,7 +19,10 @@ interface InternalCallRoom {
   callId: string;
   roomCode: string;
   conversationId?: string;
+  workspaceId?: string;
   title: string;
+  callCategory: "direct" | "professional";
+  agenda?: string;
   mode: "audio" | "video";
   isGroup: boolean;
   hostId: string;
@@ -53,7 +56,10 @@ function toPublicCall(room: InternalCallRoom): ActiveCallDTO {
     callId: room.callId,
     roomCode: room.roomCode,
     conversationId: room.conversationId,
+    workspaceId: room.workspaceId,
     title: room.title,
+    callCategory: room.callCategory,
+    agenda: room.agenda,
     mode: room.mode,
     isGroup: room.isGroup,
     hostId: room.hostId,
@@ -104,7 +110,10 @@ export function createCallRoom(params: {
   callId: string;
   roomCode: string;
   conversationId?: string;
+  workspaceId?: string;
   title: string;
+  callCategory?: "direct" | "professional";
+  agenda?: string;
   mode: "audio" | "video";
   isGroup: boolean;
   hostId: string;
@@ -136,7 +145,10 @@ export function createCallRoom(params: {
     callId: params.callId,
     roomCode: params.roomCode,
     conversationId: params.conversationId,
+    workspaceId: params.workspaceId,
     title: params.title,
+    callCategory: params.callCategory || "direct",
+    agenda: params.agenda,
     mode: params.mode,
     isGroup: params.isGroup,
     hostId: params.hostId,
@@ -275,19 +287,46 @@ export function leaveCallRoom(
   room.participants.delete(userId);
   room.lastActivityAt = Date.now();
 
-  if (room.participants.size === 0) {
+  // 1-on-1 calls ALWAYS end immediately if ringing is canceled or drops to <= 1 participant
+  if (!room.isGroup && room.participants.size <= 1) {
     room.emptySince = Date.now();
-    // 1-on-1 calls end immediately once everyone has left; open Meet rooms wait EMPTY_ROOM_TTL_MS for reconnects
-    const shouldEnd = !room.isGroup || !room.title;
-    return { call: toPublicCall(room), shouldEndRoom: shouldEnd, recipientIds: recipients };
-  }
-
-  // If 1-on-1 call drops down to only 1 person after having been active, end it cleanly
-  if (!room.isGroup && room.status === "active" && room.participants.size <= 1) {
     return { call: toPublicCall(room), shouldEndRoom: true, recipientIds: recipients };
   }
 
+  // If host hangs up a group call while it's still ringing (nobody else joined yet), terminate ringing
+  if (room.status === "ringing" && userId === room.hostId && room.participants.size === 0) {
+    room.emptySince = Date.now();
+    return { call: toPublicCall(room), shouldEndRoom: true, recipientIds: recipients };
+  }
+
+  if (room.participants.size === 0) {
+    room.emptySince = Date.now();
+    // Conversation-bound calls close cleanly when empty; standalone Meet links allow brief reconnect
+    const shouldEnd = Boolean(room.conversationId) || room.status === "ringing";
+    return { call: toPublicCall(room), shouldEndRoom: shouldEnd, recipientIds: recipients };
+  }
+
   return { call: toPublicCall(room), shouldEndRoom: false, recipientIds: recipients };
+}
+
+export function forceMuteAllInCallRoom(
+  callId: string,
+  hostId: string
+): { call: ActiveCallDTO; recipientIds: string[] } | null {
+  const room = activeCalls.get(callId);
+  if (!room) return null;
+  const recipientIds: string[] = [];
+  for (const [uid, participant] of room.participants.entries()) {
+    if (uid !== hostId) {
+      participant.media = {
+        ...participant.media,
+        audioEnabled: false,
+      };
+      recipientIds.push(uid);
+    }
+  }
+  room.lastActivityAt = Date.now();
+  return { call: toPublicCall(room), recipientIds };
 }
 
 export function removeCallRoom(callId: string): {

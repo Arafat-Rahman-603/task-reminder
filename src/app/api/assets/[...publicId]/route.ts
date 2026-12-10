@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { getSignedUrl } from "@/actions/cloudinary.actions";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import Task from "@/models/Task";
@@ -18,7 +17,7 @@ import { verifyWorkspaceAccess } from "@/lib/workspace";
 import { normalizeAssetResourceType } from "@/lib/media-utils";
 
 export async function GET(request: Request, context: { params: Promise<{ publicId: string[] }> }) {
-  const session = await getServerSession(authOptions);
+  const session = await getCommAuthSession(request);
   if (!session || !session.user) {
     return new NextResponse("Unauthorized", { status: 401 });
   }
@@ -51,6 +50,17 @@ export async function GET(request: Request, context: { params: Promise<{ publicI
 
   // 1. Avatars (Readable by any authenticated user)
   if (await User.exists({ avatarPublicId: publicId })) isAuthorized = true;
+
+  // 1b. Personal custom ringtones (strictly owner-only)
+  if (
+    !isAuthorized &&
+    (await User.exists({
+      _id: userId,
+      "preferences.commSettings.customRingtonePublicId": publicId,
+    }))
+  ) {
+    isAuthorized = true;
+  }
 
   // 2. Personal Vault, Finance & Cloud Documents
   if (!isAuthorized && await VaultItem.exists({ $or: [{ imageId: publicId }, { "attachments.publicId": publicId }], userId })) isAuthorized = true;

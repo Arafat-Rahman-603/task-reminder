@@ -1,13 +1,55 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { authOptions } from "@/lib/auth";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import Workspace from "@/models/Workspace";
+import WorkspaceMembership from "@/models/WorkspaceMembership";
 import UpgradeRequest from "@/models/UpgradeRequest";
+import { ensurePersonalWorkspace } from "@/lib/workspace";
 import { sendEmail } from "@/lib/email/resend";
+
+export const dynamic = "force-dynamic";
+
+export async function GET() {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    await dbConnect();
+    const userObjId = new mongoose.Types.ObjectId(session.user.id);
+    const requests = await UpgradeRequest.find({ requestedBy: userObjId })
+      .sort({ createdAt: -1 })
+      .limit(15)
+      .lean();
+
+    return NextResponse.json({
+      requests: JSON.parse(JSON.stringify(requests)),
+    });
+  } catch (error: unknown) {
+    console.error("Error in GET /api/upgrade-request:", error);
+    return NextResponse.json(
+      { error: "Failed to load upgrade requests" },
+      { status: 500 }
+    );
+  }
+}
 
 export async function POST(req: Request) {
   try {
-    const { name, email, company, plan, customDetails, price, priceNum, billingCycle } = await req.json();
+    const {
+      name,
+      email,
+      company,
+      plan,
+      customDetails,
+      price,
+      priceNum,
+      billingCycle,
+    } = await req.json();
 
     if (!name || !email) {
       return NextResponse.json(
@@ -18,15 +60,30 @@ export async function POST(req: Request) {
 
     await dbConnect();
 
-    // Find user by email
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
-    
-    // Find workspace for user
-    let workspaceId = null;
+    const session = await getServerSession(authOptions);
+    const sessionUserId = (session?.user as { id?: string } | undefined)?.id;
+    const user = sessionUserId
+      ? await User.findById(sessionUserId)
+      : await User.findOne({ email: email.toLowerCase().trim() });
+
+    let workspaceId: mongoose.Types.ObjectId | null = null;
     if (user) {
-      const workspace = await Workspace.findOne({ ownerId: user._id });
-      if (workspace) {
-        workspaceId = workspace._id;
+      const owned = await Workspace.findOne({ ownerId: user._id }).select("_id").lean();
+      if (owned) {
+        workspaceId = owned._id as mongoose.Types.ObjectId;
+      } else {
+        const membership = await WorkspaceMembership.findOne({
+          userId: user._id,
+          status: { $ne: "suspended" },
+        })
+          .select("workspaceId")
+          .lean();
+        if (membership?.workspaceId) {
+          workspaceId = membership.workspaceId as mongoose.Types.ObjectId;
+        } else {
+          const personal = await ensurePersonalWorkspace(user._id.toString());
+          workspaceId = personal._id as mongoose.Types.ObjectId;
+        }
       }
     }
 
@@ -37,15 +94,15 @@ export async function POST(req: Request) {
       finalPriceNum = parseFloat(customDetails.estimatedPrice);
       finalPrice = `$${finalPriceNum.toFixed(2)}`;
     } else if (!finalPriceNum && plan) {
-      const pLower = plan.toLowerCase();
+      const pLower = String(plan).toLowerCase();
       if (pLower.includes("pro") || pLower.includes("professional")) {
         finalPrice = "$3.69";
         finalPriceNum = 3.69;
       } else if (pLower.includes("enterprise")) {
         finalPrice = "$49.00";
-        finalPriceNum = 49.00;
-      } else if (plan.includes("$")) {
-        const match = plan.match(/\$([0-9.]+)/);
+        finalPriceNum = 49.0;
+      } else if (String(plan).includes("$")) {
+        const match = String(plan).match(/\$([0-9.]+)/);
         if (match) {
           finalPriceNum = parseFloat(match[1]);
           finalPrice = `$${finalPriceNum.toFixed(2)}`;
@@ -53,12 +110,35 @@ export async function POST(req: Request) {
       }
     }
 
-    // Persist Upgrade Request in MongoDB
+    const requestedPlanName = String(plan || "pro").trim();
+
     if (user && workspaceId) {
-      await UpgradeRequest.create({
+      const existingPending = await UpgradeRequest.findOne({
+        requestedBy: user._id,
+        status: "pending",
+      }).lean();
+
+      if (
+        existingPending &&
+        String(existingPending.requestedPlan).trim().toLowerCase() ===
+          requestedPlanName.toLowerCase()
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "You already have a pending upgrade request for this plan. Review it below or cancel it to submit an updated request.",
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    let createdRequest = null;
+    if (user && workspaceId) {
+      const doc = await UpgradeRequest.create({
         workspaceId,
         requestedBy: user._id,
-        requestedPlan: plan || "pro",
+        requestedPlan: requestedPlanName,
         price: finalPrice,
         priceNum: finalPriceNum,
         billingCycle: billingCycle || "monthly",
@@ -67,9 +147,9 @@ export async function POST(req: Request) {
           ? `Company: ${company || "N/A"} | Custom Specs: ${JSON.stringify(customDetails)}`
           : `Company: ${company || "N/A"}`,
       });
+      createdRequest = JSON.parse(JSON.stringify(doc.toObject()));
     }
 
-    // Forward notification to receiver
     const receiverEmail =
       process.env.CONTACT_RECEIVER_EMAIL ||
       process.env.RESEND_SENDER_EMAIL ||
@@ -82,7 +162,7 @@ export async function POST(req: Request) {
         <li><strong>Name:</strong> ${name}</li>
         <li><strong>Email:</strong> ${email}</li>
         <li><strong>Company:</strong> ${company || "N/A"}</li>
-        <li><strong>Requested Plan:</strong> ${plan || "pro"}</li>
+        <li><strong>Requested Plan:</strong> ${requestedPlanName}</li>
         ${customDetails ? `<li><strong>Custom Details:</strong> ${JSON.stringify(customDetails)}</li>` : ""}
       </ul>
       <p>You can review and approve this directly from the Manageo Admin Panel.</p>
@@ -91,7 +171,7 @@ export async function POST(req: Request) {
     if (receiverEmail) {
       await sendEmail({
         to: receiverEmail,
-        subject: `Upgrade Request: ${plan || "Pro"} from ${name}`,
+        subject: `Upgrade Request: ${requestedPlanName} from ${name}`,
         htmlContent,
       }).catch((err) => {
         console.error("Failed to forward upgrade email:", err);
@@ -99,13 +179,52 @@ export async function POST(req: Request) {
     }
 
     return NextResponse.json(
-      { message: "Upgrade request submitted successfully! Admin will review." },
+      {
+        message: "Upgrade request submitted successfully! Admin will review.",
+        ...(createdRequest ? { request: createdRequest } : {}),
+      },
       { status: 200 }
     );
   } catch (error: unknown) {
     console.error("Error in upgrade-request API:", error);
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Internal server error" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const id = req.nextUrl.searchParams.get("id") || "";
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return NextResponse.json({ error: "Invalid request ID" }, { status: 400 });
+    }
+
+    await dbConnect();
+    const deleted = await UpgradeRequest.findOneAndDelete({
+      _id: new mongoose.Types.ObjectId(id),
+      requestedBy: new mongoose.Types.ObjectId(session.user.id),
+      status: "pending",
+    }).lean();
+
+    if (!deleted) {
+      return NextResponse.json(
+        { error: "Pending upgrade request not found" },
+        { status: 404 }
+      );
+    }
+
+    return NextResponse.json({ deleted: true, id });
+  } catch (error: unknown) {
+    console.error("Error in DELETE /api/upgrade-request:", error);
+    return NextResponse.json(
+      { error: "Failed to cancel upgrade request" },
       { status: 500 }
     );
   }

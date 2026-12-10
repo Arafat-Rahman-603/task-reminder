@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import IncidentAlert from "@/models/IncidentAlert";
 import User from "@/models/User";
@@ -19,7 +18,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }

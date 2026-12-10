@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import CallSession from "@/models/CallSession";
 import ChatConversation from "@/models/ChatConversation";
@@ -17,6 +16,7 @@ import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import {
   broadcastCallReaction,
   createCallRoom,
+  forceMuteAllInCallRoom,
   getActiveCallRoom,
   getRoomAudienceUserIds,
   isUserParticipantInCall,
@@ -42,6 +42,7 @@ const CallActionSchema = z.object({
     "reaction",
     "lock",
     "kick",
+    "mute_all",
   ]),
   media: z
     .object({
@@ -130,11 +131,11 @@ async function syncLinkedCallMessage(
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ callId: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -159,7 +160,10 @@ export async function GET(
         id: callSession._id.toString(),
         roomCode: callSession.roomCode,
         conversationId: callSession.conversationId?.toString(),
+        workspaceId: callSession.workspaceId?.toString(),
         title: callSession.title || "Manageo Meet",
+        callCategory: callSession.callCategory || "direct",
+        agenda: callSession.agenda,
         mode: callSession.mode,
         isGroup: callSession.isGroup,
         hostId: callSession.hostId.toString(),
@@ -180,7 +184,7 @@ export async function POST(
   context: { params: Promise<{ callId: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -252,7 +256,10 @@ export async function POST(
           callId: resolvedCallId,
           roomCode: callSession.roomCode,
           conversationId: callSession.conversationId?.toString(),
+          workspaceId: callSession.workspaceId?.toString(),
           title: callSession.title || "Manageo Meet",
+          callCategory: callSession.callCategory || "direct",
+          agenda: callSession.agenda,
           mode: callSession.mode,
           isGroup: callSession.isGroup,
           hostId: callSession.hostId.toString(),
@@ -404,9 +411,25 @@ export async function POST(
         }
       }
 
-      const audience = Array.from(new Set([...left.recipientIds, ...convUserIds]));
+      const dbAudience = [
+        callSession.hostId.toString(),
+        ...callSession.invitedUserIds.map((id: mongoose.Types.ObjectId) => id.toString()),
+        ...callSession.participantLogs.map((l: { userId: mongoose.Types.ObjectId }) =>
+          l.userId.toString()
+        ),
+        ...convUserIds,
+      ];
+      const audience = Array.from(new Set([...left.recipientIds, ...dbAudience]));
 
-      if (left.shouldEndRoom) {
+      const remainingActiveDbCount = callSession.participantLogs.filter(
+        (l: { leftAt?: Date | null }) => !l.leftAt
+      ).length;
+      const shouldEnd =
+        left.shouldEndRoom ||
+        (!callSession.isGroup && remainingActiveDbCount <= 1) ||
+        (!left.call && remainingActiveDbCount === 0);
+
+      if (shouldEnd) {
         removeCallRoom(resolvedCallId);
         const hadOtherJoiner = callSession.participantLogs.length > 1;
         const durationSeconds = hadOtherJoiner
@@ -449,19 +472,24 @@ export async function POST(
           userId,
           call: left.call,
         });
+      } else {
+        await callSession.save();
       }
 
-      return NextResponse.json({ left: true, ended: left.shouldEndRoom });
+      return NextResponse.json({ left: true, ended: shouldEnd });
     }
 
     if (action === "end") {
       const isHost = callSession.hostId.toString() === userId;
-      const inCall = isUserParticipantInCall(resolvedCallId, userId);
+      const inCall =
+        isUserParticipantInCall(resolvedCallId, userId) ||
+        callSession.participantLogs.some(
+          (l: { userId: mongoose.Types.ObjectId }) => l.userId.toString() === userId
+        );
       if (!isHost && (!callSession.isGroup && !inCall)) {
         return NextResponse.json({ error: "Only host or participant can end call" }, { status: 403 });
       }
       if (callSession.isGroup && !isHost) {
-        // Non-host in a group call simply leaves instead of terminating everyone else's meeting
         return NextResponse.json(
           { error: "Only the meeting host can end the call for everyone" },
           { status: 403 }
@@ -470,7 +498,15 @@ export async function POST(
 
       const now = new Date();
       const removed = removeCallRoom(resolvedCallId);
-      const audience = Array.from(new Set([...removed.recipientIds, ...convUserIds]));
+      const dbAudience = [
+        callSession.hostId.toString(),
+        ...callSession.invitedUserIds.map((id: mongoose.Types.ObjectId) => id.toString()),
+        ...callSession.participantLogs.map((l: { userId: mongoose.Types.ObjectId }) =>
+          l.userId.toString()
+        ),
+        ...convUserIds,
+      ];
+      const audience = Array.from(new Set([...removed.recipientIds, ...dbAudience]));
 
       for (const log of callSession.participantLogs) {
         if (!log.leftAt) log.leftAt = now;
@@ -619,6 +655,37 @@ export async function POST(
       }
 
       return NextResponse.json({ kicked: true, call: kicked?.call || null });
+    }
+
+    if (action === "mute_all") {
+      if (callSession.hostId.toString() !== userId) {
+        return NextResponse.json(
+          { error: "Only the meeting host can mute all participants" },
+          { status: 403 }
+        );
+      }
+      const muted = forceMuteAllInCallRoom(resolvedCallId, userId);
+      if (muted && muted.recipientIds.length > 0) {
+        await publishCommEventToMany(muted.recipientIds, {
+          type: "call:force_mute",
+          callId: resolvedCallId,
+          byUserId: userId,
+        });
+        for (const p of muted.call.participants) {
+          if (p.userId !== userId) {
+            await publishCommEventToMany(
+              muted.call.participants.map((part) => part.userId),
+              {
+                type: "call:media_updated",
+                callId: resolvedCallId,
+                userId: p.userId,
+                media: p.media,
+              }
+            );
+          }
+        }
+      }
+      return NextResponse.json({ mutedAll: true, call: muted?.call || null });
     }
 
     return NextResponse.json({ error: "Unsupported action" }, { status: 400 });

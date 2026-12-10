@@ -12,6 +12,7 @@ const config: Config = {
   testEnvironment: 'node',
   // Setup options before each test is run
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
+  testPathIgnorePatterns: ['<rootDir>/node_modules/', '<rootDir>/.next/', '<rootDir>/mobile-expo/'],
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1',
   },

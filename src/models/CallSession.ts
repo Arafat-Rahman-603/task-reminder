@@ -9,7 +9,10 @@ export interface ICallParticipantLog {
 export interface ICallSession extends Document {
   roomCode: string;
   conversationId?: Types.ObjectId;
+  workspaceId?: Types.ObjectId;
   title?: string;
+  callCategory: "direct" | "professional";
+  agenda?: string;
   mode: "audio" | "video";
   isGroup: boolean;
   hostId: Types.ObjectId;
@@ -41,7 +44,18 @@ const CallSessionSchema = new Schema<ICallSession>(
       ref: "ChatConversation",
       index: true,
     },
+    workspaceId: {
+      type: Schema.Types.ObjectId,
+      ref: "Workspace",
+      index: true,
+    },
     title: { type: String, trim: true, maxlength: 120 },
+    callCategory: {
+      type: String,
+      enum: ["direct", "professional"],
+      default: "direct",
+    },
+    agenda: { type: String, trim: true, maxlength: 280 },
     mode: { type: String, enum: ["audio", "video"], required: true, default: "video" },
     isGroup: { type: Boolean, default: false },
     hostId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },

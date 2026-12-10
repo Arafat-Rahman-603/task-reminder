@@ -18,6 +18,21 @@ export interface IChatLastMessage {
   createdAt: Date;
 }
 
+export type GroupPermissionScopeType = "everyone" | "admins_only" | "selected_members";
+
+export interface IGroupPermissions {
+  sendMessages: GroupPermissionScopeType;
+  editGroupInfo: GroupPermissionScopeType;
+  addMembers: GroupPermissionScopeType;
+  startCalls: GroupPermissionScopeType;
+  pinMessages: GroupPermissionScopeType;
+  allowedSenders: Types.ObjectId[];
+  allowedInfoEditors: Types.ObjectId[];
+  allowedMemberAdders: Types.ObjectId[];
+  allowedCallStarters: Types.ObjectId[];
+  allowedMessagePinners: Types.ObjectId[];
+}
+
 export interface IChatConversation extends Document {
   type: "direct" | "group";
   directKey?: string;
@@ -25,6 +40,8 @@ export interface IChatConversation extends Document {
   description?: string;
   avatarColor?: string;
   workspaceId?: Types.ObjectId;
+  isWorkspaceChannel?: boolean;
+  groupPermissions?: IGroupPermissions;
   createdBy: Types.ObjectId;
   requestStatus: "pending" | "accepted" | "declined";
   requestedBy?: Types.ObjectId;
@@ -72,6 +89,39 @@ const ChatConversationSchema = new Schema<IChatConversation>(
     description: { type: String, trim: true, maxlength: 300 },
     avatarColor: { type: String, default: "#6366f1" },
     workspaceId: { type: Schema.Types.ObjectId, ref: "Workspace", index: true },
+    isWorkspaceChannel: { type: Boolean, default: false },
+    groupPermissions: {
+      sendMessages: {
+        type: String,
+        enum: ["everyone", "admins_only", "selected_members"],
+        default: "everyone",
+      },
+      editGroupInfo: {
+        type: String,
+        enum: ["admins_only", "everyone", "selected_members"],
+        default: "admins_only",
+      },
+      addMembers: {
+        type: String,
+        enum: ["admins_only", "everyone", "selected_members"],
+        default: "admins_only",
+      },
+      startCalls: {
+        type: String,
+        enum: ["everyone", "admins_only", "selected_members"],
+        default: "everyone",
+      },
+      pinMessages: {
+        type: String,
+        enum: ["admins_only", "everyone", "selected_members"],
+        default: "admins_only",
+      },
+      allowedSenders: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+      allowedInfoEditors: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+      allowedMemberAdders: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+      allowedCallStarters: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+      allowedMessagePinners: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+    },
     createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
     requestStatus: {
       type: String,
@@ -89,6 +139,7 @@ const ChatConversationSchema = new Schema<IChatConversation>(
 );
 
 ChatConversationSchema.index({ "participants.userId": 1, lastMessageAt: -1 });
+ChatConversationSchema.index({ workspaceId: 1, isWorkspaceChannel: 1 });
 
 export function buildDirectConversationKey(userIdA: string, userIdB: string): string {
   return [userIdA, userIdB].sort().join(":");

@@ -12,9 +12,9 @@ import {
   Database,
   Loader2,
   PhoneCall,
+  Radio,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
   Terminal,
   UserPlus,
   X,
@@ -228,8 +228,8 @@ export function AiIncidentWatchdogCard({
     <div className="rounded-3xl border border-outline-variant/60 bg-surface-container-low p-5 shadow-sm space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex items-start gap-3.5">
-          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-sky-400/25 bg-sky-500/15 text-sky-400 shadow-inner">
-            <Sparkles className="h-6 w-6" />
+          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container shadow-inner">
+            <Radio className="h-6 w-6" />
           </div>
           <div>
             <div className="flex items-center gap-2">

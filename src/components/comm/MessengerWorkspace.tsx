@@ -1,23 +1,33 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
   Ban,
   Bell,
   BellOff,
+  Briefcase,
+  Building2,
   Check,
   CheckCheck,
   Copy,
   Edit3,
+  Eraser,
+  Eye,
   FileText,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
   Info,
   Link2,
   Loader2,
   Lock,
   MessageSquare,
   MessageSquarePlus,
+  MessagesSquare,
+  Mic,
+  MoreVertical,
   Paperclip,
   Phone,
   PhoneCall,
@@ -29,11 +39,13 @@ import {
   Reply,
   Search,
   Send,
+  Shield,
+  ShieldCheck,
   ShieldOff,
   SlidersHorizontal,
   SmilePlus,
-  Sparkles,
   Trash2,
+  Upload,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -44,6 +56,7 @@ import {
 import { useComm } from "@/context/CommContext";
 import { CommAvatar } from "@/components/comm/CommAvatar";
 import { CommErrorBoundary } from "@/components/comm/CommErrorBoundary";
+import { VoiceNotePlayer } from "@/components/comm/VoiceNotePlayer";
 import { commRingtone, RINGTONE_PRESETS } from "@/lib/comm/ringtone";
 import type {
   CallHistoryDTO,
@@ -52,15 +65,48 @@ import type {
   CommMessageDTO,
   CommRealtimeEvent,
   CommRingtonePreset,
+  CommSettingsDTO,
   CommUserSummary,
+  GroupPermissionsDTO,
 } from "@/lib/comm/types";
+import {
+  hasGroupPermission,
+  normalizeGroupPermissions,
+  PERMISSION_ALLOWLIST_MAP,
+  type GroupPermissionKey,
+  type GroupPermissionScope,
+} from "@/lib/comm/permissions";
 import { subscribeToCommEvents } from "@/lib/notifications/notification-events";
 import { AttachmentUpload, type Attachment } from "@/components/ui/AttachmentUpload";
 import { FilePreviewModal, type PreviewableFile } from "@/components/ui/FilePreviewModal";
 import { uploadFile } from "@/actions/cloudinary.actions";
-import { buildAssetProxyUrl, isImageAsset } from "@/lib/media-utils";
+import {
+  buildAssetProxyUrl,
+  isAudioAsset,
+  isImageAsset,
+  isVideoAsset,
+} from "@/lib/media-utils";
 
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "🔥", "🎉", "🙏"];
+
+const SENDER_ACCENT_CLASSES = [
+  "text-sky-600 dark:text-sky-400",
+  "text-emerald-600 dark:text-emerald-400",
+  "text-amber-600 dark:text-amber-400",
+  "text-violet-600 dark:text-violet-400",
+  "text-rose-600 dark:text-rose-400",
+  "text-teal-600 dark:text-teal-400",
+  "text-indigo-600 dark:text-indigo-400",
+  "text-orange-600 dark:text-orange-400",
+];
+
+function getSenderAccentClass(senderId: string): string {
+  let hash = 0;
+  for (let i = 0; i < senderId.length; i++) {
+    hash = (hash * 31 + senderId.charCodeAt(i)) >>> 0;
+  }
+  return SENDER_ACCENT_CLASSES[hash % SENDER_ACCENT_CLASSES.length];
+}
 
 function formatMessageTime(iso: string): string {
   const date = new Date(iso);
@@ -92,6 +138,654 @@ function extractMeetRoomCode(text: string): string | null {
   return m?.[1]?.toLowerCase() || null;
 }
 
+interface MemoMessageBubbleProps {
+  msg: CommMessageDTO;
+  showDay: boolean;
+  isMine: boolean;
+  isGroup: boolean;
+  isFirstInGroup: boolean;
+  currentUserId: string;
+  otherParticipantsCount: number;
+  menuVisible: boolean;
+  reactionPickerOpen: boolean;
+  isJoiningCall: boolean;
+  isHighlighted: boolean;
+  canPin: boolean;
+  onToggleBubbleMenu: (msgId: string) => void;
+  onOpenPreview: (file: PreviewableFile, gallery?: PreviewableFile[]) => void;
+  onOpenViewOnce: (msg: CommMessageDTO) => void;
+  onReply: (msg: CommMessageDTO) => void;
+  onToggleReactionPicker: (msgId: string) => void;
+  onToggleReaction: (msgId: string, emoji: string) => void;
+  onTogglePin: (msg: CommMessageDTO) => void;
+  onEdit: (msg: CommMessageDTO) => void;
+  onDelete: (msg: CommMessageDTO) => void;
+  onJoinCall: (callIdOrCode: string) => void;
+}
+
+const MemoMessageBubble = memo(function MemoMessageBubble({
+  msg,
+  showDay,
+  isMine,
+  isGroup,
+  isFirstInGroup,
+  currentUserId,
+  otherParticipantsCount,
+  menuVisible,
+  reactionPickerOpen,
+  isJoiningCall,
+  isHighlighted,
+  canPin,
+  onToggleBubbleMenu,
+  onOpenPreview,
+  onOpenViewOnce,
+  onReply,
+  onToggleReactionPicker,
+  onToggleReaction,
+  onTogglePin,
+  onEdit,
+  onDelete,
+  onJoinCall,
+}: MemoMessageBubbleProps) {
+  const readCountByOthers = msg.readBy.filter((r) => r.userId !== currentUserId).length;
+  const imageAtts = msg.attachments.filter((a) => isImageAsset(a));
+  const audioAtts = msg.attachments.filter((a) => !isImageAsset(a) && isAudioAsset(a));
+  const videoAtts = msg.attachments.filter(
+    (a) => !isImageAsset(a) && !isAudioAsset(a) && isVideoAsset(a)
+  );
+  const fileAtts = msg.attachments.filter(
+    (a) => !isImageAsset(a) && !isAudioAsset(a) && !isVideoAsset(a)
+  );
+  const isPhotoOnly =
+    !msg.isDeleted &&
+    !msg.viewOnce &&
+    imageAtts.length > 0 &&
+    videoAtts.length === 0 &&
+    audioAtts.length === 0 &&
+    fileAtts.length === 0 &&
+    !msg.content &&
+    !msg.replyTo;
+  const msgMeetCode =
+    !msg.isDeleted && msg.content ? extractMeetRoomCode(msg.content) : null;
+  const hasReactions = msg.reactions.length > 0 && !msg.isDeleted;
+
+  const previewGalleryItems: PreviewableFile[] = useMemo(
+    () =>
+      imageAtts.map((ia) => ({
+        title: ia.originalFilename || "Photo",
+        url: buildAssetProxyUrl(ia.publicId, ia.url, {
+          resourceType: ia.resourceType,
+          filename: ia.originalFilename || ia.url,
+        }),
+        fallbackUrl: ia.url,
+        originalFilename: ia.originalFilename,
+        resourceType: ia.resourceType,
+      })),
+    [imageAtts]
+  );
+
+  return (
+    <div id={`msg-${msg.id}`}>
+      {showDay && (
+        <div className="my-3 flex justify-center">
+          <span
+            suppressHydrationWarning
+            className="rounded-full border border-outline-variant/40 bg-surface-container px-3 py-1 text-[11px] font-medium text-on-surface-variant shadow-xs"
+          >
+            {formatDayLabel(msg.createdAt)}
+          </span>
+        </div>
+      )}
+
+      {msg.type === "system" ? (
+        <div className="my-1.5 flex justify-center">
+          <span className="rounded-full border border-outline-variant/30 bg-surface-container-low/90 px-3 py-1 text-[11px] text-on-surface-variant">
+            {msg.content}
+          </span>
+        </div>
+      ) : msg.type === "call" && msg.callMetadata ? (
+        <div className="my-2 flex justify-center">
+          <div className="flex items-center gap-3 rounded-2xl border border-outline-variant/50 bg-surface-container px-4 py-2.5 text-xs shadow-xs">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container">
+              {msg.callMetadata.mode === "video" ? (
+                <Video className="h-4 w-4" />
+              ) : (
+                <Phone className="h-4 w-4" />
+              )}
+            </div>
+            <div>
+              <p className="font-semibold text-on-surface">
+                {msg.senderName} ·{" "}
+                {msg.callMetadata.mode === "video" ? "Video Call" : "Audio Call"}
+              </p>
+              <p className="text-[11px] text-on-surface-variant">
+                {msg.callMetadata.status === "ended" && msg.callMetadata.durationSeconds
+                  ? `Ended · ${formatCompactDuration(msg.callMetadata.durationSeconds)}`
+                  : msg.callMetadata.status === "missed"
+                    ? "Missed call"
+                    : msg.callMetadata.status === "declined"
+                      ? "Declined"
+                      : msg.callMetadata.status === "ringing" ||
+                          msg.callMetadata.status === "active"
+                        ? "Active now"
+                        : msg.callMetadata.status}
+              </p>
+            </div>
+            {(msg.callMetadata.status === "ringing" ||
+              msg.callMetadata.status === "active") && (
+              <button
+                type="button"
+                disabled={isJoiningCall}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onJoinCall(msg.callMetadata!.callId);
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {isJoiningCall ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>Joining...</span>
+                  </>
+                ) : (
+                  <span>Join</span>
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div
+          className={`group flex items-start gap-2 ${
+            isMine ? "justify-end" : "justify-start"
+          } ${isFirstInGroup ? "mt-2.5" : "mt-0.5"} ${hasReactions ? "mb-3" : ""}`}
+        >
+          {!isMine &&
+            (isFirstInGroup ? (
+              <CommAvatar
+                name={msg.senderName}
+                userId={msg.senderId}
+                avatarUrl={msg.senderAvatarUrl}
+                size="sm"
+                className="mt-0.5"
+              />
+            ) : (
+              <div className="w-9 shrink-0" aria-hidden="true" />
+            ))}
+
+          <div
+            className={`flex max-w-[82%] flex-col sm:max-w-[68%] ${
+              isMine ? "items-end" : "items-start"
+            }`}
+          >
+            <div
+              onClick={() => onToggleBubbleMenu(msg.id)}
+              className={`relative w-full transition-shadow ${
+                isHighlighted ? "ring-2 ring-stitch-primary ring-offset-2 ring-offset-stitch-surface" : ""
+              } ${
+                isPhotoOnly
+                  ? "rounded-2xl bg-surface-container p-1 shadow-sm"
+                  : isMine
+                    ? `rounded-2xl ${isFirstInGroup ? "rounded-tr-none" : ""} bg-stitch-primary px-3.5 py-2 text-on-primary shadow-sm`
+                    : `rounded-2xl ${isFirstInGroup ? "rounded-tl-none" : ""} border border-outline-variant/35 bg-surface-container px-3.5 py-2 text-on-surface shadow-sm`
+              }`}
+            >
+              {/* Speech-bubble SVG tail */}
+              {!isPhotoOnly && isFirstInGroup && isMine && (
+                <svg
+                  aria-hidden="true"
+                  width="9"
+                  height="12"
+                  viewBox="0 0 9 12"
+                  className="pointer-events-none absolute -right-2 top-0 text-stitch-primary"
+                >
+                  <path d="M0 0H7.5C8.6 0 9.1 1.2 8.4 2L0 11.5V0Z" fill="currentColor" />
+                </svg>
+              )}
+              {!isPhotoOnly && isFirstInGroup && !isMine && (
+                <svg
+                  aria-hidden="true"
+                  width="9"
+                  height="12"
+                  viewBox="0 0 9 12"
+                  className="pointer-events-none absolute -left-2 top-0 text-surface-container"
+                >
+                  <path d="M9 0H1.5C0.4 0 -0.1 1.2 0.6 2L9 11.5V0Z" fill="currentColor" />
+                </svg>
+              )}
+
+              {/* Sender Name + Email inside incoming group bubble */}
+              {!isMine && isGroup && isFirstInGroup && !msg.isDeleted && !isPhotoOnly && (
+                <div className="mb-1 flex flex-wrap items-baseline gap-1.5">
+                  <span className={`text-xs font-bold ${getSenderAccentClass(msg.senderId)}`}>
+                    ~ {msg.senderName}
+                  </span>
+                  {msg.senderEmail && (
+                    <span className="truncate text-[10px] text-on-surface-variant">
+                      {msg.senderEmail}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {msg.replyTo && (
+                <div
+                  className={`mb-2 rounded-xl border-l-2 px-2.5 py-1.5 text-[11px] ${
+                    isMine
+                      ? "border-on-primary/70 bg-on-primary/15 text-on-primary/90"
+                      : "border-stitch-primary bg-surface-container-high text-on-surface-variant"
+                  }`}
+                >
+                  <p className="font-semibold">{msg.replyTo.senderName}</p>
+                  <p className="truncate">{msg.replyTo.preview}</p>
+                </div>
+              )}
+
+              {msg.isDeleted ? (
+                <p className="text-xs italic opacity-75">This message was deleted</p>
+              ) : msg.viewOnce ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={isMine || Boolean(msg.viewOnceOpened)}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      if (!isMine && !msg.viewOnceOpened) {
+                        onOpenViewOnce(msg);
+                      }
+                    }}
+                    className={`flex w-full min-w-[200px] items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-xs transition ${
+                      isMine
+                        ? "border-on-primary/25 bg-on-primary/15 text-on-primary"
+                        : msg.viewOnceOpened
+                          ? "border-outline-variant/40 bg-surface-container-high/60 text-on-surface-variant opacity-75"
+                          : "border-stitch-primary/40 bg-primary-container/50 text-on-surface hover:bg-primary-container/70"
+                    }`}
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-current text-[11px] font-bold">
+                      1
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold">
+                        {msg.viewOnceMediaKind === "video"
+                          ? msg.viewOnceOpened
+                            ? "Video opened"
+                            : isMine
+                              ? "View-once video sent"
+                              : "View-once video"
+                          : msg.viewOnceOpened
+                            ? "Photo opened"
+                            : isMine
+                              ? "View-once photo sent"
+                              : "View-once photo"}
+                      </p>
+                      <p className="text-[10px] opacity-80">
+                        {msg.viewOnceOpened
+                          ? "Expired after viewing"
+                          : isMine
+                            ? "Recipient can open once"
+                            : "Tap to view once"}
+                      </p>
+                    </div>
+                    <Eye className="h-4 w-4 shrink-0 opacity-80" />
+                  </button>
+                  {msg.content && (
+                    <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed">
+                      {msg.content}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <>
+                  {/* Photo Gallery */}
+                  {imageAtts.length > 0 && (
+                    <div
+                      className={`overflow-hidden rounded-xl ${
+                        msg.content || videoAtts.length > 0 || audioAtts.length > 0 || fileAtts.length > 0
+                          ? "mb-2"
+                          : ""
+                      } ${
+                        imageAtts.length > 1
+                          ? "grid w-[min(70vw,320px)] grid-cols-2 gap-1.5"
+                          : "w-[min(70vw,300px)]"
+                      }`}
+                    >
+                      {imageAtts.map((att, aIdx) => {
+                        const proxyUrl = buildAssetProxyUrl(att.publicId, att.url, {
+                          resourceType: att.resourceType,
+                          filename: att.originalFilename || att.url,
+                        });
+                        return (
+                          <button
+                            key={`${att.publicId}-${aIdx}`}
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onOpenPreview(previewGalleryItems[aIdx], previewGalleryItems);
+                            }}
+                            className="group/img relative block w-full overflow-hidden rounded-xl bg-surface-container-highest focus:outline-none"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={proxyUrl}
+                              alt={att.originalFilename || "Photo attachment"}
+                              className={`w-full object-cover transition-transform duration-200 group-hover/img:scale-[1.03] ${
+                                imageAtts.length > 1
+                                  ? "h-32 sm:h-36"
+                                  : "max-h-[320px] min-h-[140px]"
+                              }`}
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Video Cards */}
+                  {videoAtts.length > 0 && (
+                    <div
+                      className={`${
+                        msg.content || audioAtts.length > 0 || fileAtts.length > 0 ? "mb-2" : ""
+                      } space-y-1.5`}
+                    >
+                      {videoAtts.map((att, aIdx) => {
+                        const proxyUrl = buildAssetProxyUrl(att.publicId, att.url, {
+                          resourceType: att.resourceType || "video",
+                          filename: att.originalFilename || att.url,
+                        });
+                        return (
+                          <button
+                            key={`${att.publicId}-vid-${aIdx}`}
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onOpenPreview({
+                                title: att.originalFilename || "Video",
+                                url: proxyUrl,
+                                fallbackUrl: att.url,
+                                originalFilename: att.originalFilename,
+                                resourceType: att.resourceType || "video",
+                              });
+                            }}
+                            className={`flex w-full min-w-[220px] items-center gap-3 rounded-xl p-2.5 text-left text-xs transition ${
+                              isMine
+                                ? "bg-on-primary/15 text-on-primary hover:bg-on-primary/25"
+                                : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                            }`}
+                          >
+                            <div
+                              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                                isMine ? "bg-on-primary/20" : "bg-primary-container text-on-primary-container"
+                              }`}
+                            >
+                              <Play className="h-4 w-4 fill-current" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-semibold">
+                                {att.originalFilename || "Video"}
+                              </p>
+                              <p className="flex items-center gap-1 text-[10px] opacity-80">
+                                <Film className="h-3 w-3" />
+                                <span>Tap to play video</span>
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Voice Notes */}
+                  {audioAtts.length > 0 && (
+                    <div className={`${msg.content || fileAtts.length > 0 ? "mb-2" : ""} space-y-1.5`}>
+                      {audioAtts.map((att, aIdx) => {
+                        const proxyUrl = buildAssetProxyUrl(att.publicId, att.url, {
+                          resourceType: att.resourceType || "video",
+                          filename: att.originalFilename || att.url,
+                        });
+                        return (
+                          <VoiceNotePlayer
+                            key={`${att.publicId}-${aIdx}`}
+                            src={proxyUrl}
+                            isMine={isMine}
+                            filename={att.originalFilename}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Non-image Document Cards */}
+                  {fileAtts.length > 0 && (
+                    <div className={`${msg.content ? "mb-2" : ""} space-y-1.5`}>
+                      {fileAtts.map((att, aIdx) => {
+                        const proxyUrl = buildAssetProxyUrl(att.publicId, att.url, {
+                          resourceType: att.resourceType,
+                          filename: att.originalFilename || att.url,
+                        });
+                        return (
+                          <button
+                            key={`${att.publicId}-${aIdx}`}
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onOpenPreview({
+                                title: att.originalFilename || "Attachment",
+                                url: proxyUrl,
+                                fallbackUrl: att.url,
+                                originalFilename: att.originalFilename,
+                                resourceType: att.resourceType,
+                              });
+                            }}
+                            className={`flex w-full items-center gap-2.5 rounded-xl p-2.5 text-left text-xs transition ${
+                              isMine
+                                ? "bg-on-primary/15 text-on-primary hover:bg-on-primary/25"
+                                : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                            }`}
+                          >
+                            <div
+                              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
+                                isMine ? "bg-on-primary/20" : "bg-surface-container"
+                              }`}
+                            >
+                              <FileText className="h-4 w-4" />
+                            </div>
+                            <span className="truncate font-medium">
+                              {att.originalFilename || "Open file"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {msg.content && (
+                    <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                      {msg.content}
+                    </p>
+                  )}
+
+                  {/* Rich Interactive Meet Join Card when link is shared */}
+                  {msgMeetCode && (
+                    <div
+                      onClick={(ev) => ev.stopPropagation()}
+                      className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-outline-variant/40 bg-surface-container-high/95 px-3 py-2 text-xs text-on-surface"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Video className="h-4 w-4 shrink-0 text-stitch-primary" />
+                        <span className="truncate font-mono text-[11px]">{msgMeetCode}</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isJoiningCall}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onJoinCall(msgMeetCode);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        {isJoiningCall ? (
+                          <>
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            <span>Joining...</span>
+                          </>
+                        ) : (
+                          <span>Join Meet</span>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Timestamp & Read Receipt */}
+              <div
+                className={
+                  isPhotoOnly
+                    ? "absolute bottom-2.5 right-2.5 flex items-center gap-1 rounded-full bg-surface-container-highest/90 px-2 py-0.5 text-[10px] text-on-surface backdrop-blur-sm"
+                    : `mt-1 flex items-center justify-end gap-1 text-[10px] ${
+                        isMine ? "text-on-primary/80" : "text-on-surface-variant"
+                      }`
+                }
+              >
+                {msg.pinnedAt && !msg.isDeleted && (
+                  <span
+                    className="inline-flex items-center gap-0.5 font-semibold"
+                    title={msg.pinnedByName ? `Pinned by ${msg.pinnedByName}` : "Pinned message"}
+                  >
+                    <Pin className="h-2.5 w-2.5" />
+                    <span>Pinned</span>
+                  </span>
+                )}
+                {msg.editedAt && !msg.isDeleted && <span>edited</span>}
+                <span suppressHydrationWarning>{formatMessageTime(msg.createdAt)}</span>
+                {isMine && !msg.isDeleted && (
+                  readCountByOthers >= otherParticipantsCount ? (
+                    <CheckCheck className="h-3.5 w-3.5" />
+                  ) : readCountByOthers > 0 ? (
+                    <CheckCheck className="h-3.5 w-3.5 opacity-75" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5 opacity-75" />
+                  )
+                )}
+              </div>
+
+              {/* Hover / Tap Actions Menu */}
+              {!msg.isDeleted && (
+                <div
+                  onClick={(ev) => ev.stopPropagation()}
+                  className={`absolute top-1/2 z-20 -translate-y-1/2 items-center gap-0.5 rounded-xl border border-outline-variant/60 bg-surface-container-high p-0.5 text-on-surface shadow-md ${
+                    menuVisible ? "flex" : "hidden group-hover:flex"
+                  } ${isMine ? "-left-2 -translate-x-full" : "-right-2 translate-x-full"}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onReply(msg)}
+                    className="rounded-lg p-1.5 hover:bg-surface-container-highest"
+                    title="Reply"
+                  >
+                    <Reply className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleReactionPicker(msg.id)}
+                    className="rounded-lg p-1.5 hover:bg-surface-container-highest"
+                    title="React"
+                  >
+                    <SmilePlus className="h-3.5 w-3.5" />
+                  </button>
+                  {canPin && (
+                    <button
+                      type="button"
+                      onClick={() => onTogglePin(msg)}
+                      className="rounded-lg p-1.5 hover:bg-surface-container-highest"
+                      title={msg.pinnedAt ? "Unpin message" : "Pin message"}
+                    >
+                      {msg.pinnedAt ? (
+                        <PinOff className="h-3.5 w-3.5 text-stitch-primary" />
+                      ) : (
+                        <Pin className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+                  {isMine && msg.type !== "call" && msg.content && (
+                    <button
+                      type="button"
+                      onClick={() => onEdit(msg)}
+                      className="rounded-lg p-1.5 hover:bg-surface-container-highest"
+                      title="Edit"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onDelete(msg)}
+                    className="rounded-lg p-1.5 text-error hover:bg-surface-container-highest"
+                    title="Delete message (Me / Everyone)"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Reaction Picker Popup */}
+            {reactionPickerOpen && (
+              <div
+                onClick={(ev) => ev.stopPropagation()}
+                className="relative z-20 mt-1 flex items-center gap-1 rounded-full border border-outline-variant/60 bg-surface-container-high px-2.5 py-1 shadow-lg"
+              >
+                {QUICK_REACTIONS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => onToggleReaction(msg.id, emoji)}
+                    className="rounded-full p-1 text-base transition hover:scale-125"
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* WhatsApp-style Overlapping Reaction Pills */}
+            {hasReactions && (
+              <div
+                className={`relative z-10 -mt-2.5 flex flex-wrap gap-1 ${
+                  isMine ? "mr-3 justify-end" : "ml-3 justify-start"
+                }`}
+              >
+                {msg.reactions.map((r) => {
+                  const reactedByMe = r.userIds.includes(currentUserId);
+                  return (
+                    <button
+                      key={r.emoji}
+                      type="button"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onToggleReaction(msg.id, r.emoji);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-full border-2 border-stitch-surface px-2 py-0.5 text-[11px] font-medium shadow-xs transition ${
+                        reactedByMe
+                          ? "bg-primary-container text-on-primary-container"
+                          : "bg-surface-container-high text-on-surface"
+                      }`}
+                    >
+                      <span>{r.emoji}</span>
+                      <span>{r.userIds.length}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
 function MessengerWorkspaceInner({
   initialConversations,
 }: {
@@ -101,10 +795,12 @@ function MessengerWorkspaceInner({
   const {
     currentUser,
     activeCall,
+    isJoiningCall,
     presenceOverrides,
     setUnreadMessagesCount,
     commSettings,
     updateCommSettings,
+    setCommSettingsLocal,
     startConversationCall,
     startInstantMeet,
     createMeetLinkOnly,
@@ -131,7 +827,9 @@ function MessengerWorkspaceInner({
   );
   const handledUrlParamsRef = useRef(false);
 
-  const [leftTab, setLeftTab] = useState<"all" | "requests" | "groups" | "calls">("all");
+  const [leftTab, setLeftTab] = useState<
+    "all" | "team" | "requests" | "groups" | "calls"
+  >("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [joinCodeInput, setJoinCodeInput] = useState("");
 
@@ -145,10 +843,33 @@ function MessengerWorkspaceInner({
     Record<string, { name: string; expiresAt: number }>
   >({});
 
+  // Header three-dot menu, in-thread search, shared media drawer
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [threadSearchQuery, setThreadSearchQuery] = useState("");
+  const [threadSearchResults, setThreadSearchResults] = useState<CommMessageDTO[]>([]);
+  const [threadSearching, setThreadSearching] = useState(false);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
+  const [mediaDrawerOpen, setMediaDrawerOpen] = useState(false);
+  const [mediaDrawerTab, setMediaDrawerTab] = useState<"photos" | "voice" | "files">("photos");
+  const [mediaDrawerMessages, setMediaDrawerMessages] = useState<CommMessageDTO[]>([]);
+  const [loadingMediaDrawer, setLoadingMediaDrawer] = useState(false);
+
+  // Pinned messages state
+  const [pinnedMessages, setPinnedMessages] = useState<CommMessageDTO[]>([]);
+  const [pinnedDrawerOpen, setPinnedDrawerOpen] = useState(false);
+  const [pinnedActiveIdx, setPinnedActiveIdx] = useState(0);
+
   // Composer state
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [viewOnceDraft, setViewOnceDraft] = useState(false);
   const [pastingImage, setPastingImage] = useState(false);
+  const [uploadingQuickMedia, setUploadingQuickMedia] = useState(false);
+  const quickMediaInputRef = useRef<HTMLInputElement | null>(null);
   const [showAttachmentBox, setShowAttachmentBox] = useState(false);
   const [replyTarget, setReplyTarget] = useState<CommMessageDTO | null>(null);
   const [editingMessage, setEditingMessage] = useState<CommMessageDTO | null>(null);
@@ -156,6 +877,16 @@ function MessengerWorkspaceInner({
   const [actionError, setActionError] = useState<string | null>(null);
   const [openReactionMsgId, setOpenReactionMsgId] = useState<string | null>(null);
   const [activeBubbleMenuId, setActiveBubbleMenuId] = useState<string | null>(null);
+
+  // Voice Note Recorder state
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceRecordingSeconds, setVoiceRecordingSeconds] = useState(0);
+  const [uploadingVoiceNote, setUploadingVoiceNote] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const voiceCancelledRef = useRef(false);
+  const voiceTimerRef = useRef<number | null>(null);
 
   // Calls tab state
   const [callHistory, setCallHistory] = useState<CallHistoryDTO[]>([]);
@@ -166,11 +897,14 @@ function MessengerWorkspaceInner({
   const [previewGallery, setPreviewGallery] = useState<PreviewableFile[] | undefined>(
     undefined
   );
+  const [previewDisableDownload, setPreviewDisableDownload] = useState(false);
 
   // Native <dialog> refs & states
   const dmDialogRef = useRef<HTMLDialogElement | null>(null);
   const groupDialogRef = useRef<HTMLDialogElement | null>(null);
   const groupInfoDialogRef = useRef<HTMLDialogElement | null>(null);
+  const contactInfoDialogRef = useRef<HTMLDialogElement | null>(null);
+  const clearChatDialogRef = useRef<HTMLDialogElement | null>(null);
   const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
   const meetDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -178,12 +912,24 @@ function MessengerWorkspaceInner({
   const [dmModalOpen, setDmModalOpen] = useState(false);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
+  const [contactInfoOpen, setContactInfoOpen] = useState(false);
+  const [clearChatOpen, setClearChatOpen] = useState(false);
+  const [clearingChat, setClearingChat] = useState(false);
   const [deleteDialogMsg, setDeleteDialogMsg] = useState<CommMessageDTO | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [meetModalOpen, setMeetModalOpen] = useState(false);
 
+  // Custom ringtone upload state
+  const ringtoneFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadingRingtone, setUploadingRingtone] = useState(false);
+  const [removingRingtone, setRemovingRingtone] = useState(false);
+  const [ringtoneNotice, setRingtoneNotice] = useState<string | null>(null);
+
   // Meet launch dialog state
+  const [meetCategory, setMeetCategory] = useState<"direct" | "professional">("direct");
   const [meetTitleInput, setMeetTitleInput] = useState("");
+  const [meetAgendaInput, setMeetAgendaInput] = useState("");
+  const [meetTargetConvId, setMeetTargetConvId] = useState<string | null>(null);
   const [meetLockInput, setMeetLockInput] = useState(false);
   const [generatedMeetUrl, setGeneratedMeetUrl] = useState<string | null>(null);
   const [copiedGeneratedMeet, setCopiedGeneratedMeet] = useState(false);
@@ -191,8 +937,10 @@ function MessengerWorkspaceInner({
   // Directory & Requests/Blocks
   const [userDirectory, setUserDirectory] = useState<CommUserSummary[]>([]);
   const [userSearch, setUserSearch] = useState("");
+  const [addMemberSearch, setAddMemberSearch] = useState("");
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [blockedUsers, setBlockedUsers] = useState<CommUserSummary[]>([]);
+  const [blockedSearchQuery, setBlockedSearchQuery] = useState("");
 
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupDesc, setNewGroupDesc] = useState("");
@@ -201,6 +949,8 @@ function MessengerWorkspaceInner({
 
   // Group edit state
   const [editGroupName, setEditGroupName] = useState("");
+  const [editGroupDesc, setEditGroupDesc] = useState("");
+  const [permMemberSearch, setPermMemberSearch] = useState<Record<string, string>>({});
   const [savingGroup, setSavingGroup] = useState(false);
   const [copiedMeetBanner, setCopiedMeetBanner] = useState(false);
 
@@ -218,6 +968,30 @@ function MessengerWorkspaceInner({
     [conversations, selectedId]
   );
 
+  // Close Three-Dot menu on outside click or Escape key
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const handleMouseDown = (ev: MouseEvent) => {
+      if (
+        headerMenuRef.current &&
+        !headerMenuRef.current.contains(ev.target as Node)
+      ) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setHeaderMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [headerMenuOpen]);
+
   // Keep global unread count aligned with accepted conversation unread totals
   useEffect(() => {
     const total = conversations
@@ -231,7 +1005,11 @@ function MessengerWorkspaceInner({
     if (handledUrlParamsRef.current) return;
     handledUrlParamsRef.current = true;
     if (searchParams?.get("newMeet") === "1") {
-      void startInstantMeet({ title: `${currentUser.name}'s Instant Meet`, mode: "video" });
+      void startInstantMeet({
+        title: `${currentUser.name}'s Instant Meet`,
+        mode: "video",
+        callCategory: "professional",
+      });
     }
   }, [searchParams, currentUser.name, startInstantMeet]);
 
@@ -288,11 +1066,41 @@ function MessengerWorkspaceInner({
     }
   }, []);
 
+  // Voice cleanup helper
+  const stopVoiceStreams = useCallback(() => {
+    if (voiceTimerRef.current !== null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (voiceStreamRef.current) {
+      voiceStreamRef.current.getTracks().forEach((t) => t.stop());
+      voiceStreamRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      voiceCancelledRef.current = true;
+      stopVoiceStreams();
+    };
+  }, [stopVoiceStreams]);
+
   // Load initial messages when selected conversation changes
   useEffect(() => {
     if (!selectedId) {
       const clearTimer = window.setTimeout(() => {
         setMessages([]);
+        setPinnedMessages([]);
+        setPinnedDrawerOpen(false);
+        setPinnedActiveIdx(0);
         setHasMoreMessages(false);
         setNextCursor(null);
       }, 0);
@@ -308,6 +1116,14 @@ function MessengerWorkspaceInner({
         setEditingMessage(null);
         setOpenReactionMsgId(null);
         setActiveBubbleMenuId(null);
+        setHeaderMenuOpen(false);
+        setThreadSearchOpen(false);
+        setThreadSearchQuery("");
+        setThreadSearchResults([]);
+        setMediaDrawerOpen(false);
+        setPinnedDrawerOpen(false);
+        setPinnedActiveIdx(0);
+        setPinnedMessages([]);
         setActionError(null);
       }
     }, 0);
@@ -341,11 +1157,88 @@ function MessengerWorkspaceInner({
         if (!cancelled) setLoadingMessages(false);
       });
 
+    void fetch(
+      `/api/comm/conversations/${encodeURIComponent(selectedId)}/messages?pinnedOnly=1&limit=50`,
+      { cache: "no-store" }
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { messages?: CommMessageDTO[] } | null) => {
+        if (!cancelled && data?.messages) {
+          setPinnedMessages(data.messages);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
       window.clearTimeout(loadingTimer);
     };
   }, [selectedId, markConversationRead]);
+
+  // In-thread message search query
+  useEffect(() => {
+    if (!threadSearchOpen || !selectedId) return;
+    const q = threadSearchQuery.trim();
+    if (!q) {
+      const t = window.setTimeout(() => {
+        setThreadSearchResults([]);
+        setThreadSearching(false);
+      }, 0);
+      return () => window.clearTimeout(t);
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      setThreadSearching(true);
+      void fetch(
+        `/api/comm/conversations/${encodeURIComponent(selectedId)}/messages?q=${encodeURIComponent(q)}&limit=50`,
+        { cache: "no-store" }
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { messages?: CommMessageDTO[] } | null) => {
+          if (!cancelled && data?.messages) {
+            setThreadSearchResults(data.messages);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setThreadSearching(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [selectedId, threadSearchOpen, threadSearchQuery]);
+
+  // Shared media slide-over drawer fetch
+  useEffect(() => {
+    if (!mediaDrawerOpen || !selectedId) return;
+    let cancelled = false;
+    const initTimer = window.setTimeout(() => {
+      if (!cancelled) setLoadingMediaDrawer(true);
+    }, 0);
+    void fetch(
+      `/api/comm/conversations/${encodeURIComponent(selectedId)}/messages?mediaOnly=1&limit=80`,
+      { cache: "no-store" }
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { messages?: CommMessageDTO[] } | null) => {
+        if (!cancelled && data?.messages) {
+          setMediaDrawerMessages(data.messages);
+        }
+      })
+      .finally(() => {
+        window.clearTimeout(initTimer);
+        if (!cancelled) setLoadingMediaDrawer(false);
+      });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initTimer);
+    };
+  }, [mediaDrawerOpen, selectedId]);
 
   // Prune stale typing indicators
   useEffect(() => {
@@ -391,7 +1284,11 @@ function MessengerWorkspaceInner({
                   senderName: ev.message.senderName,
                   text:
                     ev.message.content ||
-                    (ev.message.attachments.length > 0 ? "📷 Photo / Attachment" : ""),
+                    (ev.message.attachments.some((a) => isAudioAsset(a))
+                      ? "🎤 Voice note"
+                      : ev.message.attachments.length > 0
+                        ? "📷 Photo / Attachment"
+                        : ""),
                   type: ev.message.type,
                   createdAt: ev.message.createdAt,
                 },
@@ -437,6 +1334,13 @@ function MessengerWorkspaceInner({
             setMessages((prev) =>
               prev.map((m) => (m.id === ev.message.id ? ev.message : m))
             );
+            setPinnedMessages((prev) => {
+              const without = prev.filter((m) => m.id !== ev.message.id);
+              if (ev.message.pinnedAt && !ev.message.isDeleted) {
+                return [ev.message, ...without];
+              }
+              return without;
+            });
           }
           break;
         }
@@ -449,7 +1353,22 @@ function MessengerWorkspaceInner({
                   : m
               )
             );
+            setPinnedMessages((prev) => prev.filter((m) => m.id !== ev.messageId));
           }
+          break;
+        }
+        case "chat:cleared": {
+          if (selectedIdRef.current === ev.conversationId) {
+            setMessages([]);
+            setPinnedMessages([]);
+            setPinnedDrawerOpen(false);
+            setPinnedActiveIdx(0);
+            setHasMoreMessages(false);
+            setNextCursor(null);
+            setMediaDrawerMessages([]);
+            setThreadSearchResults([]);
+          }
+          void reloadConversations();
           break;
         }
         case "chat:reaction": {
@@ -575,6 +1494,20 @@ function MessengerWorkspaceInner({
   }, [groupInfoOpen]);
 
   useEffect(() => {
+    const d = contactInfoDialogRef.current;
+    if (!d) return;
+    if (contactInfoOpen && !d.open) d.showModal();
+    else if (!contactInfoOpen && d.open) d.close();
+  }, [contactInfoOpen]);
+
+  useEffect(() => {
+    const d = clearChatDialogRef.current;
+    if (!d) return;
+    if (clearChatOpen && !d.open) d.showModal();
+    else if (!clearChatOpen && d.open) d.close();
+  }, [clearChatOpen]);
+
+  useEffect(() => {
     const d = deleteDialogRef.current;
     if (!d) return;
     if (deleteDialogMsg && !d.open) d.showModal();
@@ -595,14 +1528,28 @@ function MessengerWorkspaceInner({
     else if (!meetModalOpen && d.open) d.close();
   }, [meetModalOpen]);
 
-  // Fetch user directory when picker modal opens
+  // Fetch user directory only after 2+ search characters
   useEffect(() => {
     if (!dmModalOpen && !groupModalOpen && !groupInfoOpen) return;
     let cancelled = false;
+    const q = (groupInfoOpen ? addMemberSearch : userSearch).trim();
+    if (q.length < 2) {
+      const clearTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          setUserDirectory([]);
+          setLoadingUsers(false);
+        }
+      }, 0);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(clearTimer);
+      };
+    }
+
     const timer = window.setTimeout(() => {
       if (cancelled) return;
       setLoadingUsers(true);
-      void fetch(`/api/comm/users?q=${encodeURIComponent(userSearch.trim())}`, {
+      void fetch(`/api/comm/users?q=${encodeURIComponent(q)}`, {
         cache: "no-store",
       })
         .then((res) => (res.ok ? res.json() : null))
@@ -618,7 +1565,7 @@ function MessengerWorkspaceInner({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [dmModalOpen, groupModalOpen, groupInfoOpen, userSearch]);
+  }, [dmModalOpen, groupModalOpen, groupInfoOpen, userSearch, addMemberSearch]);
 
   const handleLoadOlderMessages = async () => {
     if (!selectedId || !nextCursor || loadingOlder) return;
@@ -669,6 +1616,169 @@ function MessengerWorkspaceInner({
       body: JSON.stringify({ isTyping }),
     }).catch(() => {});
   }, []);
+
+  // Voice Note Recording Handlers
+  const handleStartVoiceRecording = async () => {
+    if (!selectedId || isRecordingVoice || uploadingVoiceNote) return;
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      setActionError("Voice recording is not supported in this browser.");
+      return;
+    }
+
+    setActionError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voiceStreamRef.current = stream;
+      voiceChunksRef.current = [];
+      voiceCancelledRef.current = false;
+
+      const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : "";
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      const targetConvId = selectedId;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          voiceChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        if (voiceTimerRef.current !== null) {
+          window.clearInterval(voiceTimerRef.current);
+          voiceTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        if (voiceStreamRef.current === stream) {
+          voiceStreamRef.current = null;
+        }
+
+        const wasCancelled = voiceCancelledRef.current;
+        const chunks = voiceChunksRef.current;
+        voiceChunksRef.current = [];
+        setIsRecordingVoice(false);
+        setVoiceRecordingSeconds(0);
+
+        if (wasCancelled || chunks.length === 0) return;
+
+        const mimeType = recorder.mimeType || "audio/webm";
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size <= 0) return;
+
+        setUploadingVoiceNote(true);
+        try {
+          const ext = mimeType.includes("ogg")
+            ? "ogg"
+            : mimeType.includes("mp4") || mimeType.includes("m4a")
+              ? "m4a"
+              : "webm";
+          const filename = `voice-note-${Date.now()}.${ext}`;
+          const fd = new FormData();
+          fd.append("file", blob, filename);
+          fd.append("filename", filename);
+
+          const uploadRes = await fetch("/api/comm/upload", {
+            method: "POST",
+            body: fd,
+          });
+          const uploadData = (await uploadRes.json().catch(() => ({}))) as {
+            url?: string;
+            publicId?: string;
+            resourceType?: string;
+            originalFilename?: string;
+            error?: string;
+          };
+          if (!uploadRes.ok || !uploadData.url || !uploadData.publicId) {
+            setActionError(uploadData.error || "Failed to upload voice note.");
+            return;
+          }
+
+          const msgRes = await fetch(
+            `/api/comm/conversations/${encodeURIComponent(targetConvId)}/messages`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                content: "",
+                attachments: [
+                  {
+                    url: uploadData.url,
+                    publicId: uploadData.publicId,
+                    resourceType: uploadData.resourceType || "video",
+                    originalFilename: uploadData.originalFilename || filename,
+                  },
+                ],
+                ...(replyTarget ? { replyToMessageId: replyTarget.id } : {}),
+              }),
+            }
+          );
+
+          if (msgRes.ok) {
+            const msgData = (await msgRes.json()) as { message?: CommMessageDTO };
+            setReplyTarget(null);
+            if (msgData.message && selectedIdRef.current === targetConvId) {
+              setMessages((prev) =>
+                prev.some((m) => m.id === msgData.message!.id)
+                  ? prev
+                  : [...prev, msgData.message!]
+              );
+              window.requestAnimationFrame(() => {
+                threadEndRef.current?.scrollIntoView({ behavior: "smooth" });
+              });
+            }
+            await reloadConversations();
+          } else {
+            const err = (await msgRes.json().catch(() => ({}))) as { error?: string };
+            setActionError(err.error || "Failed to send voice note.");
+          }
+        } catch {
+          setActionError("Network error while sending voice note.");
+        } finally {
+          setUploadingVoiceNote(false);
+        }
+      };
+
+      recorder.start(250);
+      setVoiceRecordingSeconds(0);
+      setIsRecordingVoice(true);
+      voiceTimerRef.current = window.setInterval(() => {
+        setVoiceRecordingSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      setActionError("Microphone permission was denied or no microphone is available.");
+      stopVoiceStreams();
+      setIsRecordingVoice(false);
+    }
+  };
+
+  const handleCancelVoiceRecording = () => {
+    voiceCancelledRef.current = true;
+    stopVoiceStreams();
+    setIsRecordingVoice(false);
+    setVoiceRecordingSeconds(0);
+  };
+
+  const handleSendVoiceRecording = () => {
+    voiceCancelledRef.current = false;
+    if (voiceTimerRef.current !== null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+  };
 
   // Clipboard image paste support directly in chat composer
   const handleComposerPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -744,6 +1854,10 @@ function MessengerWorkspaceInner({
 
     if (!trimmed && attachments.length === 0) return;
 
+    const hasVisualMedia = attachments.some(
+      (a) => isImageAsset(a) || isVideoAsset(a)
+    );
+
     setSending(true);
     emitTypingStatus(false);
     try {
@@ -751,6 +1865,7 @@ function MessengerWorkspaceInner({
         content: string;
         attachments: CommAttachment[];
         replyToMessageId?: string;
+        viewOnce?: boolean;
       } = {
         content: trimmed,
         attachments: attachments.map((a) => ({
@@ -760,6 +1875,7 @@ function MessengerWorkspaceInner({
           originalFilename: a.originalFilename,
         })),
         ...(replyTarget ? { replyToMessageId: replyTarget.id } : {}),
+        ...(viewOnceDraft && hasVisualMedia ? { viewOnce: true } : {}),
       };
 
       const res = await fetch(
@@ -775,6 +1891,7 @@ function MessengerWorkspaceInner({
         const data = (await res.json()) as { message?: CommMessageDTO };
         setDraft("");
         setAttachments([]);
+        setViewOnceDraft(false);
         setShowAttachmentBox(false);
         setReplyTarget(null);
         if (data.message) {
@@ -795,12 +1912,153 @@ function MessengerWorkspaceInner({
     }
   };
 
-  const handleToggleReaction = async (messageId: string, emoji: string) => {
-    if (!selectedId) return;
+  const discardUploadFromCloudinary = useCallback((att: Attachment) => {
+    if (!att.publicId) return;
+    void fetch(
+      `/api/comm/upload?publicId=${encodeURIComponent(att.publicId)}&resourceType=${encodeURIComponent(att.resourceType || "")}`,
+      { method: "DELETE" }
+    );
+  }, []);
+
+  const handleRemoveStagedAttachment = useCallback(
+    (idx: number) => {
+      setAttachments((prev) => {
+        const target = prev[idx];
+        if (target) discardUploadFromCloudinary(target);
+        const next = prev.filter((_, i) => i !== idx);
+        if (next.length === 0) setViewOnceDraft(false);
+        return next;
+      });
+    },
+    [discardUploadFromCloudinary]
+  );
+
+  const handleQuickMediaSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (files.length === 0) return;
+
+    setUploadingQuickMedia(true);
+    setActionError(null);
+    try {
+      const uploadedItems: Attachment[] = [];
+      for (const file of files.slice(0, 6)) {
+        const fd = new FormData();
+        fd.append("file", file, file.name);
+        fd.append("folder", "manageo/chat");
+        const res = await fetch("/api/comm/upload", { method: "POST", body: fd });
+        const data = (await res.json().catch(() => ({}))) as {
+          url?: string;
+          publicId?: string;
+          resourceType?: string;
+          originalFilename?: string;
+          error?: string;
+        };
+        if (res.ok && data.url && data.publicId) {
+          uploadedItems.push({
+            url: data.url,
+            publicId: data.publicId,
+            resourceType: data.resourceType || (file.type.startsWith("video/") ? "video" : "image"),
+            originalFilename: data.originalFilename || file.name,
+          });
+        } else {
+          setActionError(data.error || `Failed to upload ${file.name}.`);
+        }
+      }
+      if (uploadedItems.length > 0) {
+        setAttachments((prev) => [...prev, ...uploadedItems]);
+      }
+    } catch {
+      setActionError("Network error while uploading media.");
+    } finally {
+      setUploadingQuickMedia(false);
+    }
+  };
+
+  // Stable callbacks for MemoMessageBubble
+  const handleToggleBubbleMenu = useCallback((msgId: string) => {
+    setActiveBubbleMenuId((cur) => (cur === msgId ? null : msgId));
+  }, []);
+
+  const handleOpenPreview = useCallback(
+    (file: PreviewableFile, gallery?: PreviewableFile[]) => {
+      setPreviewDisableDownload(false);
+      setPreviewGallery(gallery);
+      setPreviewFile(file);
+    },
+    []
+  );
+
+  const handleOpenViewOnce = useCallback(async (msg: CommMessageDTO) => {
+    const convId = selectedIdRef.current;
+    if (!convId) return;
+    setActionError(null);
+    try {
+      const res = await fetch(
+        `/api/comm/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(msg.id)}/view-once`,
+        { method: "POST" }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        attachments?: CommAttachment[];
+        message?: CommMessageDTO;
+        error?: string;
+      };
+      if (!res.ok) {
+        if (res.status === 410) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === msg.id ? { ...m, viewOnceOpened: true } : m))
+          );
+        }
+        setActionError(data.error || "Unable to open view-once media.");
+        return;
+      }
+
+      if (data.message) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === data.message!.id ? data.message! : m))
+        );
+      } else {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msg.id ? { ...m, viewOnceOpened: true } : m))
+        );
+      }
+
+      const items: PreviewableFile[] = (data.attachments || []).map((att) => ({
+        title: att.originalFilename || (att.resourceType === "video" ? "View-once Video" : "View-once Photo"),
+        url: buildAssetProxyUrl(att.publicId, att.url, {
+          resourceType: att.resourceType,
+          filename: att.originalFilename || att.url,
+        }),
+        fallbackUrl: att.url,
+        originalFilename: att.originalFilename,
+        resourceType: att.resourceType,
+      }));
+      if (items.length > 0) {
+        setPreviewDisableDownload(true);
+        setPreviewGallery(items.length > 1 ? items : undefined);
+        setPreviewFile(items[0]);
+      }
+    } catch {
+      setActionError("Network error while opening view-once media.");
+    }
+  }, []);
+
+  const handleReplyMsg = useCallback((msg: CommMessageDTO) => {
+    setReplyTarget(msg);
+    setActiveBubbleMenuId(null);
+  }, []);
+
+  const handleToggleReactionPicker = useCallback((msgId: string) => {
+    setOpenReactionMsgId((cur) => (cur === msgId ? null : msgId));
+  }, []);
+
+  const handleToggleReaction = useCallback(async (messageId: string, emoji: string) => {
+    const convId = selectedIdRef.current;
+    if (!convId) return;
     setOpenReactionMsgId(null);
     setActiveBubbleMenuId(null);
     const res = await fetch(
-      `/api/comm/conversations/${encodeURIComponent(selectedId)}/messages/${encodeURIComponent(messageId)}`,
+      `/api/comm/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(messageId)}`,
       {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -819,7 +2077,60 @@ function MessengerWorkspaceInner({
         );
       }
     }
-  };
+  }, []);
+
+  const handleEditMsg = useCallback((msg: CommMessageDTO) => {
+    setEditingMessage(msg);
+    setDraft(msg.content);
+    setReplyTarget(null);
+    setActiveBubbleMenuId(null);
+  }, []);
+
+  const handleDeleteMsg = useCallback((msg: CommMessageDTO) => {
+    setDeleteDialogMsg(msg);
+    setActiveBubbleMenuId(null);
+  }, []);
+
+  const handleJoinCallMemo = useCallback(
+    (callIdOrCode: string) => {
+      void joinCallRoomById(callIdOrCode);
+    },
+    [joinCallRoomById]
+  );
+
+  const handleTogglePinMessage = useCallback(async (msg: CommMessageDTO) => {
+    const convId = selectedIdRef.current;
+    if (!convId) return;
+    setActiveBubbleMenuId(null);
+    const nextPinned = !msg.pinnedAt;
+    const res = await fetch(
+      `/api/comm/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(msg.id)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: nextPinned }),
+      }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as { message?: CommMessageDTO };
+      const updatedMsg = data.message;
+      if (updatedMsg) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === updatedMsg.id ? updatedMsg : m))
+        );
+        setPinnedMessages((prev) => {
+          const without = prev.filter((m) => m.id !== updatedMsg.id);
+          if (updatedMsg.pinnedAt && !updatedMsg.isDeleted) {
+            return [updatedMsg, ...without];
+          }
+          return without;
+        });
+      }
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setActionError(err.error || "Failed to update pin state.");
+    }
+  }, []);
 
   const handleConfirmDeleteMessage = async (scope: "me" | "everyone") => {
     if (!selectedId || !deleteDialogMsg) return;
@@ -841,10 +2152,99 @@ function MessengerWorkspaceInner({
           )
         );
       }
+      setPinnedMessages((prev) => prev.filter((m) => m.id !== messageId));
       void reloadConversations();
     } else {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
       setActionError(err.error || "Failed to delete message.");
+    }
+  };
+
+  const handleClearChatForMe = async () => {
+    if (!selectedId || clearingChat) return;
+    setClearingChat(true);
+    try {
+      const res = await fetch(
+        `/api/comm/conversations/${encodeURIComponent(selectedId)}/clear`,
+        { method: "POST" }
+      );
+      if (res.ok) {
+        setMessages([]);
+        setPinnedMessages([]);
+        setPinnedDrawerOpen(false);
+        setPinnedActiveIdx(0);
+        setHasMoreMessages(false);
+        setNextCursor(null);
+        setMediaDrawerMessages([]);
+        setThreadSearchResults([]);
+        setClearChatOpen(false);
+        await reloadConversations();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(err.error || "Failed to clear chat.");
+      }
+    } finally {
+      setClearingChat(false);
+    }
+  };
+
+  const handleUploadCustomRingtone = async (
+    ev: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!file) return;
+    setRingtoneNotice(null);
+
+    if (file.size > 3 * 1024 * 1024) {
+      setRingtoneNotice("Custom ringtone must be 3 MB or smaller.");
+      return;
+    }
+
+    setUploadingRingtone(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file, file.name);
+      fd.append("filename", file.name);
+      const res = await fetch("/api/comm/ringtone-upload", {
+        method: "POST",
+        body: fd,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        commSettings?: CommSettingsDTO;
+        error?: string;
+      };
+      if (res.ok && data.commSettings) {
+        setCommSettingsLocal(data.commSettings);
+        setRingtoneNotice(`Custom ringtone "${data.commSettings.customRingtoneName || file.name}" saved.`);
+      } else {
+        setRingtoneNotice(data.error || "Failed to upload custom ringtone.");
+      }
+    } catch {
+      setRingtoneNotice("Network error uploading custom ringtone.");
+    } finally {
+      setUploadingRingtone(false);
+    }
+  };
+
+  const handleRemoveCustomRingtone = async () => {
+    if (removingRingtone) return;
+    setRemovingRingtone(true);
+    setRingtoneNotice(null);
+    try {
+      const res = await fetch("/api/comm/ringtone-upload", { method: "DELETE" });
+      const data = (await res.json().catch(() => ({}))) as {
+        commSettings?: CommSettingsDTO;
+        error?: string;
+      };
+      if (res.ok && data.commSettings) {
+        setCommSettingsLocal(data.commSettings);
+        setRingtoneNotice("Custom ringtone removed.");
+      } else {
+        setRingtoneNotice(data.error || "Failed to remove custom ringtone.");
+      }
+    } finally {
+      setRemovingRingtone(false);
     }
   };
 
@@ -991,6 +2391,9 @@ function MessengerWorkspaceInner({
           setSelectedId(null);
           setMobileShowThread(false);
         }
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(err.error || "Failed to update group.");
       }
     } finally {
       setSavingGroup(false);
@@ -1016,10 +2419,46 @@ function MessengerWorkspaceInner({
     }
   };
 
+  const openMeetLauncher = (opts?: {
+    category?: "direct" | "professional";
+    targetConversation?: CommConversationDTO | null;
+  }) => {
+    setGeneratedMeetUrl(null);
+    setMeetCategory(opts?.category || "direct");
+    setMeetAgendaInput("");
+    setMeetLockInput(false);
+    if (opts?.targetConversation) {
+      setMeetTargetConvId(opts.targetConversation.id);
+      setMeetTitleInput(`${opts.targetConversation.name} Meeting`);
+    } else {
+      setMeetTargetConvId(null);
+      setMeetTitleInput("");
+    }
+    setMeetModalOpen(true);
+  };
+
   const handleStartMeetNow = async (mode: "audio" | "video") => {
     setMeetModalOpen(false);
+    const title = meetTitleInput.trim() || `${currentUser.name}'s Meet`;
+    const agenda = meetAgendaInput.trim() || undefined;
+    const targetConv = meetTargetConvId
+      ? conversations.find((c) => c.id === meetTargetConvId)
+      : null;
+
+    if (targetConv) {
+      await startConversationCall(targetConv.id, mode, {
+        callCategory: meetCategory,
+        agenda,
+        workspaceId: targetConv.workspaceId,
+        title,
+      });
+      return;
+    }
+
     const call = await startInstantMeet({
-      title: meetTitleInput.trim() || `${currentUser.name}'s Meet`,
+      title,
+      agenda,
+      callCategory: meetCategory,
       mode,
       isLocked: meetLockInput,
     });
@@ -1030,8 +2469,15 @@ function MessengerWorkspaceInner({
   };
 
   const handleGenerateShareLink = async () => {
+    const targetConv = meetTargetConvId
+      ? conversations.find((c) => c.id === meetTargetConvId)
+      : null;
     const res = await createMeetLinkOnly({
       title: meetTitleInput.trim() || `${currentUser.name}'s Scheduled Meet`,
+      agenda: meetAgendaInput.trim() || undefined,
+      callCategory: meetCategory,
+      workspaceId: targetConv?.workspaceId,
+      conversationId: targetConv?.id,
       mode: "video",
       isLocked: meetLockInput,
     });
@@ -1074,18 +2520,20 @@ function MessengerWorkspaceInner({
     const q = searchQuery.trim().toLowerCase();
     return conversations.filter((c) => {
       if (c.requestStatus === "declined") return false;
-      if (leftTab === "requests") {
+      if (leftTab === "team") {
+        if (!c.isWorkspaceChannel) return false;
+      } else if (leftTab === "requests") {
         if (c.requestStatus !== "pending") return false;
       } else if (leftTab === "groups") {
         if (c.type !== "group") return false;
       } else if (leftTab === "all") {
-        // Show accepted chats + groups; pending chats are dedicated in Requests tab (unless selected directly)
         if (c.requestStatus === "pending" && c.id !== selectedId) return false;
       }
 
       if (!q) return true;
       return (
         c.name.toLowerCase().includes(q) ||
+        (c.workspaceName || "").toLowerCase().includes(q) ||
         (c.lastMessage?.text || "").toLowerCase().includes(q) ||
         c.participants.some((p) => p.name.toLowerCase().includes(q))
       );
@@ -1105,8 +2553,42 @@ function MessengerWorkspaceInner({
     !selectedConversation?.isBlockedByPeer
       ? isUserOnline(directPeer.userId, directPeer.online)
       : false;
+
   const isGroupAdmin =
     selectedConversation?.type === "group" && myParticipant?.role === "admin";
+  const groupPerms: GroupPermissionsDTO = normalizeGroupPermissions(
+    selectedConversation?.groupPermissions
+  );
+  const canSendMessages = selectedConversation
+    ? hasGroupPermission(selectedConversation, currentUser.id, "sendMessages")
+    : true;
+  const canEditGroupInfo = selectedConversation
+    ? hasGroupPermission(selectedConversation, currentUser.id, "editGroupInfo")
+    : false;
+  const canAddGroupMembers = selectedConversation
+    ? hasGroupPermission(selectedConversation, currentUser.id, "addMembers")
+    : false;
+  const canStartCalls = selectedConversation
+    ? hasGroupPermission(selectedConversation, currentUser.id, "startCalls")
+    : true;
+  const canPinMessages = selectedConversation
+    ? hasGroupPermission(selectedConversation, currentUser.id, "pinMessages")
+    : false;
+  const sendRestrictedByGroup =
+    selectedConversation?.type === "group" && !canSendMessages;
+  const callsRestrictedByGroup =
+    selectedConversation?.type === "group" && !canStartCalls;
+
+  const togglePermissionMember = (permKey: GroupPermissionKey, targetUserId: string) => {
+    const allowKey = PERMISSION_ALLOWLIST_MAP[permKey];
+    const current = groupPerms[allowKey] || [];
+    const nextList = current.includes(targetUserId)
+      ? current.filter((id) => id !== targetUserId)
+      : [...current, targetUserId];
+    void handleGroupUpdate({
+      groupPermissions: { [allowKey]: nextList },
+    });
+  };
 
   const isDirectPending =
     selectedConversation?.type === "direct" &&
@@ -1126,9 +2608,44 @@ function MessengerWorkspaceInner({
 
   const activeTypingNames = Object.values(typingUsers).map((t) => t.name);
 
+  // Categorized items for Shared Media, Voice & Files slide-over drawer
+  const mediaDrawerBuckets = useMemo(() => {
+    const photos: Array<{ msg: CommMessageDTO; att: CommAttachment; proxyUrl: string }> = [];
+    const voice: Array<{ msg: CommMessageDTO; att: CommAttachment; proxyUrl: string }> = [];
+    const files: Array<{ msg: CommMessageDTO; att: CommAttachment; proxyUrl: string }> = [];
+
+    for (const m of mediaDrawerMessages) {
+      for (const att of m.attachments) {
+        const proxyUrl = buildAssetProxyUrl(att.publicId, att.url, {
+          resourceType: att.resourceType,
+          filename: att.originalFilename || att.url,
+        });
+        if (isImageAsset(att)) {
+          photos.push({ msg: m, att, proxyUrl });
+        } else if (isAudioAsset(att)) {
+          voice.push({ msg: m, att, proxyUrl });
+        } else {
+          files.push({ msg: m, att, proxyUrl });
+        }
+      }
+    }
+    return { photos, voice, files };
+  }, [mediaDrawerMessages]);
+
+  const scrollToMessageId = (msgId: string) => {
+    const el = document.getElementById(`msg-${msgId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedMsgId(msgId);
+      window.setTimeout(() => {
+        setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
+      }, 2200);
+    }
+  };
+
   return (
     <div className="flex h-[calc(100dvh-10.5rem)] min-h-[500px] w-full overflow-hidden rounded-3xl border border-outline-variant/50 bg-stitch-surface shadow-sm md:h-[calc(100dvh-4.5rem)]">
-      {/* LEFT SIDEBAR: CHATS / REQUESTS / GROUPS / CALLS */}
+      {/* LEFT SIDEBAR: ALL / TEAM / REQUESTS / GROUPS / CALLS */}
       <aside
         className={`flex w-full shrink-0 flex-col border-r border-outline-variant/40 bg-surface-container-low md:w-80 lg:w-96 ${
           mobileShowThread ? "hidden md:flex" : "flex"
@@ -1137,16 +2654,16 @@ function MessengerWorkspaceInner({
         {/* Top Toolbar */}
         <div className="border-b border-outline-variant/40 p-4">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-sky-400/25 bg-[#1b2940] text-sky-300 shadow-inner">
-                <Sparkles className="h-5 w-5" />
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container shadow-inner">
+                <MessagesSquare className="h-5 w-5" />
               </div>
               <div className="min-w-0">
                 <h1 className="truncate text-base font-bold text-on-surface">
                   Messages & Meet
                 </h1>
                 <p className="truncate text-[11px] text-on-surface-variant">
-                  Chats, requests, HD calls & screen share
+                  Chats, team channels, HD calls & voice notes
                 </p>
               </div>
             </div>
@@ -1154,14 +2671,9 @@ function MessengerWorkspaceInner({
             <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
-                onClick={() => {
-                  setGeneratedMeetUrl(null);
-                  setMeetTitleInput("");
-                  setMeetLockInput(false);
-                  setMeetModalOpen(true);
-                }}
+                onClick={() => openMeetLauncher({ category: "professional" })}
                 className="flex h-9 items-center gap-1 rounded-xl bg-stitch-primary px-2.5 text-xs font-semibold text-on-primary transition hover:opacity-90"
-                title="Start or schedule Instant Meet"
+                title="Start or schedule Meet"
               >
                 <Video className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Meet</span>
@@ -1197,6 +2709,8 @@ function MessengerWorkspaceInner({
               <button
                 type="button"
                 onClick={() => {
+                  setRingtoneNotice(null);
+                  setBlockedSearchQuery("");
                   void loadBlockedUsers();
                   setSettingsModalOpen(true);
                 }}
@@ -1215,16 +2729,17 @@ function MessengerWorkspaceInner({
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search people, groups, messages..."
+              placeholder="Search people, teams, groups..."
               className="w-full rounded-xl border border-outline-variant/60 bg-surface-container py-2 pl-9 pr-3 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
             />
           </div>
 
-          {/* 4 Filter Tabs */}
-          <div className="mt-3 grid grid-cols-4 gap-1 rounded-xl bg-surface-container p-1">
+          {/* 5 Filter Tabs: All, Team, Requests, Groups, Calls */}
+          <div className="mt-3 grid grid-cols-5 gap-1 rounded-xl bg-surface-container p-1">
             {(
               [
-                { id: "all", label: "Chats" },
+                { id: "all", label: "All" },
+                { id: "team", label: "Team" },
                 { id: "requests", label: "Requests", badge: pendingRequestCount },
                 { id: "groups", label: "Groups" },
                 { id: "calls", label: "Calls" },
@@ -1237,18 +2752,18 @@ function MessengerWorkspaceInner({
                   if (tab.id === "calls") setLoadingCalls(true);
                   setLeftTab(tab.id);
                 }}
-                className={`relative flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-semibold transition ${
+                className={`relative flex items-center justify-center gap-0.5 rounded-lg py-1.5 text-[11px] font-semibold transition ${
                   leftTab === tab.id
                     ? "bg-stitch-primary text-on-primary shadow-sm"
                     : "text-on-surface-variant hover:text-on-surface"
                 }`}
               >
-                <span>{tab.label}</span>
+                <span className="truncate">{tab.label}</span>
                 {tab.badge && tab.badge > 0 ? (
                   <span
                     className={`inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-bold ${
                       leftTab === tab.id
-                        ? "bg-white/25 text-white"
+                        ? "bg-on-primary/25 text-on-primary"
                         : "bg-amber-500 text-white"
                     }`}
                   >
@@ -1281,10 +2796,17 @@ function MessengerWorkspaceInner({
                   />
                   <button
                     type="submit"
-                    disabled={!joinCodeInput.trim()}
-                    className="rounded-xl bg-stitch-primary px-3 py-1.5 text-xs font-semibold text-on-primary disabled:opacity-50"
+                    disabled={!joinCodeInput.trim() || isJoiningCall}
+                    className="inline-flex items-center gap-1 rounded-xl bg-stitch-primary px-3 py-1.5 text-xs font-semibold text-on-primary disabled:opacity-50"
                   >
-                    Join
+                    {isJoiningCall ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span>Joining...</span>
+                      </>
+                    ) : (
+                      <span>Join</span>
+                    )}
                   </button>
                 </div>
               </form>
@@ -1324,9 +2846,16 @@ function MessengerWorkspaceInner({
                             )}
                           </div>
                           <div className="min-w-0">
-                            <p className="truncate text-xs font-semibold text-on-surface">
-                              {item.title}
-                            </p>
+                            <div className="flex items-center gap-1.5">
+                              <p className="truncate text-xs font-semibold text-on-surface">
+                                {item.title}
+                              </p>
+                              {item.callCategory === "professional" && (
+                                <span className="shrink-0 rounded-full bg-primary-container px-1.5 py-0.5 text-[9px] font-bold text-on-primary-container">
+                                  Pro
+                                </span>
+                              )}
+                            </div>
                             <p
                               suppressHydrationWarning
                               className="text-[11px] text-on-surface-variant"
@@ -1343,18 +2872,33 @@ function MessengerWorkspaceInner({
                         {item.status === "active" || item.status === "ringing" ? (
                           <button
                             type="button"
-                            onClick={() => void joinCallRoomById(item.id)}
-                            className="rounded-xl bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                            disabled={isJoiningCall}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void joinCallRoomById(item.id);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
                           >
-                            Join
+                            {isJoiningCall ? (
+                              <>
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                                <span>Joining...</span>
+                              </>
+                            ) : (
+                              <span>Join</span>
+                            )}
                           </button>
                         ) : item.conversationId ? (
                           <button
                             type="button"
-                            onClick={() =>
-                              void startConversationCall(item.conversationId!, item.mode)
-                            }
-                            className="rounded-xl border border-outline-variant/60 bg-stitch-surface p-2 text-on-surface hover:bg-surface-container-high"
+                            disabled={isJoiningCall || Boolean(activeCall)}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void startConversationCall(item.conversationId!, item.mode, {
+                                callCategory: item.callCategory,
+                              });
+                            }}
+                            className="rounded-xl border border-outline-variant/60 bg-stitch-surface p-2 text-on-surface hover:bg-surface-container-high disabled:opacity-50"
                             title="Call again"
                           >
                             <PhoneCall className="h-3.5 w-3.5" />
@@ -1362,10 +2906,17 @@ function MessengerWorkspaceInner({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => void joinCallRoomById(item.roomCode)}
-                            className="rounded-xl border border-outline-variant/60 bg-stitch-surface px-2.5 py-1.5 text-[11px] font-medium text-on-surface hover:bg-surface-container-high"
+                            disabled={isJoiningCall}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void joinCallRoomById(item.roomCode);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-outline-variant/60 bg-stitch-surface px-2.5 py-1.5 text-[11px] font-medium text-on-surface hover:bg-surface-container-high disabled:opacity-50"
                           >
-                            Reopen
+                            {isJoiningCall ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : null}
+                            <span>Reopen</span>
                           </button>
                         )}
                       </div>
@@ -1378,12 +2929,18 @@ function MessengerWorkspaceInner({
             <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
               <MessageSquare className="mb-2 h-8 w-8 text-on-surface-variant/60" />
               <p className="text-sm font-medium text-on-surface">
-                {leftTab === "requests" ? "No pending requests" : "No conversations found"}
+                {leftTab === "requests"
+                  ? "No pending requests"
+                  : leftTab === "team"
+                    ? "No team workspace channels"
+                    : "No conversations found"}
               </p>
               <p className="mt-1 text-xs text-on-surface-variant">
                 {leftTab === "requests"
                   ? "New direct message requests from people outside your active chats appear here."
-                  : "Send a chat request, create a group, or start an Instant Meet."}
+                  : leftTab === "team"
+                    ? "Workspace channels automatically sync with your team workspaces."
+                    : "Send a chat request, create a group, or start a Meet."}
               </p>
             </div>
           ) : (
@@ -1403,14 +2960,22 @@ function MessengerWorkspaceInner({
                     : false;
 
                 return (
-                  <button
+                  <div
                     key={conv.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       setSelectedId(conv.id);
                       setMobileShowThread(true);
                     }}
-                    className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition ${
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" || ev.key === " ") {
+                        ev.preventDefault();
+                        setSelectedId(conv.id);
+                        setMobileShowThread(true);
+                      }
+                    }}
+                    className={`flex w-full cursor-pointer items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition ${
                       isSelected
                         ? "bg-primary-container/60 text-on-surface"
                         : "text-on-surface hover:bg-surface-container"
@@ -1427,9 +2992,19 @@ function MessengerWorkspaceInner({
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-sm font-semibold text-on-surface">
-                          {conv.name}
-                        </span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-sm font-semibold text-on-surface">
+                            {conv.name}
+                          </span>
+                          {conv.isWorkspaceChannel && (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-primary-container px-1.5 py-0.5 text-[9px] font-bold text-on-primary-container">
+                              <Building2 className="h-2.5 w-2.5" />
+                              <span className="max-w-[64px] truncate">
+                                {conv.workspaceName || "Team"}
+                              </span>
+                            </span>
+                          )}
+                        </div>
                         <span
                           suppressHydrationWarning
                           className="shrink-0 text-[11px] text-on-surface-variant"
@@ -1465,6 +3040,38 @@ function MessengerWorkspaceInner({
                         </p>
 
                         <div className="flex shrink-0 items-center gap-1">
+                          {conv.isWorkspaceChannel && !conv.activeCall && (() => {
+                            const canStartTeamCall = hasGroupPermission(
+                              conv,
+                              currentUser.id,
+                              "startCalls"
+                            );
+                            return (
+                              <button
+                                type="button"
+                                disabled={
+                                  Boolean(activeCall) || isJoiningCall || !canStartTeamCall
+                                }
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  void startConversationCall(conv.id, "video", {
+                                    callCategory: "professional",
+                                    workspaceId: conv.workspaceId,
+                                    title: `${conv.name} Team Call`,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-stitch-primary/40 bg-stitch-surface px-1.5 py-0.5 text-[10px] font-semibold text-stitch-primary transition hover:bg-primary-container/60 disabled:opacity-40"
+                                title={
+                                  canStartTeamCall
+                                    ? "1-click Team Call"
+                                    : "You don't have permission to start calls in this group"
+                                }
+                              >
+                                <Video className="h-2.5 w-2.5" />
+                                <span>Team Call</span>
+                              </button>
+                            );
+                          })()}
                           {myEntry?.pinned && (
                             <Pin className="h-3 w-3 text-on-surface-variant" />
                           )}
@@ -1479,7 +3086,7 @@ function MessengerWorkspaceInner({
                         </div>
                       </div>
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1489,18 +3096,18 @@ function MessengerWorkspaceInner({
 
       {/* RIGHT THREAD PANE */}
       <section
-        className={`flex min-w-0 flex-1 flex-col bg-stitch-surface ${
+        className={`relative flex min-w-0 flex-1 flex-col bg-stitch-surface ${
           mobileShowThread ? "flex" : "hidden md:flex"
         }`}
       >
         {!selectedConversation ? (
           <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
-            <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-3xl border border-sky-400/25 bg-[#1b2940] text-sky-300 shadow-lg">
-              <Sparkles className="h-8 w-8" />
+            <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-3xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container shadow-lg">
+              <MessagesSquare className="h-8 w-8" />
             </div>
             <h2 className="text-xl font-bold text-on-surface">Manageo Messages & Meet</h2>
             <p className="mt-2 max-w-md text-sm text-on-surface-variant">
-              Send verified chat requests, paste screenshots directly, launch P2P audio/video calls, and share secure Meet links.
+              Send verified chat requests, record voice notes, launch P2P audio/video calls, and host professional meetings.
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
               <button
@@ -1528,12 +3135,7 @@ function MessengerWorkspaceInner({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setGeneratedMeetUrl(null);
-                  setMeetTitleInput("");
-                  setMeetLockInput(false);
-                  setMeetModalOpen(true);
-                }}
+                onClick={() => openMeetLauncher({ category: "professional" })}
                 className="inline-flex items-center gap-2 rounded-2xl border border-outline-variant bg-surface-container px-4 py-2.5 text-sm font-semibold text-on-surface transition hover:bg-surface-container-high"
               >
                 <Video className="h-4 w-4 text-stitch-primary" />
@@ -1543,8 +3145,8 @@ function MessengerWorkspaceInner({
           </div>
         ) : (
           <>
-            {/* Conversation Header */}
-            <header className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant/40 bg-surface-container-low/80 px-4 py-3 backdrop-blur-sm">
+            {/* Clean Conversation Header: Audio Call, Video Call, Three-Dot Menu ONLY */}
+            <header className="relative z-30 flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant/40 bg-surface-container-low/90 px-4 py-3 backdrop-blur-sm">
               <div className="flex min-w-0 items-center gap-3">
                 <button
                   type="button"
@@ -1565,9 +3167,17 @@ function MessengerWorkspaceInner({
                 />
 
                 <div className="min-w-0">
-                  <h2 className="truncate text-sm font-semibold text-on-surface md:text-base">
-                    {selectedConversation.name}
-                  </h2>
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="truncate text-sm font-semibold text-on-surface md:text-base">
+                      {selectedConversation.name}
+                    </h2>
+                    {selectedConversation.isWorkspaceChannel && (
+                      <span className="hidden items-center gap-1 rounded-full bg-primary-container px-2 py-0.5 text-[10px] font-semibold text-on-primary-container sm:inline-flex">
+                        <Building2 className="h-2.5 w-2.5" />
+                        <span>{selectedConversation.workspaceName || "Team"}</span>
+                      </span>
+                    )}
+                  </div>
                   <p className="truncate text-xs text-on-surface-variant">
                     {selectedConversation.isBlockedByMe ? (
                       <span className="text-error">Blocked by you</span>
@@ -1594,15 +3204,29 @@ function MessengerWorkspaceInner({
                 <button
                   type="button"
                   onClick={() =>
-                    void startConversationCall(selectedConversation.id, "audio")
+                    void startConversationCall(selectedConversation.id, "audio", {
+                      callCategory: selectedConversation.isWorkspaceChannel
+                        ? "professional"
+                        : "direct",
+                      workspaceId: selectedConversation.workspaceId,
+                    })
                   }
-                  disabled={Boolean(activeCall) || callsLockedForPending || isBlocked}
+                  disabled={
+                    Boolean(activeCall) ||
+                    isJoiningCall ||
+                    callsLockedForPending ||
+                    isBlocked ||
+                    callsRestrictedByGroup
+                  }
                   className="flex h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high disabled:opacity-40"
                   title={
-                    callsLockedForPending
-                      ? "Accept message request first to enable calling"
-                      : "Start Audio Call"
+                    callsRestrictedByGroup
+                      ? "You don't have permission to start calls in this group"
+                      : callsLockedForPending
+                        ? "Accept message request first to enable calling"
+                        : "Start Audio Call"
                   }
+                  aria-label="Start Audio Call"
                 >
                   <Phone className="h-4 w-4" />
                 </button>
@@ -1610,96 +3234,385 @@ function MessengerWorkspaceInner({
                 <button
                   type="button"
                   onClick={() =>
-                    void startConversationCall(selectedConversation.id, "video")
+                    void startConversationCall(selectedConversation.id, "video", {
+                      callCategory: selectedConversation.isWorkspaceChannel
+                        ? "professional"
+                        : "direct",
+                      workspaceId: selectedConversation.workspaceId,
+                    })
                   }
-                  disabled={Boolean(activeCall) || callsLockedForPending || isBlocked}
+                  disabled={
+                    Boolean(activeCall) ||
+                    isJoiningCall ||
+                    callsLockedForPending ||
+                    isBlocked ||
+                    callsRestrictedByGroup
+                  }
                   className="flex h-9 items-center gap-1.5 rounded-xl bg-stitch-primary px-3 text-xs font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-40"
                   title={
-                    callsLockedForPending
-                      ? "Accept message request first to enable calling"
-                      : "Start Video Call"
+                    callsRestrictedByGroup
+                      ? "You don't have permission to start calls in this group"
+                      : callsLockedForPending
+                        ? "Accept message request first to enable calling"
+                        : "Start Video Call"
                   }
                 >
-                  <Video className="h-4 w-4" />
+                  {isJoiningCall ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Video className="h-4 w-4" />
+                  )}
                   <span className="hidden sm:inline">Call</span>
                 </button>
 
-                {selectedConversation.type === "direct" && directPeer && (
+                {/* Three-Dot Menu */}
+                <div ref={headerMenuRef} className="relative">
                   <button
                     type="button"
-                    onClick={() =>
-                      void handleBlockOrUnblockPeer(
-                        directPeer.userId,
-                        !selectedConversation.isBlockedByMe
-                      )
-                    }
-                    className={`flex h-9 w-9 items-center justify-center rounded-xl border transition ${
-                      selectedConversation.isBlockedByMe
-                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-500"
-                        : "border-outline-variant/60 bg-surface-container text-on-surface hover:bg-error-container hover:text-on-error-container"
-                    }`}
-                    title={
-                      selectedConversation.isBlockedByMe ? "Unblock user" : "Block user"
-                    }
+                    aria-haspopup="menu"
+                    aria-expanded={headerMenuOpen}
+                    aria-label="Conversation options"
+                    onClick={() => setHeaderMenuOpen((v) => !v)}
+                    className="flex h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
                   >
-                    {selectedConversation.isBlockedByMe ? (
-                      <ShieldOff className="h-4 w-4" />
-                    ) : (
-                      <Ban className="h-4 w-4" />
-                    )}
+                    <MoreVertical className="h-4 w-4" />
                   </button>
-                )}
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleTogglePinOrMute(selectedConversation, {
-                      pinned: !myParticipant?.pinned,
-                    })
-                  }
-                  className="hidden h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high sm:flex"
-                  title={myParticipant?.pinned ? "Unpin chat" : "Pin chat"}
-                >
-                  {myParticipant?.pinned ? (
-                    <PinOff className="h-4 w-4" />
-                  ) : (
-                    <Pin className="h-4 w-4" />
+                  {headerMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-11 z-40 w-64 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high p-1.5 text-xs text-on-surface shadow-2xl"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          setThreadSearchOpen(true);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest"
+                      >
+                        <Search className="h-4 w-4 text-on-surface-variant" />
+                        <span>Search Messages</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          setPinnedDrawerOpen(false);
+                          setMediaDrawerOpen(true);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest"
+                      >
+                        <FolderOpen className="h-4 w-4 text-on-surface-variant" />
+                        <span>Shared Media, Voice & Files</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          setMediaDrawerOpen(false);
+                          setPinnedDrawerOpen(true);
+                        }}
+                        className="flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest"
+                      >
+                        <span className="flex items-center gap-2.5">
+                          <Pin className="h-4 w-4 text-on-surface-variant" />
+                          <span>Pinned Messages</span>
+                        </span>
+                        {pinnedMessages.length > 0 && (
+                          <span className="rounded-full bg-primary-container px-1.5 py-0.5 text-[10px] font-bold text-on-primary-container">
+                            {pinnedMessages.length}
+                          </span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={
+                          callsLockedForPending || isBlocked || callsRestrictedByGroup
+                        }
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          openMeetLauncher({
+                            category: "professional",
+                            targetConversation: selectedConversation,
+                          });
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest disabled:opacity-40"
+                      >
+                        <Briefcase className="h-4 w-4 text-stitch-primary" />
+                        <span>Start Professional Meeting</span>
+                      </button>
+
+                      <div className="my-1 border-t border-outline-variant/40" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          void handleTogglePinOrMute(selectedConversation, {
+                            pinned: !myParticipant?.pinned,
+                          });
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest"
+                      >
+                        {myParticipant?.pinned ? (
+                          <PinOff className="h-4 w-4 text-on-surface-variant" />
+                        ) : (
+                          <Pin className="h-4 w-4 text-on-surface-variant" />
+                        )}
+                        <span>{myParticipant?.pinned ? "Unpin Chat" : "Pin Chat"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          void handleTogglePinOrMute(selectedConversation, {
+                            muted: !myParticipant?.muted,
+                          });
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest"
+                      >
+                        {myParticipant?.muted ? (
+                          <Bell className="h-4 w-4 text-on-surface-variant" />
+                        ) : (
+                          <BellOff className="h-4 w-4 text-on-surface-variant" />
+                        )}
+                        <span>
+                          {myParticipant?.muted
+                            ? "Unmute Notifications"
+                            : "Mute Notifications"}
+                        </span>
+                      </button>
+
+                      {selectedConversation.type === "group" ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            setEditGroupName(selectedConversation.name);
+                            setEditGroupDesc(selectedConversation.description || "");
+                            setPermMemberSearch({});
+                            setUserSearch("");
+                            setAddMemberSearch("");
+                            setGroupInfoOpen(true);
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest"
+                        >
+                          <Info className="h-4 w-4 text-on-surface-variant" />
+                          <span>Group Info & Permissions</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            setContactInfoOpen(true);
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest"
+                        >
+                          <Info className="h-4 w-4 text-on-surface-variant" />
+                          <span>Contact Info</span>
+                        </button>
+                      )}
+
+                      <div className="my-1 border-t border-outline-variant/40" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          setClearChatOpen(true);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium text-on-surface hover:bg-surface-container-highest"
+                      >
+                        <Eraser className="h-4 w-4 text-on-surface-variant" />
+                        <span>Clear Chat for Me</span>
+                      </button>
+
+                      {selectedConversation.type === "direct" && directPeer && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            void handleBlockOrUnblockPeer(
+                              directPeer.userId,
+                              !selectedConversation.isBlockedByMe
+                            );
+                          }}
+                          className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left font-medium hover:bg-surface-container-highest ${
+                            selectedConversation.isBlockedByMe
+                              ? "text-emerald-500"
+                              : "text-error"
+                          }`}
+                        >
+                          {selectedConversation.isBlockedByMe ? (
+                            <ShieldOff className="h-4 w-4" />
+                          ) : (
+                            <Ban className="h-4 w-4" />
+                          )}
+                          <span>
+                            {selectedConversation.isBlockedByMe
+                              ? "Unblock User"
+                              : "Block User"}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   )}
-                </button>
+                </div>
+              </div>
+            </header>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleTogglePinOrMute(selectedConversation, {
-                      muted: !myParticipant?.muted,
-                    })
-                  }
-                  className="hidden h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high sm:flex"
-                  title={myParticipant?.muted ? "Unmute notifications" : "Mute notifications"}
-                >
-                  {myParticipant?.muted ? (
-                    <BellOff className="h-4 w-4" />
-                  ) : (
-                    <Bell className="h-4 w-4" />
-                  )}
-                </button>
+            {/* Sticky Pinned Message Banner */}
+            {pinnedMessages.length > 0 && (() => {
+              const safeIdx = pinnedActiveIdx % pinnedMessages.length;
+              const activePinned = pinnedMessages[safeIdx];
+              const previewText =
+                activePinned.content ||
+                activePinned.attachments[0]?.originalFilename ||
+                "Attachment";
 
-                {selectedConversation.type === "group" && (
+              return (
+                <div className="z-20 flex items-center justify-between gap-2 border-b border-outline-variant/40 bg-surface-container-low/95 px-4 py-2 text-xs backdrop-blur-sm">
                   <button
                     type="button"
                     onClick={() => {
-                      setEditGroupName(selectedConversation.name);
-                      setUserSearch("");
-                      setGroupInfoOpen(true);
+                      scrollToMessageId(activePinned.id);
+                      setPinnedActiveIdx((idx) => (idx + 1) % pinnedMessages.length);
                     }}
-                    className="flex h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
-                    title="Group info & members"
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left transition hover:opacity-85"
+                    title="Click to jump to pinned message"
                   >
-                    <Info className="h-4 w-4" />
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-primary-container/70 text-stitch-primary">
+                      <Pin className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded-full bg-primary-container px-1.5 py-0.5 text-[10px] font-bold text-on-primary-container">
+                          Pinned
+                        </span>
+                        <span className="text-[10px] font-semibold text-on-surface-variant">
+                          {safeIdx + 1} of {pinnedMessages.length}
+                        </span>
+                        <span className="truncate text-[11px] font-semibold text-stitch-primary">
+                          · {activePinned.senderName}
+                        </span>
+                      </div>
+                      <p className="truncate text-xs text-on-surface">{previewText}</p>
+                    </div>
                   </button>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaDrawerOpen(false);
+                        setPinnedDrawerOpen(true);
+                      }}
+                      className="rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1 text-[11px] font-semibold text-on-surface transition hover:bg-surface-container-high"
+                    >
+                      View all
+                    </button>
+                    {canPinMessages && (
+                      <button
+                        type="button"
+                        onClick={() => void handleTogglePinMessage(activePinned)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container px-2 py-1 text-[11px] font-medium text-on-surface-variant transition hover:bg-surface-container-high hover:text-on-surface"
+                        title="Unpin message"
+                      >
+                        <PinOff className="h-3 w-3" />
+                        <span className="hidden sm:inline">Unpin</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Inline In-Thread Search Bar */}
+            {threadSearchOpen && (
+              <div className="z-20 border-b border-outline-variant/40 bg-surface-container-low px-4 py-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
+                    <input
+                      type="search"
+                      autoFocus
+                      value={threadSearchQuery}
+                      onChange={(e) => setThreadSearchQuery(e.target.value)}
+                      placeholder="Search messages or filenames in this conversation..."
+                      className="w-full rounded-xl border border-outline-variant/60 bg-surface-container py-1.5 pl-8 pr-3 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setThreadSearchOpen(false);
+                      setThreadSearchQuery("");
+                      setThreadSearchResults([]);
+                    }}
+                    className="rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-high"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                {threadSearchQuery.trim() && (
+                  <div className="mt-2 max-h-44 space-y-1 overflow-y-auto">
+                    {threadSearching ? (
+                      <div className="flex items-center gap-2 py-2 text-xs text-on-surface-variant">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Searching thread...</span>
+                      </div>
+                    ) : threadSearchResults.length === 0 ? (
+                      <p className="py-1.5 text-xs text-on-surface-variant">
+                        No matching messages found.
+                      </p>
+                    ) : (
+                      threadSearchResults.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => scrollToMessageId(m.id)}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl bg-surface-container px-3 py-1.5 text-left text-xs hover:bg-surface-container-high"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="font-semibold text-stitch-primary">
+                              {m.senderName}:{" "}
+                            </span>
+                            <span className="truncate text-on-surface">
+                              {m.content ||
+                                m.attachments[0]?.originalFilename ||
+                                "Attachment"}
+                            </span>
+                          </div>
+                          <span
+                            suppressHydrationWarning
+                            className="shrink-0 text-[10px] text-on-surface-variant"
+                          >
+                            {formatDayLabel(m.createdAt)}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
                 )}
               </div>
-            </header>
+            )}
 
             {/* Incoming Request Banner */}
             {isIncomingRequest && !isBlocked && (
@@ -1747,7 +3660,7 @@ function MessengerWorkspaceInner({
               </div>
             )}
 
-            {/* Active Ongoing Call Join Banner */}
+            {/* Active Ongoing Call Join Banner (1-click Join) */}
             {selectedConversation.activeCall &&
               activeCall?.callId !== selectedConversation.activeCall.callId && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/15 px-4 py-2 text-xs">
@@ -1761,7 +3674,8 @@ function MessengerWorkspaceInner({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={(ev) => {
+                        ev.stopPropagation();
                         if (typeof navigator !== "undefined" && navigator.clipboard) {
                           void navigator.clipboard.writeText(
                             `${window.location.origin}/dashboard/messages/meet/${selectedConversation.activeCall!.roomCode}`
@@ -1772,448 +3686,390 @@ function MessengerWorkspaceInner({
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border border-outline-variant/60 bg-surface-container px-2.5 py-1 font-medium text-on-surface"
                     >
-                      {copiedMeetBanner ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      {copiedMeetBanner ? (
+                        <Check className="h-3 w-3" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
                       <span>{copiedMeetBanner ? "Copied" : "Copy link"}</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        void joinCallRoomById(selectedConversation.activeCall!.callId)
-                      }
-                      className="rounded-lg bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500"
+                      disabled={isJoiningCall}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void joinCallRoomById(selectedConversation.activeCall!.callId);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
                     >
-                      Join Call
+                      {isJoiningCall ? (
+                        <>
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <span>Joining...</span>
+                        </>
+                      ) : (
+                        <span>Join Call</span>
+                      )}
                     </button>
                   </div>
                 </div>
               )}
 
-            {/* Message Thread */}
-            <div
-              ref={scrollContainerRef}
-              className="flex-1 space-y-3 overflow-y-auto px-4 py-4"
-            >
-              {hasMoreMessages && (
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    onClick={() => void handleLoadOlderMessages()}
-                    disabled={loadingOlder}
-                    className="rounded-full border border-outline-variant/60 bg-surface-container px-4 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high disabled:opacity-50"
+            {/* Message Thread with Subtle Theme-Adaptive SVG Wallpaper */}
+            <div className="relative flex min-h-0 flex-1 overflow-hidden">
+              <svg
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 h-full w-full text-on-surface opacity-[0.04]"
+              >
+                <defs>
+                  <pattern
+                    id="comm-chat-wallpaper"
+                    width="40"
+                    height="40"
+                    patternUnits="userSpaceOnUse"
                   >
-                    {loadingOlder ? "Loading older messages..." : "Load older messages"}
-                  </button>
-                </div>
-              )}
+                    <circle cx="8" cy="8" r="1.5" fill="currentColor" />
+                    <circle cx="28" cy="28" r="1.5" fill="currentColor" />
+                    <path
+                      d="M27 7l3 3-3 3-3-3z"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1"
+                    />
+                    <path
+                      d="M8 26v4M6 28h4"
+                      stroke="currentColor"
+                      strokeWidth="1"
+                      strokeLinecap="round"
+                    />
+                  </pattern>
+                </defs>
+                <rect width="100%" height="100%" fill="url(#comm-chat-wallpaper)" />
+              </svg>
 
-              {loadingMessages ? (
-                <div className="flex flex-1 items-center justify-center py-12 text-on-surface-variant">
-                  <Loader2 className="h-6 w-6 animate-spin" />
-                </div>
-              ) : messages.length === 0 ? (
-                <div className="py-16 text-center text-xs text-on-surface-variant">
-                  {isDirectPending && !isIncomingRequest
-                    ? "Send 1 intro request message to connect with this person."
-                    : "Say hello to start this conversation!"}
-                </div>
-              ) : (
-                messages.map((msg, idx) => {
-                  const prevMsg = idx > 0 ? messages[idx - 1] : null;
-                  const showDay =
-                    !prevMsg ||
-                    formatDayLabel(prevMsg.createdAt) !== formatDayLabel(msg.createdAt);
-                  const isMine = msg.senderId === currentUser.id;
-                  const otherParticipantsCount = Math.max(
-                    1,
-                    selectedConversation.participants.length - 1
-                  );
-                  const readCountByOthers = msg.readBy.filter(
-                    (r) => r.userId !== currentUser.id
-                  ).length;
+              <div
+                ref={scrollContainerRef}
+                className="relative z-10 flex-1 overflow-y-auto px-4 py-4"
+              >
+                {hasMoreMessages && (
+                  <div className="mb-3 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadOlderMessages()}
+                      disabled={loadingOlder}
+                      className="rounded-full border border-outline-variant/60 bg-surface-container px-4 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high disabled:opacity-50"
+                    >
+                      {loadingOlder ? "Loading older messages..." : "Load older messages"}
+                    </button>
+                  </div>
+                )}
 
-                  const imageAtts = msg.attachments.filter((a) => isImageAsset(a));
-                  const fileAtts = msg.attachments.filter((a) => !isImageAsset(a));
-                  const isPhotoOnly =
-                    !msg.isDeleted &&
-                    imageAtts.length > 0 &&
-                    fileAtts.length === 0 &&
-                    !msg.content &&
-                    !msg.replyTo;
-                  const msgMeetCode =
-                    !msg.isDeleted && msg.content ? extractMeetRoomCode(msg.content) : null;
-                  const menuVisible = activeBubbleMenuId === msg.id;
+                {loadingMessages ? (
+                  <div className="flex flex-1 items-center justify-center py-12 text-on-surface-variant">
+                    <Loader2 className="h-6 w-6 animate-spin" />
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="py-16 text-center text-xs text-on-surface-variant">
+                    {isDirectPending && !isIncomingRequest
+                      ? "Send 1 intro request message to connect with this person."
+                      : "Say hello to start this conversation!"}
+                  </div>
+                ) : (
+                  messages.map((msg, idx) => {
+                    const prevMsg = idx > 0 ? messages[idx - 1] : null;
+                    const showDay =
+                      !prevMsg ||
+                      formatDayLabel(prevMsg.createdAt) !== formatDayLabel(msg.createdAt);
+                    const isFirstInGroup =
+                      showDay ||
+                      !prevMsg ||
+                      prevMsg.type === "system" ||
+                      prevMsg.type === "call" ||
+                      prevMsg.senderId !== msg.senderId;
+                    const isMine = msg.senderId === currentUser.id;
+                    const otherParticipantsCount = Math.max(
+                      1,
+                      selectedConversation.participants.length - 1
+                    );
 
-                  return (
-                    <React.Fragment key={msg.id}>
-                      {showDay && (
-                        <div className="my-2 flex justify-center">
-                          <span
-                            suppressHydrationWarning
-                            className="rounded-full bg-surface-container px-3 py-1 text-[11px] font-medium text-on-surface-variant"
-                          >
-                            {formatDayLabel(msg.createdAt)}
-                          </span>
-                        </div>
-                      )}
+                    return (
+                      <MemoMessageBubble
+                        key={msg.id}
+                        msg={msg}
+                        showDay={showDay}
+                        isMine={isMine}
+                        isGroup={selectedConversation.type === "group"}
+                        isFirstInGroup={isFirstInGroup}
+                        currentUserId={currentUser.id}
+                        otherParticipantsCount={otherParticipantsCount}
+                        menuVisible={activeBubbleMenuId === msg.id}
+                        reactionPickerOpen={openReactionMsgId === msg.id}
+                        isJoiningCall={isJoiningCall}
+                        isHighlighted={highlightedMsgId === msg.id}
+                        canPin={canPinMessages}
+                        onToggleBubbleMenu={handleToggleBubbleMenu}
+                        onOpenPreview={handleOpenPreview}
+                        onOpenViewOnce={handleOpenViewOnce}
+                        onReply={handleReplyMsg}
+                        onToggleReactionPicker={handleToggleReactionPicker}
+                        onToggleReaction={handleToggleReaction}
+                        onTogglePin={handleTogglePinMessage}
+                        onEdit={handleEditMsg}
+                        onDelete={handleDeleteMsg}
+                        onJoinCall={handleJoinCallMemo}
+                      />
+                    );
+                  })
+                )}
+                <div ref={threadEndRef} />
+              </div>
 
-                      {msg.type === "system" ? (
-                        <div className="flex justify-center">
-                          <span className="rounded-full bg-surface-container-low px-3 py-1 text-[11px] text-on-surface-variant">
-                            {msg.content}
-                          </span>
-                        </div>
-                      ) : msg.type === "call" && msg.callMetadata ? (
-                        <div className="flex justify-center">
-                          <div className="flex items-center gap-3 rounded-2xl border border-outline-variant/50 bg-surface-container px-4 py-2.5 text-xs">
-                            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-sky-400/20 bg-[#1b2940] text-sky-300">
-                              {msg.callMetadata.mode === "video" ? (
-                                <Video className="h-4 w-4" />
-                              ) : (
-                                <Phone className="h-4 w-4" />
-                              )}
-                            </div>
-                            <div>
-                              <p className="font-semibold text-on-surface">
-                                {msg.senderName} ·{" "}
-                                {msg.callMetadata.mode === "video"
-                                  ? "Video Call"
-                                  : "Audio Call"}
-                              </p>
-                              <p className="text-[11px] text-on-surface-variant">
-                                {msg.callMetadata.status === "ended" &&
-                                msg.callMetadata.durationSeconds
-                                  ? `Ended · ${formatCompactDuration(msg.callMetadata.durationSeconds)}`
-                                  : msg.callMetadata.status === "missed"
-                                    ? "Missed call"
-                                    : msg.callMetadata.status === "declined"
-                                      ? "Declined"
-                                      : msg.callMetadata.status === "ringing" ||
-                                          msg.callMetadata.status === "active"
-                                        ? "Active now"
-                                        : msg.callMetadata.status}
-                              </p>
-                            </div>
-                            {(msg.callMetadata.status === "ringing" ||
-                              msg.callMetadata.status === "active") && (
+              {/* Shared Media, Voice & Files Slide-Over Drawer */}
+              {mediaDrawerOpen && (
+                <aside className="absolute inset-y-0 right-0 z-30 flex w-[min(92vw,340px)] flex-col border-l border-outline-variant/60 bg-surface-container-low shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-outline-variant/40 px-4 py-3">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-on-surface">
+                      Shared Media, Voice & Files
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setMediaDrawerOpen(false)}
+                      className="rounded-lg p-1 text-on-surface-variant hover:bg-surface-container-high"
+                      aria-label="Close shared media drawer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1 border-b border-outline-variant/40 bg-surface-container p-1.5">
+                    {(
+                      [
+                        {
+                          id: "photos",
+                          label: `Photos (${mediaDrawerBuckets.photos.length})`,
+                        },
+                        {
+                          id: "voice",
+                          label: `Voice (${mediaDrawerBuckets.voice.length})`,
+                        },
+                        {
+                          id: "files",
+                          label: `Files (${mediaDrawerBuckets.files.length})`,
+                        },
+                      ] as Array<{ id: typeof mediaDrawerTab; label: string }>
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setMediaDrawerTab(t.id)}
+                        className={`rounded-lg py-1.5 text-[11px] font-semibold transition ${
+                          mediaDrawerTab === t.id
+                            ? "bg-stitch-primary text-on-primary"
+                            : "text-on-surface-variant hover:text-on-surface"
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-3">
+                    {loadingMediaDrawer ? (
+                      <div className="flex justify-center py-10 text-on-surface-variant">
+                        <Loader2 className="h-5 w-5 animate-spin" />
+                      </div>
+                    ) : mediaDrawerTab === "photos" ? (
+                      mediaDrawerBuckets.photos.length === 0 ? (
+                        <p className="py-10 text-center text-xs text-on-surface-variant">
+                          No shared photos yet.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {mediaDrawerBuckets.photos.map((item, idx) => {
+                            const gallery = mediaDrawerBuckets.photos.map((p) => ({
+                              title: p.att.originalFilename || "Photo",
+                              url: p.proxyUrl,
+                              fallbackUrl: p.att.url,
+                              originalFilename: p.att.originalFilename,
+                              resourceType: p.att.resourceType,
+                            }));
+                            return (
                               <button
+                                key={`${item.msg.id}-${idx}`}
                                 type="button"
                                 onClick={() =>
-                                  void joinCallRoomById(msg.callMetadata!.callId)
+                                  handleOpenPreview(gallery[idx], gallery)
                                 }
-                                className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                                className="aspect-square overflow-hidden rounded-xl bg-surface-container"
                               >
-                                Join
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={item.proxyUrl}
+                                  alt={item.att.originalFilename || "Shared photo"}
+                                  className="h-full w-full object-cover"
+                                />
                               </button>
-                            )}
-                          </div>
+                            );
+                          })}
                         </div>
+                      )
+                    ) : mediaDrawerTab === "voice" ? (
+                      mediaDrawerBuckets.voice.length === 0 ? (
+                        <p className="py-10 text-center text-xs text-on-surface-variant">
+                          No shared voice notes yet.
+                        </p>
                       ) : (
-                        <div
-                          className={`group flex flex-col ${
-                            isMine ? "items-end" : "items-start"
-                          }`}
-                        >
-                          {selectedConversation.type === "group" && !isMine && (
-                            <div className="mb-1 ml-1 flex items-center gap-1.5">
-                              <CommAvatar
-                                name={msg.senderName}
-                                userId={msg.senderId}
-                                avatarUrl={msg.senderAvatarUrl}
-                                size="xs"
-                              />
-                              <span className="text-[11px] font-medium text-on-surface-variant">
-                                {msg.senderName}
-                              </span>
-                            </div>
-                          )}
-
-                          <div
-                            onClick={() =>
-                              setActiveBubbleMenuId((cur) =>
-                                cur === msg.id ? null : msg.id
-                              )
-                            }
-                            className={`relative max-w-[85%] shadow-sm sm:max-w-[70%] ${
-                              isPhotoOnly
-                                ? "overflow-hidden rounded-2xl p-1 bg-surface-container"
-                                : isMine
-                                  ? "rounded-2xl rounded-br-md bg-stitch-primary px-3.5 py-2.5 text-on-primary"
-                                  : "rounded-2xl rounded-bl-md border border-outline-variant/40 bg-surface-container px-3.5 py-2.5 text-on-surface"
-                            }`}
-                          >
-                            {msg.replyTo && (
-                              <div
-                                className={`mb-2 rounded-xl border-l-2 px-2.5 py-1.5 text-[11px] ${
-                                  isMine
-                                    ? "border-on-primary/70 bg-black/15 text-on-primary/90"
-                                    : "border-stitch-primary bg-surface-container-high text-on-surface-variant"
-                                }`}
-                              >
-                                <p className="font-semibold">{msg.replyTo.senderName}</p>
-                                <p className="truncate">{msg.replyTo.preview}</p>
-                              </div>
-                            )}
-
-                            {msg.isDeleted ? (
-                              <p className="text-xs italic opacity-75">
-                                This message was deleted
-                              </p>
-                            ) : (
-                              <>
-                                {/* WhatsApp / Messenger Style Large Photo Gallery */}
-                                {imageAtts.length > 0 && (
-                                  <div
-                                    className={`${msg.content || fileAtts.length > 0 ? "mb-2" : ""} ${
-                                      imageAtts.length > 1
-                                        ? "grid grid-cols-2 gap-1.5 w-[min(72vw,320px)]"
-                                        : "w-[min(72vw,300px)]"
-                                    }`}
-                                  >
-                                    {imageAtts.map((att, aIdx) => {
-                                      const proxyUrl = buildAssetProxyUrl(att.publicId, att.url, {
-                                        resourceType: att.resourceType,
-                                        filename: att.originalFilename || att.url,
-                                      });
-                                      const previewGalleryItems: PreviewableFile[] = imageAtts.map((ia) => ({
-                                        title: ia.originalFilename || "Photo",
-                                        url: buildAssetProxyUrl(ia.publicId, ia.url, {
-                                          resourceType: ia.resourceType,
-                                          filename: ia.originalFilename || ia.url,
-                                        }),
-                                        fallbackUrl: ia.url,
-                                        originalFilename: ia.originalFilename,
-                                        resourceType: ia.resourceType,
-                                      }));
-                                      return (
-                                        <button
-                                          key={`${att.publicId}-${aIdx}`}
-                                          type="button"
-                                          onClick={(ev) => {
-                                            ev.stopPropagation();
-                                            setPreviewGallery(previewGalleryItems);
-                                            setPreviewFile(previewGalleryItems[aIdx]);
-                                          }}
-                                          className="group/img relative block w-full overflow-hidden rounded-xl bg-black/15 focus:outline-none"
-                                        >
-                                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                                          <img
-                                            src={proxyUrl}
-                                            alt={att.originalFilename || "Photo attachment"}
-                                            className={`w-full object-cover transition-transform duration-200 group-hover/img:scale-[1.03] ${
-                                              imageAtts.length > 1
-                                                ? "h-32 sm:h-36"
-                                                : "max-h-[320px] min-h-[140px]"
-                                            }`}
-                                          />
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-
-                                {/* Non-image Document Cards */}
-                                {fileAtts.length > 0 && (
-                                  <div className="mb-2 space-y-1.5">
-                                    {fileAtts.map((att, aIdx) => {
-                                      const proxyUrl = buildAssetProxyUrl(att.publicId, att.url, {
-                                        resourceType: att.resourceType,
-                                        filename: att.originalFilename || att.url,
-                                      });
-                                      return (
-                                        <button
-                                          key={`${att.publicId}-${aIdx}`}
-                                          type="button"
-                                          onClick={(ev) => {
-                                            ev.stopPropagation();
-                                            setPreviewGallery(undefined);
-                                            setPreviewFile({
-                                              title: att.originalFilename || "Attachment",
-                                              url: proxyUrl,
-                                              fallbackUrl: att.url,
-                                              originalFilename: att.originalFilename,
-                                              resourceType: att.resourceType,
-                                            });
-                                          }}
-                                          className={`flex w-full items-center gap-2.5 rounded-xl p-2.5 text-left text-xs transition ${
-                                            isMine
-                                              ? "bg-black/15 text-on-primary hover:bg-black/25"
-                                              : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                                          }`}
-                                        >
-                                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/15">
-                                            <FileText className="h-4 w-4" />
-                                          </div>
-                                          <span className="truncate font-medium">
-                                            {att.originalFilename || "Open file"}
-                                          </span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-
-                                {msg.content && (
-                                  <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                                    {msg.content}
-                                  </p>
-                                )}
-
-                                {/* Rich Interactive Meet Join Card when link is shared */}
-                                {msgMeetCode && (
-                                  <div
-                                    onClick={(ev) => ev.stopPropagation()}
-                                    className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-outline-variant/40 bg-surface-container-high/90 px-3 py-2 text-xs text-on-surface"
-                                  >
-                                    <div className="flex min-w-0 items-center gap-2">
-                                      <Video className="h-4 w-4 shrink-0 text-stitch-primary" />
-                                      <span className="truncate font-mono text-[11px]">
-                                        {msgMeetCode}
-                                      </span>
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => void joinCallRoomById(msgMeetCode)}
-                                      className="shrink-0 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                                    >
-                                      Join Meet
-                                    </button>
-                                  </div>
-                                )}
-                              </>
-                            )}
-
-                            {/* Timestamp & Read Receipt Overlay for photo-only vs standard bubble */}
+                        <div className="space-y-2.5">
+                          {mediaDrawerBuckets.voice.map((item, idx) => (
                             <div
-                              className={
-                                isPhotoOnly
-                                  ? "absolute bottom-2.5 right-2.5 flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] text-white backdrop-blur-sm"
-                                  : `mt-1 flex items-center justify-end gap-1.5 text-[10px] ${
-                                      isMine ? "text-on-primary/75" : "text-on-surface-variant"
-                                    }`
-                              }
+                              key={`${item.msg.id}-${idx}`}
+                              className="rounded-2xl border border-outline-variant/40 bg-surface-container p-2.5"
                             >
-                              {msg.editedAt && !msg.isDeleted && <span>edited</span>}
-                              <span suppressHydrationWarning>{formatMessageTime(msg.createdAt)}</span>
-                              {isMine && !msg.isDeleted && (
-                                readCountByOthers >= otherParticipantsCount ? (
-                                  <CheckCheck className="h-3.5 w-3.5" />
-                                ) : readCountByOthers > 0 ? (
-                                  <CheckCheck className="h-3.5 w-3.5 opacity-75" />
-                                ) : (
-                                  <Check className="h-3.5 w-3.5 opacity-75" />
-                                )
-                              )}
+                              <div className="mb-1.5 flex items-center justify-between text-[11px] text-on-surface-variant">
+                                <span className="font-semibold text-on-surface">
+                                  {item.msg.senderName}
+                                </span>
+                                <span suppressHydrationWarning>
+                                  {formatDayLabel(item.msg.createdAt)}
+                                </span>
+                              </div>
+                              <VoiceNotePlayer
+                                src={item.proxyUrl}
+                                isMine={false}
+                                filename={item.att.originalFilename}
+                              />
                             </div>
-
-                            {/* Hover / Tap Actions Menu */}
-                            {!msg.isDeleted && (
-                              <div
-                                onClick={(ev) => ev.stopPropagation()}
-                                className={`absolute top-1/2 z-10 -translate-y-1/2 items-center gap-0.5 rounded-xl border border-outline-variant/60 bg-surface-container-high p-0.5 text-on-surface shadow-md ${
-                                  menuVisible ? "flex" : "hidden group-hover:flex"
-                                } ${
-                                  isMine ? "-left-2 -translate-x-full" : "-right-2 translate-x-full"
-                                }`}
+                          ))}
+                        </div>
+                      )
+                    ) : mediaDrawerBuckets.files.length === 0 ? (
+                      <p className="py-10 text-center text-xs text-on-surface-variant">
+                        No shared files yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {mediaDrawerBuckets.files.map((item, idx) => (
+                          <button
+                            key={`${item.msg.id}-${idx}`}
+                            type="button"
+                            onClick={() =>
+                              handleOpenPreview({
+                                title: item.att.originalFilename || "Attachment",
+                                url: item.proxyUrl,
+                                fallbackUrl: item.att.url,
+                                originalFilename: item.att.originalFilename,
+                                resourceType: item.att.resourceType,
+                              })
+                            }
+                            className="flex w-full items-center gap-2.5 rounded-2xl border border-outline-variant/40 bg-surface-container p-2.5 text-left text-xs hover:bg-surface-container-high"
+                          >
+                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary-container/60 text-on-primary-container">
+                              <FileText className="h-4 w-4" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-semibold text-on-surface">
+                                {item.att.originalFilename || "Document"}
+                              </p>
+                              <p
+                                suppressHydrationWarning
+                                className="text-[10px] text-on-surface-variant"
                               >
+                                {item.msg.senderName} ·{" "}
+                                {formatDayLabel(item.msg.createdAt)}
+                              </p>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </aside>
+              )}
+
+              {/* Pinned Messages Slide-Over Drawer */}
+              {pinnedDrawerOpen && (
+                <aside className="absolute inset-y-0 right-0 z-30 flex w-[min(92vw,340px)] flex-col border-l border-outline-variant/60 bg-surface-container-low shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-outline-variant/40 px-4 py-3">
+                    <div className="flex items-center gap-2">
+                      <Pin className="h-4 w-4 text-stitch-primary" />
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-on-surface">
+                        Pinned Messages ({pinnedMessages.length})
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPinnedDrawerOpen(false)}
+                      className="rounded-lg p-1 text-on-surface-variant hover:bg-surface-container-high"
+                      aria-label="Close pinned messages drawer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-3">
+                    {pinnedMessages.length === 0 ? (
+                      <p className="py-10 text-center text-xs text-on-surface-variant">
+                        No pinned messages in this conversation.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {pinnedMessages.map((pm) => {
+                          const previewText =
+                            pm.content ||
+                            pm.attachments[0]?.originalFilename ||
+                            "Attachment";
+                          return (
+                            <div
+                              key={pm.id}
+                              className="rounded-2xl border border-outline-variant/40 bg-surface-container p-3 text-xs"
+                            >
+                              <div className="mb-1 flex items-center justify-between gap-2">
+                                <span className="truncate font-semibold text-stitch-primary">
+                                  {pm.senderName}
+                                </span>
+                                <span
+                                  suppressHydrationWarning
+                                  className="shrink-0 text-[10px] text-on-surface-variant"
+                                >
+                                  {formatDayLabel(pm.createdAt)} ·{" "}
+                                  {formatMessageTime(pm.createdAt)}
+                                </span>
+                              </div>
+                              <p className="line-clamp-3 whitespace-pre-wrap break-words text-on-surface">
+                                {previewText}
+                              </p>
+                              <div className="mt-2.5 flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setReplyTarget(msg);
-                                    setActiveBubbleMenuId(null);
+                                    scrollToMessageId(pm.id);
+                                    if (typeof window !== "undefined" && window.innerWidth < 768) {
+                                      setPinnedDrawerOpen(false);
+                                    }
                                   }}
-                                  className="rounded-lg p-1.5 hover:bg-surface-container-highest"
-                                  title="Reply"
+                                  className="rounded-xl bg-stitch-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary transition hover:opacity-90"
                                 >
-                                  <Reply className="h-3.5 w-3.5" />
+                                  Jump
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setOpenReactionMsgId((cur) =>
-                                      cur === msg.id ? null : msg.id
-                                    )
-                                  }
-                                  className="rounded-lg p-1.5 hover:bg-surface-container-highest"
-                                  title="React"
-                                >
-                                  <SmilePlus className="h-3.5 w-3.5" />
-                                </button>
-                                {isMine && msg.type !== "call" && msg.content && (
+                                {canPinMessages && (
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setEditingMessage(msg);
-                                      setDraft(msg.content);
-                                      setReplyTarget(null);
-                                      setActiveBubbleMenuId(null);
-                                    }}
-                                    className="rounded-lg p-1.5 hover:bg-surface-container-highest"
-                                    title="Edit"
+                                    onClick={() => void handleTogglePinMessage(pm)}
+                                    className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container-high px-2.5 py-1 text-[11px] font-medium text-on-surface hover:bg-surface-container-highest"
                                   >
-                                    <Edit3 className="h-3.5 w-3.5" />
+                                    <PinOff className="h-3 w-3" />
+                                    <span>Unpin</span>
                                   </button>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDeleteDialogMsg(msg);
-                                    setActiveBubbleMenuId(null);
-                                  }}
-                                  className="rounded-lg p-1.5 text-error hover:bg-surface-container-highest"
-                                  title="Delete message (Me / Everyone)"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
                               </div>
-                            )}
-                          </div>
-
-                          {/* Reaction Picker Popup */}
-                          {openReactionMsgId === msg.id && (
-                            <div className="mt-1 flex items-center gap-1 rounded-full border border-outline-variant/60 bg-surface-container-high px-2.5 py-1 shadow-lg">
-                              {QUICK_REACTIONS.map((emoji) => (
-                                <button
-                                  key={emoji}
-                                  type="button"
-                                  onClick={() => void handleToggleReaction(msg.id, emoji)}
-                                  className="rounded-full p-1 text-base transition hover:scale-125"
-                                >
-                                  {emoji}
-                                </button>
-                              ))}
                             </div>
-                          )}
-
-                          {/* Existing Reactions Bar */}
-                          {msg.reactions.length > 0 && !msg.isDeleted && (
-                            <div className="mt-1 flex flex-wrap gap-1">
-                              {msg.reactions.map((r) => {
-                                const reactedByMe = r.userIds.includes(currentUser.id);
-                                return (
-                                  <button
-                                    key={r.emoji}
-                                    type="button"
-                                    onClick={() => void handleToggleReaction(msg.id, r.emoji)}
-                                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition ${
-                                      reactedByMe
-                                        ? "border-stitch-primary bg-primary-container/60 text-on-primary-container"
-                                        : "border-outline-variant/50 bg-surface-container text-on-surface"
-                                    }`}
-                                  >
-                                    <span>{r.emoji}</span>
-                                    <span>{r.userIds.length}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </React.Fragment>
-                  );
-                })
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </aside>
               )}
-              <div ref={threadEndRef} />
             </div>
 
             {actionError && (
@@ -2222,7 +4078,7 @@ function MessengerWorkspaceInner({
                 <button
                   type="button"
                   onClick={() => setActionError(null)}
-                  className="rounded p-0.5 hover:bg-black/10"
+                  className="rounded p-0.5 hover:bg-surface-container-highest"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -2260,20 +4116,38 @@ function MessengerWorkspaceInner({
             {/* Attachment Upload Tray */}
             {showAttachmentBox && (
               <div className="border-t border-outline-variant/40 bg-surface-container-low px-4 py-3">
-                <div className="mb-2 flex items-center justify-between">
+                <div className="mb-2 flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-on-surface">
-                    Attach photos or documents (or paste screenshot with Ctrl+V)
+                    Attach photos, videos or documents (or paste screenshot with Ctrl+V)
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowAttachmentBox(false);
-                      setAttachments([]);
-                    }}
-                    className="text-xs text-on-surface-variant hover:text-on-surface"
-                  >
-                    Hide
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {attachments.some((a) => isImageAsset(a) || isVideoAsset(a)) && (
+                      <button
+                        type="button"
+                        onClick={() => setViewOnceDraft((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                          viewOnceDraft
+                            ? "border-stitch-primary bg-primary-container text-on-primary-container"
+                            : "border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
+                        }`}
+                        title="Recipient can open this photo or video only once"
+                      >
+                        <span>1-Time View</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        attachments.forEach((a) => discardUploadFromCloudinary(a));
+                        setShowAttachmentBox(false);
+                        setAttachments([]);
+                        setViewOnceDraft(false);
+                      }}
+                      className="text-xs text-on-surface-variant hover:text-on-surface"
+                    >
+                      Hide
+                    </button>
+                  </div>
                 </div>
                 <AttachmentUpload
                   attachments={attachments}
@@ -2284,32 +4158,48 @@ function MessengerWorkspaceInner({
               </div>
             )}
 
-            {/* Pasted / Queued Photos Strip */}
+            {/* Pasted / Queued Photos & Videos Strip */}
             {!showAttachmentBox && attachments.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-outline-variant/40 bg-surface-container-low px-4 py-2">
-                {attachments.map((att, idx) => (
-                  <div
-                    key={`${att.publicId}-${idx}`}
-                    className="relative flex items-center gap-2 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs"
-                  >
-                    <span className="max-w-[140px] truncate font-medium">
-                      {att.originalFilename || "Photo"}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAttachments((prev) => prev.filter((_, i) => i !== idx))
-                      }
-                      className="rounded-full p-0.5 text-on-surface-variant hover:bg-surface-container-highest"
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-outline-variant/40 bg-surface-container-low px-4 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {attachments.map((att, idx) => (
+                    <div
+                      key={`${att.publicId}-${idx}`}
+                      className="relative flex items-center gap-2 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs"
                     >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                ))}
+                      <span className="max-w-[140px] truncate font-medium">
+                        {att.originalFilename || "Media"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveStagedAttachment(idx)}
+                        className="rounded-full p-0.5 text-on-surface-variant hover:bg-surface-container-highest"
+                        aria-label="Remove attachment"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                {attachments.some((a) => isImageAsset(a) || isVideoAsset(a)) && (
+                  <button
+                    type="button"
+                    onClick={() => setViewOnceDraft((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      viewOnceDraft
+                        ? "border-stitch-primary bg-primary-container text-on-primary-container"
+                        : "border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
+                    }`}
+                    title="Recipient can open this photo or video only once"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>1-Time View {viewOnceDraft ? "ON" : "OFF"}</span>
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Composer or Blocked/Request Gate */}
+            {/* Composer or Blocked/Request/Group-Permission Gate */}
             {isBlocked ? (
               <div className="flex items-center justify-between gap-3 border-t border-outline-variant/40 bg-surface-container-low px-4 py-3 text-xs text-on-surface-variant">
                 <span>
@@ -2335,7 +4225,44 @@ function MessengerWorkspaceInner({
               </div>
             ) : isOutgoingLimitReached ? (
               <div className="border-t border-outline-variant/40 bg-surface-container-low px-4 py-3 text-center text-xs text-amber-500">
-                Request message sent. You can send more messages and call once {selectedConversation.name} accepts.
+                Request message sent. You can send more messages and call once{" "}
+                {selectedConversation.name} accepts.
+              </div>
+            ) : sendRestrictedByGroup ? (
+              <div className="flex items-center justify-center gap-2 border-t border-outline-variant/40 bg-surface-container-low px-4 py-3 text-xs font-medium text-on-surface-variant">
+                <Shield className="h-4 w-4 text-stitch-primary" />
+                <span>You don&apos;t have permission to send messages in this group</span>
+              </div>
+            ) : isRecordingVoice ? (
+              <div className="flex shrink-0 items-center justify-between gap-3 border-t border-outline-variant/40 bg-surface-container-low p-3">
+                <div className="flex items-center gap-2.5 text-xs">
+                  <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-error" />
+                  <span className="font-semibold text-on-surface">
+                    Recording voice note…
+                  </span>
+                  <span className="font-mono font-bold text-error tabular-nums">
+                    {formatCompactDuration(voiceRecordingSeconds)}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCancelVoiceRecording}
+                    className="inline-flex items-center gap-1 rounded-2xl border border-outline-variant/60 bg-surface-container px-3 py-2 text-xs font-semibold text-on-surface hover:bg-surface-container-highest"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-error" />
+                    <span>Cancel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSendVoiceRecording}
+                    className="inline-flex items-center gap-1.5 rounded-2xl bg-stitch-primary px-4 py-2 text-xs font-semibold text-on-primary hover:opacity-90"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>Send Voice Note</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <form
@@ -2343,22 +4270,47 @@ function MessengerWorkspaceInner({
                 className="flex shrink-0 items-end gap-2 border-t border-outline-variant/40 bg-surface-container-low p-3"
               >
                 {!editingMessage && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAttachmentBox((v) => !v)}
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border transition ${
-                      showAttachmentBox || attachments.length > 0
-                        ? "border-stitch-primary bg-primary-container/50 text-stitch-primary"
-                        : "border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
-                    }`}
-                    title="Attach photos or files"
-                  >
-                    {pastingImage ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Paperclip className="h-4 w-4" />
-                    )}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowAttachmentBox((v) => !v)}
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border transition ${
+                        showAttachmentBox || attachments.length > 0
+                          ? "border-stitch-primary bg-primary-container/50 text-stitch-primary"
+                          : "border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
+                      }`}
+                      title="Attach files & documents"
+                    >
+                      {pastingImage ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Paperclip className="h-4 w-4" />
+                      )}
+                    </button>
+
+                    <input
+                      ref={quickMediaInputRef}
+                      type="file"
+                      accept="image/*,video/*"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => void handleQuickMediaSelect(e)}
+                    />
+                    <button
+                      type="button"
+                      disabled={sending || uploadingQuickMedia}
+                      onClick={() => quickMediaInputRef.current?.click()}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-outline-variant/60 bg-surface-container text-on-surface-variant transition hover:text-on-surface disabled:opacity-40"
+                      title="Send photo or video"
+                      aria-label="Send photo or video"
+                    >
+                      {uploadingQuickMedia ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <ImageIcon className="h-4 w-4" />
+                      )}
+                    </button>
+                  </>
                 )}
 
                 <textarea
@@ -2387,18 +4339,41 @@ function MessengerWorkspaceInner({
                   className="max-h-32 min-h-[40px] flex-1 resize-none rounded-2xl border border-outline-variant/60 bg-surface-container px-3.5 py-2.5 text-sm text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
                 />
 
-                <button
-                  type="submit"
-                  disabled={sending || pastingImage || (!draft.trim() && attachments.length === 0)}
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-stitch-primary text-on-primary transition hover:opacity-90 disabled:opacity-40"
-                  aria-label={editingMessage ? "Save message edit" : "Send message"}
-                >
-                  {sending ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Send className="h-4 w-4" />
-                  )}
-                </button>
+                {!editingMessage && !draft.trim() && attachments.length === 0 ? (
+                  <button
+                    type="button"
+                    disabled={sending || uploadingVoiceNote || uploadingQuickMedia}
+                    onClick={() => void handleStartVoiceRecording()}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high disabled:opacity-40"
+                    title="Record Voice Note"
+                    aria-label="Record Voice Note"
+                  >
+                    {uploadingVoiceNote ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Mic className="h-4 w-4" />
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={
+                      sending ||
+                      pastingImage ||
+                      uploadingVoiceNote ||
+                      uploadingQuickMedia ||
+                      (!draft.trim() && attachments.length === 0)
+                    }
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-stitch-primary text-on-primary transition hover:opacity-90 disabled:opacity-40"
+                    aria-label={editingMessage ? "Save message edit" : "Send message"}
+                  >
+                    {sending ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Send className="h-4 w-4" />
+                    )}
+                  </button>
+                )}
               </form>
             )}
           </>
@@ -2443,6 +4418,10 @@ function MessengerWorkspaceInner({
               <div className="flex justify-center py-8 text-on-surface-variant">
                 <Loader2 className="h-5 w-5 animate-spin" />
               </div>
+            ) : userSearch.trim().length < 2 ? (
+              <p className="py-6 text-center text-xs text-on-surface-variant">
+                Type at least 2 characters (name or email) to find people.
+              </p>
             ) : userDirectory.length === 0 ? (
               <p className="py-6 text-center text-xs text-on-surface-variant">
                 No users matched your search.
@@ -2551,40 +4530,54 @@ function MessengerWorkspaceInner({
               className="mb-2 w-full rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-1.5 text-xs text-on-surface"
             />
             <div className="max-h-52 space-y-1 overflow-y-auto">
-              {userDirectory
-                .filter((u) => u.connectionStatus !== "blocked")
-                .map((u) => {
-                  const checked = selectedMemberIds.includes(u.id);
-                  return (
-                    <button
-                      key={u.id}
-                      type="button"
-                      onClick={() =>
-                        setSelectedMemberIds((prev) =>
-                          checked ? prev.filter((id) => id !== u.id) : [...prev, u.id]
-                        )
-                      }
-                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition ${
-                        checked
-                          ? "bg-primary-container/60 text-on-surface"
-                          : "bg-surface-container text-on-surface hover:bg-surface-container-highest"
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <CommAvatar
-                          name={u.name}
-                          userId={u.id}
-                          avatarUrl={u.avatarUrl}
-                          size="xs"
-                        />
-                        <span className="truncate font-medium">
-                          {u.name} ({u.email})
-                        </span>
-                      </div>
-                      {checked && <Check className="h-4 w-4 shrink-0 text-stitch-primary" />}
-                    </button>
-                  );
-                })}
+              {userSearch.trim().length < 2 ? (
+                <p className="py-4 text-center text-xs text-on-surface-variant">
+                  Type at least 2 characters to search people to add.
+                </p>
+              ) : loadingUsers ? (
+                <div className="flex justify-center py-4 text-on-surface-variant">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                </div>
+              ) : userDirectory.filter((u) => u.connectionStatus !== "blocked").length === 0 ? (
+                <p className="py-4 text-center text-xs text-on-surface-variant">
+                  No matching people found.
+                </p>
+              ) : (
+                userDirectory
+                  .filter((u) => u.connectionStatus !== "blocked")
+                  .map((u) => {
+                    const checked = selectedMemberIds.includes(u.id);
+                    return (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onClick={() =>
+                          setSelectedMemberIds((prev) =>
+                            checked ? prev.filter((id) => id !== u.id) : [...prev, u.id]
+                          )
+                        }
+                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition ${
+                          checked
+                            ? "bg-primary-container/60 text-on-surface"
+                            : "bg-surface-container text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <CommAvatar
+                            name={u.name}
+                            userId={u.id}
+                            avatarUrl={u.avatarUrl}
+                            size="xs"
+                          />
+                          <span className="truncate font-medium">
+                            {u.name} ({u.email})
+                          </span>
+                        </div>
+                        {checked && <Check className="h-4 w-4 shrink-0 text-stitch-primary" />}
+                      </button>
+                    );
+                  })
+              )}
             </div>
           </div>
 
@@ -2607,20 +4600,30 @@ function MessengerWorkspaceInner({
         </form>
       </dialog>
 
-      {/* DIALOG 3: GROUP INFO & MANAGE MEMBERS */}
+      {/* DIALOG 3: GROUP INFO, PERMISSIONS & MEMBER ROLES */}
       <dialog
         ref={groupInfoDialogRef}
-        aria-label="Group Information"
+        aria-label="Group Information & Permissions"
         onCancel={(e) => {
           e.preventDefault();
           setGroupInfoOpen(false);
         }}
-        className="m-auto w-[min(92vw,460px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
+        className="m-auto w-[min(94vw,500px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
       >
         {selectedConversation && (
-          <div className="space-y-4 p-5">
+          <div className="max-h-[86dvh] space-y-4 overflow-y-auto p-5">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-on-surface">Group Settings</h3>
+              <div className="flex items-center gap-2">
+                <h3 className="text-base font-bold text-on-surface">
+                  Group Info & Permissions
+                </h3>
+                {selectedConversation.isWorkspaceChannel && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-primary-container px-2 py-0.5 text-[10px] font-bold text-on-primary-container">
+                    <Building2 className="h-3 w-3" />
+                    <span>Team Channel</span>
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setGroupInfoOpen(false)}
@@ -2631,34 +4634,210 @@ function MessengerWorkspaceInner({
               </button>
             </div>
 
-            {isGroupAdmin && (
-              <div className="flex items-center gap-2">
+            {canEditGroupInfo && (
+              <div className="space-y-2 rounded-2xl border border-outline-variant/50 bg-surface-container p-3">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={editGroupName}
+                    onChange={(e) => setEditGroupName(e.target.value)}
+                    placeholder="Group name"
+                    className="flex-1 rounded-xl border border-outline-variant/60 bg-surface-container-low px-3 py-2 text-sm text-on-surface focus:border-stitch-primary focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingGroup || !editGroupName.trim()}
+                    onClick={() =>
+                      void handleGroupUpdate({
+                        name: editGroupName.trim(),
+                        description: editGroupDesc.trim(),
+                      })
+                    }
+                    className="rounded-xl bg-stitch-primary px-3 py-2 text-xs font-semibold text-on-primary disabled:opacity-50"
+                  >
+                    Save
+                  </button>
+                </div>
                 <input
                   type="text"
-                  value={editGroupName}
-                  onChange={(e) => setEditGroupName(e.target.value)}
-                  className="flex-1 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2 text-sm text-on-surface"
+                  value={editGroupDesc}
+                  onChange={(e) => setEditGroupDesc(e.target.value)}
+                  placeholder="Group description (optional)"
+                  className="w-full rounded-xl border border-outline-variant/60 bg-surface-container-low px-3 py-1.5 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
                 />
-                <button
-                  type="button"
-                  disabled={savingGroup || !editGroupName.trim()}
-                  onClick={() => void handleGroupUpdate({ name: editGroupName.trim() })}
-                  className="rounded-xl bg-stitch-primary px-3 py-2 text-xs font-semibold text-on-primary disabled:opacity-50"
-                >
-                  Rename
-                </button>
               </div>
             )}
+
+            {/* Group Permissions Section */}
+            <div className="space-y-2.5 rounded-2xl border border-outline-variant/50 bg-surface-container p-3.5">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-bold uppercase tracking-wider text-on-surface-variant">
+                  Group Permissions
+                </p>
+                {!isGroupAdmin && (
+                  <span className="text-[10px] text-on-surface-variant">
+                    Managed by admins
+                  </span>
+                )}
+              </div>
+
+              {(
+                [
+                  { key: "sendMessages", label: "Send messages" },
+                  { key: "editGroupInfo", label: "Edit group info" },
+                  { key: "addMembers", label: "Add members" },
+                  { key: "startCalls", label: "Start calls" },
+                  { key: "pinMessages", label: "Pin messages" },
+                ] as Array<{ key: GroupPermissionKey; label: string }>
+              ).map((perm) => {
+                const currentVal = groupPerms[perm.key];
+                const allowKey = PERMISSION_ALLOWLIST_MAP[perm.key];
+                const allowedIds = groupPerms[allowKey] || [];
+                const nonAdminMembers = selectedConversation.participants.filter(
+                  (p) => p.role !== "admin"
+                );
+                const selectedNonAdminCount = nonAdminMembers.filter((m) =>
+                  allowedIds.includes(m.userId)
+                ).length;
+                const memberFilter = (permMemberSearch[perm.key] || "").trim().toLowerCase();
+                const visibleNonAdmins = memberFilter
+                  ? nonAdminMembers.filter(
+                      (m) =>
+                        m.name.toLowerCase().includes(memberFilter) ||
+                        m.email.toLowerCase().includes(memberFilter)
+                    )
+                  : nonAdminMembers;
+
+                const scopeLabel =
+                  currentVal === "admins_only"
+                    ? "Admins Only"
+                    : currentVal === "selected_members"
+                      ? "Specific Members"
+                      : "Everyone";
+
+                return (
+                  <div key={perm.key} className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-on-surface">{perm.label}</span>
+                      {isGroupAdmin ? (
+                        <select
+                          disabled={savingGroup}
+                          value={currentVal}
+                          onChange={(e) =>
+                            void handleGroupUpdate({
+                              groupPermissions: {
+                                [perm.key]: e.target.value as GroupPermissionScope,
+                              },
+                            })
+                          }
+                          aria-label={perm.label}
+                          className="rounded-xl border border-outline-variant/60 bg-surface-container-low px-2.5 py-1 text-xs font-medium text-on-surface"
+                        >
+                          <option value="everyone">Everyone</option>
+                          <option value="admins_only">Admins Only</option>
+                          <option value="selected_members">Specific Members</option>
+                        </select>
+                      ) : (
+                        <span className="rounded-full bg-surface-container-high px-2.5 py-0.5 text-[11px] font-medium text-on-surface-variant">
+                          {scopeLabel}
+                        </span>
+                      )}
+                    </div>
+
+                    {currentVal === "selected_members" && (
+                      <div className="rounded-xl border border-outline-variant/50 bg-surface-container-low p-2.5 text-xs">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-on-surface-variant">
+                            Allowed Members
+                          </span>
+                          <span className="rounded-full bg-primary-container/70 px-2 py-0.5 text-[10px] font-bold text-on-primary-container">
+                            {selectedNonAdminCount} selected + Admins
+                          </span>
+                        </div>
+
+                        {nonAdminMembers.length > 0 && (
+                          <div className="relative mb-2">
+                            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-on-surface-variant" />
+                            <input
+                              type="search"
+                              value={permMemberSearch[perm.key] || ""}
+                              onChange={(e) =>
+                                setPermMemberSearch((prev) => ({
+                                  ...prev,
+                                  [perm.key]: e.target.value,
+                                }))
+                              }
+                              placeholder="Filter members..."
+                              className="w-full rounded-lg border border-outline-variant/60 bg-surface-container py-1 pl-7 pr-2 text-[11px] text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+                            />
+                          </div>
+                        )}
+
+                        {nonAdminMembers.length === 0 ? (
+                          <p className="py-1 text-[11px] text-on-surface-variant">
+                            All members are admins (admins always retain access).
+                          </p>
+                        ) : visibleNonAdmins.length === 0 ? (
+                          <p className="py-1 text-[11px] text-on-surface-variant">
+                            No members match your filter.
+                          </p>
+                        ) : (
+                          <div className="max-h-36 space-y-1 overflow-y-auto">
+                            {visibleNonAdmins.map((m) => {
+                              const isAllowed = allowedIds.includes(m.userId);
+                              return (
+                                <label
+                                  key={m.userId}
+                                  className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 transition ${
+                                    isAllowed
+                                      ? "bg-primary-container/40 text-on-surface"
+                                      : "bg-surface-container text-on-surface hover:bg-surface-container-highest"
+                                  } ${!isGroupAdmin ? "cursor-default opacity-80" : ""}`}
+                                >
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <CommAvatar
+                                      name={m.name}
+                                      userId={m.userId}
+                                      avatarUrl={m.avatarUrl}
+                                      size="xs"
+                                    />
+                                    <div className="min-w-0">
+                                      <p className="truncate text-[11px] font-semibold">
+                                        {m.name}
+                                      </p>
+                                      <p className="truncate text-[10px] text-on-surface-variant">
+                                        {m.email}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    disabled={!isGroupAdmin || savingGroup}
+                                    checked={isAllowed}
+                                    onChange={() => togglePermissionMember(perm.key, m.userId)}
+                                    className="h-3.5 w-3.5 shrink-0 accent-stitch-primary"
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
 
             <div>
               <p className="mb-2 text-xs font-semibold text-on-surface-variant">
                 Members ({selectedConversation.participants.length})
               </p>
-              <div className="max-h-44 space-y-1.5 overflow-y-auto">
+              <div className="max-h-48 space-y-1.5 overflow-y-auto">
                 {selectedConversation.participants.map((p) => (
                   <div
                     key={p.userId}
-                    className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2 text-xs"
+                    className="flex items-center justify-between gap-2 rounded-xl bg-surface-container px-3 py-2 text-xs"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <CommAvatar
@@ -2673,52 +4852,118 @@ function MessengerWorkspaceInner({
                           {p.name} {p.userId === currentUser.id ? "(You)" : ""}
                         </p>
                         <p className="text-[11px] text-on-surface-variant">
-                          {p.role} · {isUserOnline(p.userId, p.online) ? "Online" : "Offline"}
+                          <span
+                            className={
+                              p.role === "admin"
+                                ? "font-semibold text-stitch-primary"
+                                : ""
+                            }
+                          >
+                            {p.role === "admin" ? "Admin" : "Member"}
+                          </span>{" "}
+                          · {isUserOnline(p.userId, p.online) ? "Online" : "Offline"}
                         </p>
                       </div>
                     </div>
+
                     {isGroupAdmin && p.userId !== currentUser.id && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleGroupUpdate({ removeMemberId: p.userId })
-                        }
-                        className="rounded-lg p-1.5 text-error hover:bg-surface-container-highest"
-                        title="Remove member"
-                      >
-                        <UserMinus className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={savingGroup}
+                          onClick={() =>
+                            void handleGroupUpdate({
+                              updateMemberRole: {
+                                userId: p.userId,
+                                role: p.role === "admin" ? "member" : "admin",
+                              },
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-outline-variant/60 bg-surface-container-low px-2 py-1 text-[10px] font-semibold text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+                          title={
+                            p.role === "admin" ? "Demote to Member" : "Make Admin"
+                          }
+                        >
+                          <ShieldCheck className="h-3 w-3 text-stitch-primary" />
+                          <span>
+                            {p.role === "admin" ? "Demote" : "Make Admin"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingGroup}
+                          onClick={() =>
+                            void handleGroupUpdate({ removeMemberId: p.userId })
+                          }
+                          className="rounded-lg p-1.5 text-error hover:bg-surface-container-highest disabled:opacity-50"
+                          title="Remove member"
+                        >
+                          <UserMinus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}
               </div>
             </div>
 
-            {isGroupAdmin && (
+            {canAddGroupMembers && (
               <div>
                 <p className="mb-1.5 text-xs font-semibold text-on-surface-variant">
                   Add Member
                 </p>
+                <div className="relative mb-2">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
+                  <input
+                    type="search"
+                    value={addMemberSearch}
+                    onChange={(e) => setAddMemberSearch(e.target.value)}
+                    placeholder="Search by name or email to add member..."
+                    className="w-full rounded-xl border border-outline-variant/60 bg-surface-container py-1.5 pl-8 pr-3 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+                  />
+                </div>
                 <div className="max-h-32 space-y-1 overflow-y-auto">
-                  {userDirectory
-                    .filter(
+                  {addMemberSearch.trim().length < 2 ? (
+                    <p className="py-3 text-center text-[11px] text-on-surface-variant">
+                      Type at least 2 characters to search users to add.
+                    </p>
+                  ) : loadingUsers ? (
+                    <div className="flex justify-center py-3 text-on-surface-variant">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    </div>
+                  ) : userDirectory.filter(
                       (u) =>
                         u.connectionStatus !== "blocked" &&
                         !selectedConversation.participants.some((p) => p.userId === u.id)
-                    )
-                    .map((u) => (
-                      <button
-                        key={u.id}
-                        type="button"
-                        onClick={() =>
-                          void handleGroupUpdate({ addMemberIds: [u.id] })
-                        }
-                        className="flex w-full items-center justify-between rounded-xl bg-surface-container px-3 py-1.5 text-xs hover:bg-surface-container-highest"
-                      >
-                        <span className="truncate">{u.name}</span>
-                        <UserPlus className="h-3.5 w-3.5 text-stitch-primary" />
-                      </button>
-                    ))}
+                    ).length === 0 ? (
+                    <p className="py-3 text-center text-[11px] text-on-surface-variant">
+                      No matching users available to add.
+                    </p>
+                  ) : (
+                    userDirectory
+                      .filter(
+                        (u) =>
+                          u.connectionStatus !== "blocked" &&
+                          !selectedConversation.participants.some((p) => p.userId === u.id)
+                      )
+                      .map((u) => (
+                        <button
+                          key={u.id}
+                          type="button"
+                          disabled={savingGroup}
+                          onClick={() =>
+                            void handleGroupUpdate({ addMemberIds: [u.id] })
+                          }
+                          className="flex w-full items-center justify-between rounded-xl bg-surface-container px-3 py-1.5 text-xs hover:bg-surface-container-highest disabled:opacity-50"
+                        >
+                          <div className="min-w-0 text-left">
+                            <p className="truncate font-medium text-on-surface">{u.name}</p>
+                            <p className="truncate text-[10px] text-on-surface-variant">{u.email}</p>
+                          </div>
+                          <UserPlus className="h-3.5 w-3.5 shrink-0 text-stitch-primary" />
+                        </button>
+                      ))
+                  )}
                 </div>
               </div>
             )}
@@ -2733,7 +4978,7 @@ function MessengerWorkspaceInner({
                 Leave Group
               </button>
 
-              {isGroupAdmin && (
+              {isGroupAdmin && !selectedConversation.isWorkspaceChannel && (
                 <button
                   type="button"
                   disabled={savingGroup}
@@ -2746,6 +4991,154 @@ function MessengerWorkspaceInner({
             </div>
           </div>
         )}
+      </dialog>
+
+      {/* DIALOG 3B: CONTACT INFO (FOR DMs) */}
+      <dialog
+        ref={contactInfoDialogRef}
+        aria-label="Contact Information"
+        onCancel={(e) => {
+          e.preventDefault();
+          setContactInfoOpen(false);
+        }}
+        className="m-auto w-[min(92vw,420px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
+      >
+        {selectedConversation && directPeer && (
+          <div className="space-y-4 p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-on-surface">Contact Info</h3>
+              <button
+                type="button"
+                onClick={() => setContactInfoOpen(false)}
+                className="rounded-full p-1.5 text-on-surface-variant hover:bg-surface-container-highest"
+                aria-label="Close contact info"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col items-center rounded-2xl border border-outline-variant/40 bg-surface-container p-4 text-center">
+              <CommAvatar
+                name={directPeer.name}
+                userId={directPeer.userId}
+                avatarUrl={directPeer.avatarUrl}
+                online={directPeerOnline}
+                size="lg"
+              />
+              <h4 className="mt-3 text-base font-bold text-on-surface">
+                {directPeer.name}
+              </h4>
+              <p className="text-xs text-on-surface-variant">{directPeer.email}</p>
+              <span
+                className={`mt-2 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                  directPeerOnline
+                    ? "bg-emerald-500/15 text-emerald-500"
+                    : "bg-surface-container-high text-on-surface-variant"
+                }`}
+              >
+                {directPeerOnline ? "Online" : "Offline"}
+              </span>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setContactInfoOpen(false);
+                  setMediaDrawerOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-2xl border border-outline-variant/40 bg-surface-container px-4 py-2.5 font-medium text-on-surface hover:bg-surface-container-highest"
+              >
+                <span>Shared Media, Voice & Files</span>
+                <FolderOpen className="h-4 w-4 text-on-surface-variant" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setContactInfoOpen(false);
+                  setClearChatOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-2xl border border-outline-variant/40 bg-surface-container px-4 py-2.5 font-medium text-on-surface hover:bg-surface-container-highest"
+              >
+                <span>Clear Chat for Me</span>
+                <Eraser className="h-4 w-4 text-on-surface-variant" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setContactInfoOpen(false);
+                  void handleBlockOrUnblockPeer(
+                    directPeer.userId,
+                    !selectedConversation.isBlockedByMe
+                  );
+                }}
+                className={`flex w-full items-center justify-between rounded-2xl border px-4 py-2.5 font-semibold ${
+                  selectedConversation.isBlockedByMe
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500"
+                    : "border-error/40 bg-error-container/50 text-error"
+                }`}
+              >
+                <span>
+                  {selectedConversation.isBlockedByMe ? "Unblock User" : "Block User"}
+                </span>
+                {selectedConversation.isBlockedByMe ? (
+                  <ShieldOff className="h-4 w-4" />
+                ) : (
+                  <Ban className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+      </dialog>
+
+      {/* DIALOG 3C: CLEAR CHAT FOR ME CONFIRMATION */}
+      <dialog
+        ref={clearChatDialogRef}
+        aria-label="Clear Chat for Me"
+        onCancel={(e) => {
+          e.preventDefault();
+          setClearChatOpen(false);
+        }}
+        className="m-auto w-[min(90vw,390px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
+      >
+        <div className="space-y-4 p-5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-base font-bold text-on-surface">Clear chat for me?</h3>
+            <button
+              type="button"
+              onClick={() => setClearChatOpen(false)}
+              className="rounded-full p-1 text-on-surface-variant hover:bg-surface-container-highest"
+              aria-label="Close dialog"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <p className="text-xs text-on-surface-variant">
+            All messages in this conversation will be hidden for your account only. Other participants will keep their chat history untouched.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={clearingChat}
+              onClick={() => setClearChatOpen(false)}
+              className="rounded-xl border border-outline-variant/60 bg-surface-container px-4 py-2 text-xs font-semibold text-on-surface"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={clearingChat}
+              onClick={() => void handleClearChatForMe()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-error px-4 py-2 text-xs font-semibold text-on-error hover:opacity-90 disabled:opacity-50"
+            >
+              {clearingChat && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>Clear for Me</span>
+            </button>
+          </div>
+        </div>
       </dialog>
 
       {/* DIALOG 4: DELETE MESSAGE (FOR ME VS FOR EVERYONE) */}
@@ -2802,7 +5195,7 @@ function MessengerWorkspaceInner({
         )}
       </dialog>
 
-      {/* DIALOG 5: RINGTONE, SOUND & BLOCKED USERS SETTINGS */}
+      {/* DIALOG 5: RINGTONE (WITH CUSTOM UPLOAD), SOUND & BLOCKED USERS SETTINGS */}
       <dialog
         ref={settingsDialogRef}
         aria-label="Call Ringtone & Privacy Settings"
@@ -2810,9 +5203,9 @@ function MessengerWorkspaceInner({
           e.preventDefault();
           setSettingsModalOpen(false);
         }}
-        className="m-auto w-[min(92vw,460px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
+        className="m-auto w-[min(92vw,480px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
       >
-        <div className="space-y-4 p-5">
+        <div className="max-h-[86dvh] space-y-4 overflow-y-auto p-5">
           <div className="flex items-center justify-between">
             <h3 className="text-base font-bold text-on-surface">
               Ringtone & Privacy Settings
@@ -2827,10 +5220,92 @@ function MessengerWorkspaceInner({
           </div>
 
           <div>
-            <p className="mb-2 text-xs font-bold uppercase tracking-wider text-on-surface-variant">
-              Incoming Call Ringtone
-            </p>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <p className="text-xs font-bold uppercase tracking-wider text-on-surface-variant">
+                Incoming Call Ringtone
+              </p>
+              <input
+                ref={ringtoneFileInputRef}
+                type="file"
+                accept="audio/*,.mp3,.wav,.ogg,.m4a,.webm"
+                className="hidden"
+                onChange={(e) => void handleUploadCustomRingtone(e)}
+              />
+              <button
+                type="button"
+                disabled={uploadingRingtone}
+                onClick={() => ringtoneFileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-stitch-primary/50 bg-primary-container/50 px-2.5 py-1 text-[11px] font-semibold text-on-primary-container hover:opacity-90 disabled:opacity-50"
+              >
+                {uploadingRingtone ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Upload className="h-3 w-3" />
+                )}
+                <span>
+                  {uploadingRingtone
+                    ? "Uploading..."
+                    : "Upload Custom Ringtone (Max 3 MB)"}
+                </span>
+              </button>
+            </div>
+
+            {ringtoneNotice && (
+              <p className="mb-2 rounded-xl bg-surface-container px-3 py-1.5 text-[11px] font-medium text-on-surface">
+                {ringtoneNotice}
+              </p>
+            )}
+
             <div className="space-y-1.5">
+              {commSettings.customRingtoneUrl && (
+                <div
+                  className={`flex items-center justify-between gap-2 rounded-2xl border px-3 py-2 text-xs transition ${
+                    commSettings.ringtone === "custom"
+                      ? "border-stitch-primary bg-primary-container/50"
+                      : "border-outline-variant/40 bg-surface-container"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void updateCommSettings({ ringtone: "custom" })}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <p className="truncate font-semibold text-on-surface">
+                      Custom Tone: {commSettings.customRingtoneName || "Uploaded Audio"}
+                    </p>
+                    <p className="text-[11px] text-on-surface-variant">
+                      Your custom uploaded audio ringtone
+                    </p>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        commRingtone.previewRingtone("custom", commSettings.ringtoneVolume)
+                      }
+                      className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container-high px-2.5 py-1 text-[11px] font-semibold text-on-surface hover:bg-surface-container-highest"
+                    >
+                      <Play className="h-3 w-3" />
+                      <span>Preview</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={removingRingtone}
+                      onClick={() => void handleRemoveCustomRingtone()}
+                      className="inline-flex items-center gap-1 rounded-xl border border-error/40 bg-error-container/60 px-2 py-1 text-[11px] font-semibold text-on-error-container hover:opacity-90 disabled:opacity-50"
+                      title="Remove custom ringtone"
+                    >
+                      {removingRingtone ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {RINGTONE_PRESETS.map((preset) => {
                 const selected = commSettings.ringtone === preset.id;
                 return (
@@ -2845,7 +5320,9 @@ function MessengerWorkspaceInner({
                     <button
                       type="button"
                       onClick={() =>
-                        void updateCommSettings({ ringtone: preset.id as CommRingtonePreset })
+                        void updateCommSettings({
+                          ringtone: preset.id as CommRingtonePreset,
+                        })
                       }
                       className="min-w-0 flex-1 text-left"
                     >
@@ -2894,7 +5371,9 @@ function MessengerWorkspaceInner({
               />
             </div>
             <label className="flex items-center justify-between">
-              <span className="font-medium text-on-surface">Mute background message chime</span>
+              <span className="font-medium text-on-surface">
+                Mute background message chime
+              </span>
               <input
                 type="checkbox"
                 checked={commSettings.muteMessageChime}
@@ -2910,44 +5389,78 @@ function MessengerWorkspaceInner({
             <p className="mb-2 text-xs font-bold uppercase tracking-wider text-on-surface-variant">
               Blocked Users ({blockedUsers.length})
             </p>
+            <div className="relative mb-2">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
+              <input
+                type="search"
+                value={blockedSearchQuery}
+                onChange={(e) => setBlockedSearchQuery(e.target.value)}
+                placeholder="Search blocked users by name or email..."
+                className="w-full rounded-xl border border-outline-variant/60 bg-surface-container py-1.5 pl-8 pr-3 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+              />
+            </div>
             {blockedUsers.length === 0 ? (
               <p className="rounded-2xl border border-outline-variant/40 bg-surface-container px-3 py-2.5 text-xs text-on-surface-variant">
                 No blocked users.
               </p>
-            ) : (
-              <div className="max-h-36 space-y-1.5 overflow-y-auto">
-                {blockedUsers.map((bu) => (
-                  <div
-                    key={bu.id}
-                    className="flex items-center justify-between rounded-2xl bg-surface-container px-3 py-2 text-xs"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <CommAvatar
-                        name={bu.name}
-                        userId={bu.id}
-                        avatarUrl={bu.avatarUrl}
-                        size="xs"
-                      />
-                      <span className="truncate font-semibold text-on-surface">
-                        {bu.name}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleBlockOrUnblockPeer(bu.id, false)}
-                      className="rounded-xl bg-stitch-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary"
+            ) : (() => {
+              const q = blockedSearchQuery.trim().toLowerCase();
+              const filteredBlocked = q
+                ? blockedUsers.filter(
+                    (bu) =>
+                      bu.name.toLowerCase().includes(q) ||
+                      bu.email.toLowerCase().includes(q)
+                  )
+                : blockedUsers;
+
+              if (filteredBlocked.length === 0) {
+                return (
+                  <p className="rounded-2xl border border-outline-variant/40 bg-surface-container px-3 py-2.5 text-xs text-on-surface-variant">
+                    No blocked users match your search
+                  </p>
+                );
+              }
+
+              return (
+                <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                  {filteredBlocked.map((bu) => (
+                    <div
+                      key={bu.id}
+                      className="flex items-center justify-between rounded-2xl bg-surface-container px-3 py-2 text-xs"
                     >
-                      Unblock
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+                      <div className="flex min-w-0 items-center gap-2">
+                        <CommAvatar
+                          name={bu.name}
+                          userId={bu.id}
+                          avatarUrl={bu.avatarUrl}
+                          size="xs"
+                        />
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-on-surface">
+                            {bu.name}
+                          </p>
+                          <p className="truncate text-[10px] text-on-surface-variant">
+                            {bu.email}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleBlockOrUnblockPeer(bu.id, false)}
+                        className="shrink-0 rounded-xl bg-stitch-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary"
+                      >
+                        Unblock
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </dialog>
 
-      {/* DIALOG 6: INSTANT MEET LAUNCHER & SHAREABLE LINK GENERATOR */}
+      {/* DIALOG 6: DIRECT VS PROFESSIONAL MEET LAUNCHER & LINK GENERATOR */}
       <dialog
         ref={meetDialogRef}
         aria-label="Start or Share Meeting"
@@ -2955,15 +5468,19 @@ function MessengerWorkspaceInner({
           e.preventDefault();
           setMeetModalOpen(false);
         }}
-        className="m-auto w-[min(92vw,440px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
+        className="m-auto w-[min(92vw,460px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-0 text-on-surface shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm overscroll-contain"
       >
         <div className="space-y-4 p-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-sky-400/25 bg-[#1b2940] text-sky-300">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container">
                 <Video className="h-4 w-4" />
               </div>
-              <h3 className="text-base font-bold text-on-surface">Instant Meet & Links</h3>
+              <h3 className="text-base font-bold text-on-surface">
+                {meetCategory === "professional"
+                  ? "Professional Meeting"
+                  : "Direct Quick Call"}
+              </h3>
             </div>
             <button
               type="button"
@@ -2974,12 +5491,67 @@ function MessengerWorkspaceInner({
             </button>
           </div>
 
+          {/* Segmented Toggle: Direct Quick Call vs Professional Meeting */}
+          <div className="grid grid-cols-2 gap-1 rounded-2xl bg-surface-container p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setMeetCategory("direct")}
+              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition ${
+                meetCategory === "direct"
+                  ? "bg-stitch-primary text-on-primary shadow-sm"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              <Phone className="h-3.5 w-3.5" />
+              <span>Direct Quick Call</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMeetCategory("professional")}
+              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition ${
+                meetCategory === "professional"
+                  ? "bg-stitch-primary text-on-primary shadow-sm"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              <Briefcase className="h-3.5 w-3.5" />
+              <span>Professional Meeting</span>
+            </button>
+          </div>
+
+          {meetTargetConvId && (
+            <div className="flex items-center justify-between rounded-xl border border-stitch-primary/30 bg-primary-container/40 px-3 py-1.5 text-xs">
+              <span className="truncate font-medium text-on-surface">
+                Target chat:{" "}
+                <strong>
+                  {conversations.find((c) => c.id === meetTargetConvId)?.name ||
+                    "Current chat"}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setMeetTargetConvId(null)}
+                className="text-[11px] font-semibold text-stitch-primary hover:underline"
+              >
+                Unlink
+              </button>
+            </div>
+          )}
+
           <input
             type="text"
             value={meetTitleInput}
             onChange={(e) => setMeetTitleInput(e.target.value)}
             placeholder={`Meeting title (default: ${currentUser.name}'s Meet)`}
-            className="w-full rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2 text-xs text-on-surface"
+            className="w-full rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2 text-xs text-on-surface placeholder:text-on-surface-variant"
+          />
+
+          <input
+            type="text"
+            value={meetAgendaInput}
+            onChange={(e) => setMeetAgendaInput(e.target.value)}
+            placeholder="Agenda / Topic (optional, e.g. Q4 Sprint Review)"
+            className="w-full rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2 text-xs text-on-surface placeholder:text-on-surface-variant"
           />
 
           <label className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2 text-xs">
@@ -2998,11 +5570,16 @@ function MessengerWorkspaceInner({
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
+              disabled={isJoiningCall}
               onClick={() => void handleStartMeetNow("video")}
-              className="flex items-center justify-center gap-1.5 rounded-2xl bg-stitch-primary py-2.5 text-xs font-semibold text-on-primary hover:opacity-90"
+              className="flex items-center justify-center gap-1.5 rounded-2xl bg-stitch-primary py-2.5 text-xs font-semibold text-on-primary hover:opacity-90 disabled:opacity-50"
             >
-              <Video className="h-4 w-4" />
-              <span>Start Video Meet</span>
+              {isJoiningCall ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Video className="h-4 w-4" />
+              )}
+              <span>{isJoiningCall ? "Starting..." : "Start Video Meet"}</span>
             </button>
             <button
               type="button"
@@ -3049,10 +5626,11 @@ function MessengerWorkspaceInner({
             />
             <button
               type="submit"
-              disabled={!joinCodeInput.trim()}
-              className="rounded-xl bg-surface-container-highest px-3 py-2 text-xs font-semibold text-on-surface disabled:opacity-50"
+              disabled={!joinCodeInput.trim() || isJoiningCall}
+              className="inline-flex items-center gap-1 rounded-xl bg-surface-container-highest px-3 py-2 text-xs font-semibold text-on-surface disabled:opacity-50"
             >
-              Join
+              {isJoiningCall ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+              <span>{isJoiningCall ? "Joining..." : "Join"}</span>
             </button>
           </form>
         </div>
@@ -3064,9 +5642,11 @@ function MessengerWorkspaceInner({
         onClose={() => {
           setPreviewFile(null);
           setPreviewGallery(undefined);
+          setPreviewDisableDownload(false);
         }}
         file={previewFile}
         files={previewGallery}
+        disableDownload={previewDisableDownload}
       />
     </div>
   );

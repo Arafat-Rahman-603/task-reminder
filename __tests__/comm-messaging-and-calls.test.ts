@@ -420,7 +420,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
 
       // Bob marks conversation read -> unread count drops to 0
       setSessionUser(bob);
-      const convListBefore = await getConversations();
+      const convListBefore = await getConversations(
+        new NextRequest("http://localhost/api/comm/conversations")
+      );
       const beforeJson = await convListBefore.json();
       const bobConvBefore = beforeJson.conversations.find(
         (c: { id: string }) => c.id === convId
@@ -433,7 +435,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
       );
       expect(readRes.status).toBe(200);
 
-      const convListAfter = await getConversations();
+      const convListAfter = await getConversations(
+        new NextRequest("http://localhost/api/comm/conversations")
+      );
       const afterJson = await convListAfter.json();
       const bobConvAfter = afterJson.conversations.find(
         (c: { id: string }) => c.id === convId
@@ -635,7 +639,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
       );
       expect(endRes.status).toBe(200);
 
-      const historyRes = await getCalls();
+      const historyRes = await getCalls(
+        new NextRequest("http://localhost/api/comm/calls")
+      );
       const historyData = await historyRes.json();
       expect(historyData.history.length).toBeGreaterThanOrEqual(1);
       expect(historyData.history[0].status).toBe("ended");
@@ -762,7 +768,8 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
           online: true,
         })
       );
-      expect(avatarHtml).toContain("AR");
+      expect(avatarHtml).toContain("<svg");
+      expect(avatarHtml).toContain("bg-dev_coder");
 
       const watchdogHtml = renderToString(
         React.createElement(AiIncidentWatchdogCard, {
@@ -842,7 +849,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
       );
       expect(blockRes.status).toBe(201);
 
-      const blocksListRes = await getBlocks();
+      const blocksListRes = await getBlocks(
+        new NextRequest("http://localhost/api/comm/blocks")
+      );
       const blocksJson = await blocksListRes.json();
       expect(blocksJson.blockedUsers).toHaveLength(1);
       expect(blocksJson.blockedUsers[0].id).toBe(alice._id.toString());
@@ -994,7 +1003,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
         })
       );
       expect(patchRing.status).toBe(200);
-      const getRing = await getCommPrefs();
+      const getRing = await getCommPrefs(
+        new NextRequest("http://localhost/api/comm/preferences")
+      );
       const ringJson = await getRing.json();
       expect(ringJson.commSettings.ringtone).toBe("crystal_marimba");
       expect(ringJson.commSettings.ringtoneVolume).toBe(0.65);
@@ -1168,7 +1179,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
       // Responder Charlie can list & resolve the incident, emitting ai:incident_resolved
       aliceCtrl.enqueue.mockClear();
       setSessionUser(charlie);
-      const charlieIncList = await getIncidents();
+      const charlieIncList = await getIncidents(
+        new NextRequest("http://localhost/api/incidents")
+      );
       expect(charlieIncList.status).toBe(200);
 
       const resolveRes = await updateIncidentStatus(

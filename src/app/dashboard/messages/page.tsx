@@ -6,6 +6,7 @@ import { authOptions } from "@/lib/auth";
 import dbConnect from "@/lib/db";
 import ChatConversation from "@/models/ChatConversation";
 import { hydrateConversationDTOs } from "@/lib/comm/server-helpers";
+import { ensureWorkspaceTeamChannels } from "@/lib/comm/team-sync";
 import { MessengerWorkspace } from "@/components/comm/MessengerWorkspace";
 
 export const dynamic = "force-dynamic";
@@ -18,6 +19,11 @@ export default async function MessagesPage() {
 
   await dbConnect();
   const userId = session.user.id;
+  try {
+    await ensureWorkspaceTeamChannels(userId);
+  } catch {
+    // Non-fatal fallback
+  }
   const myObjId = new mongoose.Types.ObjectId(userId);
 
   const convs = await ChatConversation.find({ "participants.userId": myObjId })

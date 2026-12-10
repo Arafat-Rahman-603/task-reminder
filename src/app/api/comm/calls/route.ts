@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import CallSession from "@/models/CallSession";
 import ChatConversation from "@/models/ChatConversation";
@@ -16,6 +15,7 @@ import {
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
+import { hasGroupPermission } from "@/lib/comm/permissions";
 import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import {
@@ -32,7 +32,10 @@ export const dynamic = "force-dynamic";
 
 const CreateCallSchema = z.object({
   conversationId: z.string().optional(),
+  workspaceId: z.string().optional(),
   mode: z.enum(["audio", "video"]).optional().default("video"),
+  callCategory: z.enum(["direct", "professional"]).optional().default("direct"),
+  agenda: z.string().trim().max(280).optional(),
   title: z.string().trim().max(120).optional(),
   invitedUserIds: z.array(z.string()).max(20).optional().default([]),
   isInstantMeet: z.boolean().optional().default(false),
@@ -40,9 +43,9 @@ const CreateCallSchema = z.object({
   createLinkOnly: z.boolean().optional().default(false),
 });
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -67,7 +70,10 @@ export async function GET() {
       id: String(doc._id),
       roomCode: doc.roomCode,
       conversationId: doc.conversationId ? String(doc.conversationId) : undefined,
+      workspaceId: doc.workspaceId ? String(doc.workspaceId) : undefined,
       title: doc.title || "Manageo Meet",
+      callCategory: (doc.callCategory as "direct" | "professional") || "direct",
+      agenda: doc.agenda || undefined,
       mode: doc.mode,
       isGroup: Boolean(doc.isGroup),
       hostId: String(doc.hostId),
@@ -89,7 +95,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -127,7 +133,10 @@ export async function POST(req: NextRequest) {
 
     const {
       conversationId,
+      workspaceId,
       mode,
+      callCategory,
+      agenda,
       title,
       invitedUserIds,
       isInstantMeet,
@@ -138,12 +147,20 @@ export async function POST(req: NextRequest) {
     let conv = null;
     let participantIds: string[] = [];
     let isGroup = Boolean(isInstantMeet);
-    let resolvedTitle = title || "Instant Meet";
+    let resolvedTitle =
+      title || (callCategory === "professional" ? "Professional Meeting" : "Instant Meet");
 
     if (conversationId) {
       conv = await assertConversationMember(conversationId, userId);
       if (!conv) {
         return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+      }
+
+      if (conv.type === "group" && !hasGroupPermission(conv, userId, "startCalls")) {
+        return NextResponse.json(
+          { error: "You do not have permission to start calls in this group." },
+          { status: 403 }
+        );
       }
 
       if (conv.type === "direct") {
@@ -246,10 +263,18 @@ export async function POST(req: NextRequest) {
     const initialStatus =
       otherParticipants.length > 0 && conversationId && !createLinkOnly ? "ringing" : "active";
 
+    const resolvedWorkspaceId =
+      workspaceId && isValidObjectId(workspaceId)
+        ? new mongoose.Types.ObjectId(workspaceId)
+        : conv?.workspaceId;
+
     const callSession = await CallSession.create({
       roomCode,
       conversationId: conv ? conv._id : undefined,
+      workspaceId: resolvedWorkspaceId,
       title: resolvedTitle,
+      callCategory: callCategory || (isInstantMeet ? "professional" : "direct"),
+      agenda: agenda || undefined,
       mode,
       isGroup,
       hostId: userObjId,
@@ -267,7 +292,10 @@ export async function POST(req: NextRequest) {
       callId,
       roomCode,
       conversationId: conv ? conv._id.toString() : undefined,
+      workspaceId: resolvedWorkspaceId ? resolvedWorkspaceId.toString() : undefined,
       title: resolvedTitle,
+      callCategory: callSession.callCategory,
+      agenda: callSession.agenda,
       mode,
       isGroup,
       hostId: userId,

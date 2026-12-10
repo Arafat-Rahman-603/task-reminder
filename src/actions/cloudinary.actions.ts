@@ -90,7 +90,7 @@ export async function deleteImage(
 }
 
 export async function deleteAttachments(
-  attachments: { publicId: string }[] | undefined
+  attachments: { publicId: string; resourceType?: string }[] | undefined
 ): Promise<void> {
   if (!attachments || !attachments.length) return;
   const session = await getServerSession(authOptions);
@@ -101,10 +101,16 @@ export async function deleteAttachments(
   try {
     for (const att of attachments) {
       if (att.publicId) {
-        await cloudinary.uploader.destroy(att.publicId).catch(err => {
-          console.error(`Failed to delete attachment ${att.publicId}:`, err);
-          throw err;
-        });
+        const resourceType = normalizeAssetResourceType(att.resourceType, att.publicId);
+        await cloudinary.uploader
+          .destroy(att.publicId, { resource_type: resourceType, type: "authenticated" })
+          .catch(() =>
+            cloudinary.uploader.destroy(att.publicId, { resource_type: resourceType })
+          )
+          .catch((err) => {
+            console.error(`Failed to delete attachment ${att.publicId}:`, err);
+            throw err;
+          });
       }
     }
   } catch (error) {

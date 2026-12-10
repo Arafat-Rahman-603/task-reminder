@@ -1,3 +1,10 @@
+import type {
+  GroupPermissionScope,
+  GroupPermissionsShape,
+} from "@/lib/comm/permissions";
+
+export type { GroupPermissionScope };
+
 export interface CommAttachment {
   url: string;
   publicId: string;
@@ -11,13 +18,19 @@ export type CommRingtonePreset =
   | "crystal_marimba"
   | "soft_piano"
   | "digital_pulse"
+  | "custom"
   | "silent";
 
 export interface CommSettingsDTO {
   ringtone: CommRingtonePreset;
   ringtoneVolume: number;
   muteMessageChime: boolean;
+  customRingtoneUrl?: string;
+  customRingtonePublicId?: string;
+  customRingtoneName?: string;
 }
+
+export type GroupPermissionsDTO = GroupPermissionsShape;
 
 export interface CommUserSummary {
   id: string;
@@ -57,6 +70,9 @@ export interface CommConversationDTO {
   description?: string;
   avatarColor?: string;
   workspaceId?: string;
+  workspaceName?: string;
+  isWorkspaceChannel?: boolean;
+  groupPermissions?: GroupPermissionsDTO;
   createdBy: string;
   requestStatus: "pending" | "accepted" | "declined";
   requestedBy?: string;
@@ -80,6 +96,7 @@ export interface CommMessageDTO {
   conversationId: string;
   senderId: string;
   senderName: string;
+  senderEmail?: string;
   senderAvatarUrl?: string;
   type: "text" | "attachment" | "call" | "system";
   content: string;
@@ -100,6 +117,11 @@ export interface CommMessageDTO {
     participantCount?: number;
   };
   editedAt?: string | null;
+  pinnedAt?: string | null;
+  pinnedByName?: string;
+  viewOnce?: boolean;
+  viewOnceOpened?: boolean;
+  viewOnceMediaKind?: "image" | "video";
   isDeleted: boolean;
   createdAt: string;
 }
@@ -123,7 +145,10 @@ export interface ActiveCallDTO {
   callId: string;
   roomCode: string;
   conversationId?: string;
+  workspaceId?: string;
   title: string;
+  callCategory?: "direct" | "professional";
+  agenda?: string;
   mode: "audio" | "video";
   isGroup: boolean;
   hostId: string;
@@ -139,7 +164,10 @@ export interface CallHistoryDTO {
   id: string;
   roomCode: string;
   conversationId?: string;
+  workspaceId?: string;
   title: string;
+  callCategory?: "direct" | "professional";
+  agenda?: string;
   mode: "audio" | "video";
   isGroup: boolean;
   hostId: string;
@@ -285,6 +313,17 @@ export type CommRealtimeEvent =
       callId: string;
       conversationId?: string;
       reason?: "ended" | "missed" | "declined" | "timeout";
+    }
+  | {
+      type: "call:force_mute";
+      callId: string;
+      byUserId: string;
+      targetUserId?: string;
+    }
+  | {
+      type: "chat:cleared";
+      conversationId: string;
+      userId: string;
     }
   | {
       type: "rtc:signal";

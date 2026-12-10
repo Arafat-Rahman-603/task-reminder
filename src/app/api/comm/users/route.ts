@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import UserBlock from "@/models/UserBlock";
@@ -19,15 +18,19 @@ function escapeRegex(value: string): string {
 
 export async function GET(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const q = (req.nextUrl.searchParams.get("q") || "").trim();
+    if (q.length < 2) {
+      return NextResponse.json({ users: [], requiresQuery: true });
     }
 
     await dbConnect();
     const myId = session.user.id;
     const myObjId = new mongoose.Types.ObjectId(myId);
-    const q = (req.nextUrl.searchParams.get("q") || "").trim();
 
     const [myMemberships, blockRows, directConvs] = await Promise.all([
       WorkspaceMembership.find({

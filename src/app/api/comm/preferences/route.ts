@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 
@@ -15,6 +14,7 @@ const CommPreferencesSchema = z.object({
       "crystal_marimba",
       "soft_piano",
       "digital_pulse",
+      "custom",
       "silent",
     ])
     .optional(),
@@ -22,9 +22,9 @@ const CommPreferencesSchema = z.object({
   muteMessageChime: z.boolean().optional(),
 });
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -39,6 +39,9 @@ export async function GET() {
           ringtone?: string;
           ringtoneVolume?: number;
           muteMessageChime?: boolean;
+          customRingtoneUrl?: string;
+          customRingtonePublicId?: string;
+          customRingtoneName?: string;
         };
       }
     )?.commSettings;
@@ -48,6 +51,9 @@ export async function GET() {
         ringtone: raw?.ringtone || "manageo_chime",
         ringtoneVolume: typeof raw?.ringtoneVolume === "number" ? raw.ringtoneVolume : 0.8,
         muteMessageChime: Boolean(raw?.muteMessageChime),
+        customRingtoneUrl: raw?.customRingtoneUrl || undefined,
+        customRingtonePublicId: raw?.customRingtonePublicId || undefined,
+        customRingtoneName: raw?.customRingtoneName || undefined,
       },
     });
   } catch (err) {
@@ -58,7 +64,7 @@ export async function GET() {
 
 export async function PATCH(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -85,9 +91,19 @@ export async function PATCH(req: NextRequest) {
             ringtone?: string;
             ringtoneVolume?: number;
             muteMessageChime?: boolean;
+            customRingtoneUrl?: string;
+            customRingtonePublicId?: string;
+            customRingtoneName?: string;
           };
         }
       )?.commSettings || {};
+
+    if (parsed.data.ringtone === "custom" && !current.customRingtoneUrl) {
+      return NextResponse.json(
+        { error: "Upload a custom ringtone before selecting it" },
+        { status: 400 }
+      );
+    }
 
     const updated = {
       ringtone: parsed.data.ringtone ?? current.ringtone ?? "manageo_chime",
@@ -96,6 +112,9 @@ export async function PATCH(req: NextRequest) {
         (typeof current.ringtoneVolume === "number" ? current.ringtoneVolume : 0.8),
       muteMessageChime:
         parsed.data.muteMessageChime ?? Boolean(current.muteMessageChime),
+      customRingtoneUrl: current.customRingtoneUrl || undefined,
+      customRingtonePublicId: current.customRingtonePublicId || undefined,
+      customRingtoneName: current.customRingtoneName || undefined,
     };
 
     user.set("preferences.commSettings", updated);

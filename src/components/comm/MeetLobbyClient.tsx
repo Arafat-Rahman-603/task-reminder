@@ -33,7 +33,7 @@ export function MeetLobbyClient({
   status,
   activeParticipantCount,
 }: MeetLobbyClientProps) {
-  const { currentUser, activeCall, joinCallRoomById, callError } = useComm();
+  const { currentUser, activeCall, isJoiningCall, joinCallRoomById, callError } = useComm();
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [videoEnabled, setVideoEnabled] = useState(defaultMode === "video");
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
@@ -285,14 +285,17 @@ export function MeetLobbyClient({
 
           <button
             type="button"
-            disabled={joining}
-            onClick={() => void handleJoin()}
+            disabled={joining || isJoiningCall}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              void handleJoin();
+            }}
             className="flex w-full items-center justify-center gap-2 rounded-2xl bg-stitch-primary px-5 py-3 text-sm font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-50"
           >
-            {joining ? (
+            {joining || isJoiningCall ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>Connecting...</span>
+                <span>Joining...</span>
               </>
             ) : (
               <>

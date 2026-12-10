@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
   X,
@@ -125,6 +125,7 @@ interface FilePreviewModalProps {
   file: PreviewableFile | null;
   files?: PreviewableFile[];
   initialIndex?: number;
+  disableDownload?: boolean;
 }
 
 export function FilePreviewModal({
@@ -133,6 +134,7 @@ export function FilePreviewModal({
   file,
   files,
   initialIndex = 0,
+  disableDownload = false,
 }: FilePreviewModalProps) {
   const [galleryIndex, setGalleryIndex] = useState(initialIndex);
   const [zoomScale, setZoomScale] = useState(1);
@@ -145,6 +147,11 @@ export function FilePreviewModal({
   const [activeImgSrc, setActiveImgSrc] = useState<string>("");
   const [imageLoaded, setImageLoaded] = useState(false);
   const [imageError, setImageError] = useState(false);
+  const [activeVideoSrc, setActiveVideoSrc] = useState<string>("");
+  const [videoLoaded, setVideoLoaded] = useState(false);
+  const [videoError, setVideoError] = useState(false);
+
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   const gallery = files && files.length > 0 ? files : file ? [file] : [];
   const safeIndex = gallery.length > 0 ? Math.min(Math.max(0, galleryIndex), gallery.length - 1) : 0;
@@ -160,7 +167,11 @@ export function FilePreviewModal({
     setRotation(0);
     setImageLoaded(false);
     setImageError(false);
-    setActiveImgSrc((files && files[initialIndex]?.url) || file?.url || "");
+    setVideoLoaded(false);
+    setVideoError(false);
+    const initialUrl = (files && files[initialIndex]?.url) || file?.url || "";
+    setActiveImgSrc(initialUrl);
+    setActiveVideoSrc(initialUrl);
   }
 
   const activeUrlKey = activeFile?.url || "";
@@ -171,7 +182,10 @@ export function FilePreviewModal({
     setRotation(0);
     setImageLoaded(false);
     setImageError(false);
+    setVideoLoaded(false);
+    setVideoError(false);
     setActiveImgSrc(activeUrlKey);
+    setActiveVideoSrc(activeUrlKey);
   }
 
   const stepGallery = useCallback(
@@ -197,6 +211,24 @@ export function FilePreviewModal({
   }, []);
 
   const fileType = React.useMemo(() => detectPreviewFileType(activeFile), [activeFile]);
+  const isMediaLightbox = fileType === "image" || fileType === "video";
+
+  // Cached images often complete synchronously before React's onLoad listener fires
+  useEffect(() => {
+    if (!isOpen || fileType !== "image") return;
+    const timer = window.setTimeout(() => {
+      const img = imgRef.current;
+      if (img && img.complete) {
+        if (img.naturalWidth > 0) {
+          setImageLoaded(true);
+        } else {
+          setImageError(true);
+          setImageLoaded(true);
+        }
+      }
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, activeImgSrc, fileType]);
 
   const handleClose = useCallback(() => {
     setIsFullscreen(false);
@@ -250,6 +282,10 @@ export function FilePreviewModal({
         stepGallery(-1);
       } else if (e.key === "ArrowRight" && gallery.length > 1) {
         stepGallery(1);
+      } else if ((e.key === "+" || e.key === "=") && fileType === "image") {
+        zoomIn();
+      } else if (e.key === "-" && fileType === "image") {
+        zoomOut();
       }
     };
 
@@ -258,7 +294,7 @@ export function FilePreviewModal({
       window.removeEventListener("keydown", handleKeyDown);
       document.body.style.overflow = previousOverflow;
     };
-  }, [isOpen, handleClose, gallery.length, stepGallery]);
+  }, [isOpen, handleClose, gallery.length, stepGallery, fileType, zoomIn, zoomOut]);
 
   // Fetch text content if text file
   useEffect(() => {
@@ -296,6 +332,391 @@ export function FilePreviewModal({
 
   if (!isOpen || !activeFile) return null;
 
+  // Modern immersive edge-to-edge lightbox for Images & Videos
+  if (isMediaLightbox) {
+    const lightboxNode = (
+      <div
+        onClick={handleClose}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Preview ${activeFile.title}`}
+        className="fixed inset-0 z-[120] flex flex-col bg-black/92 text-white backdrop-blur-xl animate-in fade-in duration-150"
+      >
+        {/* Minimal Floating Header Bar */}
+        <header
+          onClick={(e) => e.stopPropagation()}
+          className="relative z-20 flex shrink-0 items-center justify-between gap-3 bg-gradient-to-b from-black/80 via-black/45 to-transparent px-4 py-3 sm:px-6"
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/10 text-sky-300 ring-1 ring-white/15">
+              {fileType === "video" ? <Film className="h-4 w-4" /> : <ImageIcon className="h-4 w-4" />}
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="truncate text-xs font-semibold text-white sm:text-sm">
+                  {activeFile.title}
+                </h3>
+                {gallery.length > 1 && (
+                  <span className="shrink-0 rounded-full bg-white/15 px-2 py-0.5 font-mono text-[10px] font-medium text-white/90">
+                    {safeIndex + 1} / {gallery.length}
+                  </span>
+                )}
+              </div>
+              {(activeFile.originalFilename && activeFile.originalFilename !== activeFile.title) ||
+              activeFile.sizeFormatted ? (
+                <div className="mt-0.5 flex items-center gap-2 text-[10px] text-white/65">
+                  {activeFile.originalFilename && activeFile.originalFilename !== activeFile.title && (
+                    <span className="max-w-[220px] truncate font-mono">
+                      {activeFile.originalFilename}
+                    </span>
+                  )}
+                  {activeFile.sizeFormatted && (
+                    <span className="font-mono">{activeFile.sizeFormatted}</span>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => setIsFullscreen((f) => !f)}
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/90 ring-1 ring-white/15 transition hover:bg-white/20"
+              title={isFullscreen ? "Compact view" : "Expand viewport"}
+            >
+              {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+
+            {!disableDownload && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCopyLink}
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/90 ring-1 ring-white/15 transition hover:bg-white/20"
+                  title={copiedLink ? "Link copied" : "Copy link"}
+                >
+                  {copiedLink ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  disabled={isDownloading}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-sky-400 px-3.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-300 disabled:opacity-60"
+                  title="Download"
+                >
+                  {isDownloading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden sm:inline">{isDownloading ? "Saving..." : "Download"}</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={handleClose}
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white ring-1 ring-white/15 transition hover:bg-white/25"
+              title="Close (Esc)"
+              aria-label="Close Preview"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Edge-to-Edge Media Canvas */}
+        <div
+          className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto px-3 py-2 sm:px-10"
+          onWheel={(e) => {
+            if (fileType === "image" && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              if (e.deltaY < 0) zoomIn();
+              else zoomOut();
+            }
+          }}
+        >
+          {gallery.length > 1 && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stepGallery(-1);
+                }}
+                aria-label="Previous attachment"
+                className="fixed left-3 top-1/2 z-30 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white ring-1 ring-white/20 backdrop-blur-md transition hover:bg-black/85 sm:left-5"
+              >
+                <ChevronLeft className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stepGallery(1);
+                }}
+                aria-label="Next attachment"
+                className="fixed right-3 top-1/2 z-30 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white ring-1 ring-white/20 backdrop-blur-md transition hover:bg-black/85 sm:right-5"
+              >
+                <ChevronRight className="h-5 w-5" />
+              </button>
+            </>
+          )}
+
+          {fileType === "image" && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="relative flex items-center justify-center"
+            >
+              {!imageLoaded && !imageError && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="flex items-center gap-2 rounded-full bg-black/70 px-4 py-2 text-xs text-white/85 ring-1 ring-white/15 backdrop-blur-md">
+                    <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                    <span>Loading image…</span>
+                  </div>
+                </div>
+              )}
+
+              {imageError ? (
+                <div className="max-w-sm space-y-3 rounded-2xl border border-white/15 bg-slate-900/90 p-6 text-center shadow-2xl">
+                  <AlertCircle className="mx-auto h-9 w-9 text-rose-400" />
+                  <p className="text-xs text-white/75">Failed to load image preview.</p>
+                  <div className="flex items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImageError(false);
+                        setImageLoaded(false);
+                        setActiveImgSrc(activeFile.url);
+                      }}
+                      className="rounded-lg bg-white/15 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/25"
+                    >
+                      Retry
+                    </button>
+                    <a
+                      href={activeFile.fallbackUrl || activeFile.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-sky-300 hover:underline"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open Direct URL</span>
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  ref={imgRef}
+                  src={activeImgSrc || activeFile.url}
+                  alt={activeFile.title}
+                  onLoad={() => setImageLoaded(true)}
+                  onError={() => {
+                    if (activeFile.fallbackUrl && activeImgSrc !== activeFile.fallbackUrl) {
+                      setActiveImgSrc(activeFile.fallbackUrl);
+                      setImageLoaded(false);
+                    } else {
+                      setImageLoaded(true);
+                      setImageError(true);
+                    }
+                  }}
+                  onDoubleClick={() => setZoomScale((z) => (z > 1 ? 1 : 2))}
+                  style={{
+                    transform: `scale(${zoomScale}) rotate(${rotation}deg)`,
+                    transformOrigin: "center center",
+                  }}
+                  className={cn(
+                    "select-none rounded-lg object-contain shadow-2xl transition-transform duration-200",
+                    isFullscreen
+                      ? "max-h-[calc(100dvh-6.5rem)] max-w-[96vw]"
+                      : "max-h-[calc(100dvh-10.5rem)] max-w-[90vw]",
+                    zoomScale <= 1 ? "cursor-zoom-in" : "cursor-zoom-out"
+                  )}
+                />
+              )}
+            </div>
+          )}
+
+          {fileType === "video" && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="relative flex max-w-[94vw] flex-col items-center justify-center"
+            >
+              {!videoLoaded && !videoError && (
+                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+                  <div className="flex items-center gap-2 rounded-full bg-black/75 px-4 py-2 text-xs text-white/85 ring-1 ring-white/15 backdrop-blur-md">
+                    <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                    <span>Buffering video…</span>
+                  </div>
+                </div>
+              )}
+
+              {videoError ? (
+                <div className="max-w-sm space-y-3 rounded-2xl border border-white/15 bg-slate-900/90 p-6 text-center shadow-2xl">
+                  <AlertCircle className="mx-auto h-9 w-9 text-rose-400" />
+                  <p className="text-xs text-white/75">
+                    Unable to stream this video in browser preview.
+                  </p>
+                  <div className="flex items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoError(false);
+                        setVideoLoaded(false);
+                        setActiveVideoSrc(activeFile.url);
+                      }}
+                      className="rounded-lg bg-white/15 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/25"
+                    >
+                      Retry
+                    </button>
+                    <a
+                      href={activeFile.fallbackUrl || activeFile.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-sky-300 hover:underline"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open Direct URL</span>
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <video
+                  src={activeVideoSrc || activeFile.url}
+                  controls
+                  autoPlay
+                  playsInline
+                  onLoadedData={() => setVideoLoaded(true)}
+                  onCanPlay={() => setVideoLoaded(true)}
+                  onError={() => {
+                    if (activeFile.fallbackUrl && activeVideoSrc !== activeFile.fallbackUrl) {
+                      setActiveVideoSrc(activeFile.fallbackUrl);
+                      setVideoLoaded(false);
+                    } else {
+                      setVideoLoaded(true);
+                      setVideoError(true);
+                    }
+                  }}
+                  className={cn(
+                    "w-auto rounded-2xl bg-black shadow-2xl ring-1 ring-white/15",
+                    isFullscreen
+                      ? "max-h-[calc(100dvh-6rem)] max-w-[96vw]"
+                      : "max-h-[calc(100dvh-9rem)] max-w-[90vw]"
+                  )}
+                >
+                  Your browser does not support video playback.
+                </video>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Dock: Image Controls + Multi-Item Thumbnail Strip */}
+        {(fileType === "image" || gallery.length > 1) && (
+          <footer
+            onClick={(e) => e.stopPropagation()}
+            className="relative z-20 flex shrink-0 flex-col items-center gap-2 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-4 py-3"
+          >
+            {fileType === "image" && !imageError && (
+              <div className="flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-white ring-1 ring-white/15 backdrop-blur-md">
+                <button
+                  type="button"
+                  onClick={zoomOut}
+                  aria-label="Zoom out"
+                  title="Zoom Out (-)"
+                  className="rounded-full p-1.5 transition hover:bg-white/15"
+                >
+                  <ZoomOut className="h-3.5 w-3.5 text-sky-300" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoomScale(1);
+                    setRotation(0);
+                  }}
+                  title="Reset zoom and rotation"
+                  className="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold transition hover:bg-white/15"
+                >
+                  {Math.round(zoomScale * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={zoomIn}
+                  aria-label="Zoom in"
+                  title="Zoom In (+)"
+                  className="rounded-full p-1.5 transition hover:bg-white/15"
+                >
+                  <ZoomIn className="h-3.5 w-3.5 text-sky-300" />
+                </button>
+                <span className="mx-0.5 h-3.5 w-px bg-white/20" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => setRotation((r) => (r - 90 + 360) % 360)}
+                  aria-label="Rotate left"
+                  title="Rotate Left 90°"
+                  className="rounded-full p-1.5 transition hover:bg-white/15"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-white/85" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRotation((r) => (r + 90) % 360)}
+                  aria-label="Rotate right"
+                  title="Rotate Right 90°"
+                  className="rounded-full p-1.5 transition hover:bg-white/15"
+                >
+                  <RotateCw className="h-3.5 w-3.5 text-white/85" />
+                </button>
+              </div>
+            )}
+
+            {gallery.length > 1 && (
+              <div className="flex max-w-full items-center gap-1.5 overflow-x-auto px-2 py-0.5">
+                {gallery.map((item, idx) => {
+                  const isCurrent = idx === safeIndex;
+                  const itemType = detectPreviewFileType(item);
+                  return (
+                    <button
+                      key={`${item.url}-${idx}`}
+                      type="button"
+                      onClick={() => setGalleryIndex(idx)}
+                      className={cn(
+                        "relative h-11 w-11 shrink-0 overflow-hidden rounded-lg border-2 transition",
+                        isCurrent
+                          ? "border-sky-400 scale-105 shadow-lg"
+                          : "border-white/20 opacity-60 hover:opacity-100"
+                      )}
+                      title={item.title}
+                    >
+                      {itemType === "image" ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={item.url}
+                          alt={item.title}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center bg-white/10 text-white">
+                          <Film className="h-4 w-4" />
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </footer>
+        )}
+      </div>
+    );
+
+    if (typeof document === "undefined") return lightboxNode;
+    return createPortal(lightboxNode, document.body);
+  }
+
   const modalNode = (
     <div
       onClick={handleClose}
@@ -320,12 +741,8 @@ export function FilePreviewModal({
         <div className="flex items-center justify-between px-3 sm:px-5 py-3 border-b border-outline-variant/50 bg-surface-container-low/80 shrink-0 gap-2">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 pr-2">
             <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-stitch-primary/10 border border-stitch-primary/20 flex items-center justify-center text-stitch-primary shrink-0 aspect-square">
-              {fileType === "image" ? (
-                <ImageIcon className="w-4 h-4 shrink-0" />
-              ) : fileType === "pdf" ? (
+              {fileType === "pdf" ? (
                 <FileText className="w-4 h-4 shrink-0" />
-              ) : fileType === "video" ? (
-                <Film className="w-4 h-4 shrink-0" />
               ) : fileType === "audio" ? (
                 <Music className="w-4 h-4 shrink-0" />
               ) : fileType === "text" ? (
@@ -376,29 +793,33 @@ export function FilePreviewModal({
               {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
 
-            <button
-              type="button"
-              onClick={handleCopyLink}
-              className="p-1.5 sm:p-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface-variant hover:text-on-surface transition-colors border border-outline-variant/50 shrink-0"
-              title={copiedLink ? "Link Copied!" : "Copy Link"}
-            >
-              {copiedLink ? <Check className="w-4 h-4 text-success" /> : <Copy className="w-4 h-4" />}
-            </button>
+            {!disableDownload && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCopyLink}
+                  className="p-1.5 sm:p-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface-variant hover:text-on-surface transition-colors border border-outline-variant/50 shrink-0"
+                  title={copiedLink ? "Link Copied!" : "Copy Link"}
+                >
+                  {copiedLink ? <Check className="w-4 h-4 text-success" /> : <Copy className="w-4 h-4" />}
+                </button>
 
-            <button
-              type="button"
-              onClick={handleDownload}
-              disabled={isDownloading}
-              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-stitch-primary text-on-primary text-xs font-semibold hover:bg-stitch-primary/90 transition-colors shadow-sm disabled:opacity-60 shrink-0"
-              title="Download File"
-            >
-              {isDownloading ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              ) : (
-                <Download className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span className="hidden sm:inline">{isDownloading ? "Saving..." : "Download"}</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  disabled={isDownloading}
+                  className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-stitch-primary text-on-primary text-xs font-semibold hover:bg-stitch-primary/90 transition-colors shadow-sm disabled:opacity-60 shrink-0"
+                  title="Download File"
+                >
+                  {isDownloading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="hidden sm:inline">{isDownloading ? "Saving..." : "Download"}</span>
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -436,140 +857,6 @@ export function FilePreviewModal({
             </>
           )}
 
-          {/* IMAGE PREVIEW */}
-          {fileType === "image" && (
-            <div
-              className="w-full h-full overflow-auto relative p-3 sm:p-5"
-              onWheel={(e) => {
-                if (e.ctrlKey || e.metaKey) {
-                  e.preventDefault();
-                  if (e.deltaY < 0) zoomIn();
-                  else zoomOut();
-                }
-              }}
-            >
-              {!imageLoaded && !imageError && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                  <Loader2 className="w-8 h-8 animate-spin text-stitch-primary" />
-                </div>
-              )}
-              {imageError ? (
-                <div className="w-full h-full flex items-center justify-center">
-                  <div className="text-center p-6 space-y-3 bg-surface-container rounded-2xl border border-outline-variant/50 max-w-sm">
-                    <AlertCircle className="w-10 h-10 text-error mx-auto opacity-80" />
-                    <p className="text-xs text-on-surface-variant">Failed to load image preview.</p>
-                    <div className="flex items-center justify-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setImageError(false);
-                          setImageLoaded(false);
-                          setActiveImgSrc(activeFile.url);
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-surface-container-high text-xs font-semibold text-on-surface hover:bg-surface-variant transition-colors"
-                      >
-                        Retry
-                      </button>
-                      <a
-                        href={activeFile.fallbackUrl || activeFile.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs text-stitch-primary hover:underline font-semibold"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" /> Open Direct URL
-                      </a>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="min-h-full min-w-full flex">
-                  <div className="m-auto flex items-center justify-center p-2">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={activeImgSrc || activeFile.url}
-                      alt={activeFile.title}
-                      onLoad={() => setImageLoaded(true)}
-                      onError={() => {
-                        if (activeFile.fallbackUrl && activeImgSrc !== activeFile.fallbackUrl) {
-                          setActiveImgSrc(activeFile.fallbackUrl);
-                          setImageLoaded(false);
-                        } else {
-                          setImageLoaded(true);
-                          setImageError(true);
-                        }
-                      }}
-                      onDoubleClick={() => setZoomScale((z) => (z > 1 ? 1 : 2))}
-                      style={{
-                        transform: `scale(${zoomScale}) rotate(${rotation}deg)`,
-                        transformOrigin: "center center",
-                      }}
-                      className={cn(
-                        "transition-transform duration-200 rounded-lg shadow-xl select-none",
-                        zoomScale <= 1
-                          ? "max-h-[calc(88dvh-10rem)] max-w-full object-contain cursor-zoom-in"
-                          : "max-h-[calc(88dvh-10rem)] max-w-full object-contain cursor-zoom-out"
-                      )}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Image Controls Toolbar */}
-              {imageLoaded && !imageError && (
-                <div className="sticky bottom-2 left-1/2 -translate-x-1/2 z-20 mx-auto w-fit flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-stitch-surface/95 backdrop-blur-md border border-outline-variant/60 shadow-xl">
-                  <button
-                    type="button"
-                    onClick={zoomOut}
-                    aria-label="Zoom out"
-                    title="Zoom Out"
-                    className="p-1.5 rounded-full hover:bg-surface-container-high text-on-surface transition-colors"
-                  >
-                    <ZoomOut className="w-3.5 h-3.5 text-stitch-primary" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setZoomScale(1);
-                      setRotation(0);
-                    }}
-                    title="Reset zoom and rotation"
-                    className="px-2 py-0.5 rounded-full hover:bg-surface-container-high text-on-surface text-[11px] font-mono font-semibold transition-colors"
-                  >
-                    {Math.round(zoomScale * 100)}%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={zoomIn}
-                    aria-label="Zoom in"
-                    title="Zoom In"
-                    className="p-1.5 rounded-full hover:bg-surface-container-high text-on-surface transition-colors"
-                  >
-                    <ZoomIn className="w-3.5 h-3.5 text-stitch-primary" />
-                  </button>
-                  <span className="h-3.5 w-px bg-outline-variant/60 mx-0.5" aria-hidden="true" />
-                  <button
-                    type="button"
-                    onClick={() => setRotation((r) => (r - 90 + 360) % 360)}
-                    aria-label="Rotate left"
-                    title="Rotate Left 90°"
-                    className="p-1.5 rounded-full hover:bg-surface-container-high text-on-surface transition-colors"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5 text-on-surface-variant" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRotation((r) => (r + 90) % 360)}
-                    aria-label="Rotate right"
-                    title="Rotate Right 90°"
-                    className="p-1.5 rounded-full hover:bg-surface-container-high text-on-surface transition-colors"
-                  >
-                    <RotateCw className="w-3.5 h-3.5 text-on-surface-variant" />
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
           {/* PDF PREVIEW */}
           {fileType === "pdf" && (
             <div className="w-full h-full flex flex-col p-3">
@@ -580,20 +867,6 @@ export function FilePreviewModal({
                   className="w-full h-full border-0"
                 />
               </div>
-            </div>
-          )}
-
-          {/* VIDEO PREVIEW */}
-          {fileType === "video" && (
-            <div className="w-full h-full flex items-center justify-center p-4">
-              <video
-                src={activeFile.url}
-                controls
-                autoPlay
-                className="max-h-full max-w-full rounded-xl shadow-2xl bg-black"
-              >
-                Your browser does not support video playback.
-              </video>
             </div>
           )}
 

@@ -43,6 +43,10 @@ export interface IChatMessage extends Document {
   readBy: IChatReadReceipt[];
   callMetadata?: IChatCallMetadata;
   editedAt?: Date | null;
+  pinnedAt?: Date | null;
+  pinnedBy?: Types.ObjectId | null;
+  viewOnce?: boolean;
+  viewOnceOpenedBy?: Types.ObjectId[];
   isDeleted: boolean;
   deletedAt?: Date | null;
   deletedForUserIds: Types.ObjectId[];
@@ -122,6 +126,13 @@ const ChatMessageSchema = new Schema<IChatMessage>(
     readBy: { type: [ChatReadReceiptSchema], default: [] },
     callMetadata: { type: ChatCallMetadataSchema, default: undefined },
     editedAt: { type: Date, default: null },
+    pinnedAt: { type: Date, default: null },
+    pinnedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    viewOnce: { type: Boolean, default: false },
+    viewOnceOpenedBy: {
+      type: [{ type: Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+    },
     isDeleted: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
     deletedForUserIds: {
@@ -133,6 +144,7 @@ const ChatMessageSchema = new Schema<IChatMessage>(
 );
 
 ChatMessageSchema.index({ conversationId: 1, createdAt: -1 });
+ChatMessageSchema.index({ conversationId: 1, pinnedAt: -1 });
 ChatMessageSchema.index({ "callMetadata.callId": 1 }, { sparse: true });
 
 export default mongoose.models.ChatMessage ||

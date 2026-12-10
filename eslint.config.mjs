@@ -26,6 +26,7 @@ const eslintConfig = defineConfig([
     "jest.config.ts",
     "jest.setup.ts",
     "__tests__/**",
+    "mobile-expo/**",
   ]),
   {
     rules: {

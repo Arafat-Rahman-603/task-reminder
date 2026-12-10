@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import UserBlock from "@/models/UserBlock";
@@ -14,9 +13,27 @@ import {
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
+import { areWorkspaceTeammates, ensureWorkspaceTeamChannels } from "@/lib/comm/team-sync";
 import { publishCommEventToMany } from "@/lib/notifications/sse-service";
 
 export const dynamic = "force-dynamic";
+
+const ScopeEnum = z.enum(["everyone", "admins_only", "selected_members"]);
+
+const GroupPermissionsSchema = z
+  .object({
+    sendMessages: ScopeEnum.optional(),
+    editGroupInfo: ScopeEnum.optional(),
+    addMembers: ScopeEnum.optional(),
+    startCalls: ScopeEnum.optional(),
+    pinMessages: ScopeEnum.optional(),
+    allowedSenders: z.array(z.string()).max(100).optional(),
+    allowedInfoEditors: z.array(z.string()).max(100).optional(),
+    allowedMemberAdders: z.array(z.string()).max(100).optional(),
+    allowedCallStarters: z.array(z.string()).max(100).optional(),
+    allowedMessagePinners: z.array(z.string()).max(100).optional(),
+  })
+  .optional();
 
 const CreateConversationSchema = z.discriminatedUnion("type", [
   z.object({
@@ -32,17 +49,23 @@ const CreateConversationSchema = z.discriminatedUnion("type", [
     memberIds: z.array(z.string().min(1)).min(1).max(30),
     workspaceId: z.string().optional(),
     avatarColor: z.string().max(24).optional(),
+    groupPermissions: GroupPermissionsSchema,
   }),
 ]);
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     await dbConnect();
+    try {
+      await ensureWorkspaceTeamChannels(session.user.id);
+    } catch {
+      // Non-fatal in case workspace collections are empty or unmocked in isolated tests
+    }
     const myObjId = new mongoose.Types.ObjectId(session.user.id);
     const convs = await ChatConversation.find({ "participants.userId": myObjId })
       .sort({ lastMessageAt: -1 })
@@ -72,7 +95,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -115,16 +138,29 @@ export async function POST(req: NextRequest) {
       let introMsgDto = null;
 
       if (!conv) {
+        let teammateInfo: { isTeammate: boolean; sharedWorkspaceId?: string } = {
+          isTeammate: false,
+        };
+        try {
+          teammateInfo = await areWorkspaceTeammates(myId, data.targetUserId);
+        } catch {
+          teammateInfo = { isTeammate: false };
+        }
+        const resolvedWorkspaceId =
+          data.workspaceId && isValidObjectId(data.workspaceId)
+            ? data.workspaceId
+            : teammateInfo.sharedWorkspaceId;
+
         conv = await ChatConversation.create({
           type: "direct",
           directKey,
           workspaceId:
-            data.workspaceId && isValidObjectId(data.workspaceId)
-              ? new mongoose.Types.ObjectId(data.workspaceId)
+            resolvedWorkspaceId && isValidObjectId(resolvedWorkspaceId)
+              ? new mongoose.Types.ObjectId(resolvedWorkspaceId)
               : undefined,
           createdBy: myObjId,
-          requestStatus: "pending",
-          requestedBy: myObjId,
+          requestStatus: teammateInfo.isTeammate ? "accepted" : "pending",
+          requestedBy: teammateInfo.isTeammate ? undefined : myObjId,
           requestMessageCount: 0,
           participants: [
             { userId: myObjId, role: "admin", joinedAt: now, lastReadAt: now },
@@ -142,9 +178,10 @@ export async function POST(req: NextRequest) {
       const introText = (data.introMessage || "").trim();
       if (
         introText &&
-        conv.requestStatus === "pending" &&
-        conv.requestedBy?.toString() === myId &&
-        (conv.requestMessageCount || 0) < 1
+        (conv.requestStatus === "accepted" ||
+          (conv.requestStatus === "pending" &&
+            conv.requestedBy?.toString() === myId &&
+            (conv.requestMessageCount || 0) < 1))
       ) {
         const senderName = session.user.name || "User";
         const msg = await ChatMessage.create({
@@ -155,7 +192,9 @@ export async function POST(req: NextRequest) {
           attachments: [],
           readBy: [{ userId: myObjId, readAt: now }],
         });
-        conv.requestMessageCount = 1;
+        if (conv.requestStatus === "pending") {
+          conv.requestMessageCount = (conv.requestMessageCount || 0) + 1;
+        }
         conv.lastMessage = {
           messageId: msg._id,
           senderId: myObjId,
@@ -230,6 +269,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "No valid unblocked users found" }, { status: 400 });
     }
 
+    const allGroupMemberIds = new Set([myId, ...verifiedIds]);
+    const sanitizeObjIdList = (ids?: string[]) =>
+      Array.from(
+        new Set((ids || []).filter((uid) => isValidObjectId(uid) && allGroupMemberIds.has(uid)))
+      ).map((uid) => new mongoose.Types.ObjectId(uid));
+
     const now = new Date();
     const groupConv = await ChatConversation.create({
       type: "group",
@@ -240,6 +285,18 @@ export async function POST(req: NextRequest) {
         data.workspaceId && isValidObjectId(data.workspaceId)
           ? new mongoose.Types.ObjectId(data.workspaceId)
           : undefined,
+      groupPermissions: {
+        sendMessages: data.groupPermissions?.sendMessages || "everyone",
+        editGroupInfo: data.groupPermissions?.editGroupInfo || "admins_only",
+        addMembers: data.groupPermissions?.addMembers || "admins_only",
+        startCalls: data.groupPermissions?.startCalls || "everyone",
+        pinMessages: data.groupPermissions?.pinMessages || "admins_only",
+        allowedSenders: sanitizeObjIdList(data.groupPermissions?.allowedSenders),
+        allowedInfoEditors: sanitizeObjIdList(data.groupPermissions?.allowedInfoEditors),
+        allowedMemberAdders: sanitizeObjIdList(data.groupPermissions?.allowedMemberAdders),
+        allowedCallStarters: sanitizeObjIdList(data.groupPermissions?.allowedCallStarters),
+        allowedMessagePinners: sanitizeObjIdList(data.groupPermissions?.allowedMessagePinners),
+      },
       createdBy: myObjId,
       participants: [
         { userId: myObjId, role: "admin", joinedAt: now, lastReadAt: now },

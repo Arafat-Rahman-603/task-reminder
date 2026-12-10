@@ -99,9 +99,12 @@ export interface IUser extends Document {
       voiceLang?: 'en-US' | 'bn-BD';
     };
     commSettings?: {
-      ringtone?: 'manageo_chime' | 'classic_ring' | 'crystal_marimba' | 'soft_piano' | 'digital_pulse' | 'silent';
+      ringtone?: 'manageo_chime' | 'classic_ring' | 'crystal_marimba' | 'soft_piano' | 'digital_pulse' | 'custom' | 'silent';
       ringtoneVolume?: number;
       muteMessageChime?: boolean;
+      customRingtoneUrl?: string;
+      customRingtonePublicId?: string;
+      customRingtoneName?: string;
     };
   };
   subscription?: {
@@ -230,11 +233,14 @@ const UserSchema: Schema = new Schema({
     commSettings: {
       ringtone: {
         type: String,
-        enum: ['manageo_chime', 'classic_ring', 'crystal_marimba', 'soft_piano', 'digital_pulse', 'silent'],
+        enum: ['manageo_chime', 'classic_ring', 'crystal_marimba', 'soft_piano', 'digital_pulse', 'custom', 'silent'],
         default: 'manageo_chime',
       },
       ringtoneVolume: { type: Number, default: 0.8 },
       muteMessageChime: { type: Boolean, default: false },
+      customRingtoneUrl: { type: String },
+      customRingtonePublicId: { type: String },
+      customRingtoneName: { type: String },
     }
   },
   subscription: {

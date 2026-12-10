@@ -9,9 +9,9 @@ import {
   ExternalLink,
   Phone,
   PhoneOff,
+  Radio,
   RotateCcw,
   ShieldAlert,
-  Sparkles,
   Volume2,
   VolumeX,
   X,
@@ -202,10 +202,10 @@ export function AiIncidentCallModal() {
         <div className="flex flex-col items-center text-center">
           <div className="relative mb-3 flex h-20 w-20 items-center justify-center">
             {!answered && (
-              <span className="absolute inset-0 animate-ping rounded-3xl bg-sky-400/30" />
+              <span className="absolute inset-0 animate-ping rounded-3xl bg-stitch-primary/30" />
             )}
-            <div className="relative flex h-20 w-20 items-center justify-center rounded-3xl border border-sky-400/35 bg-[#1b2940] text-sky-300 shadow-xl">
-              <Sparkles className={`h-9 w-9 ${speaking ? "animate-pulse" : ""}`} />
+            <div className="relative flex h-20 w-20 items-center justify-center rounded-3xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container shadow-xl">
+              <Radio className={`h-9 w-9 ${speaking ? "animate-pulse" : ""}`} />
             </div>
           </div>
 

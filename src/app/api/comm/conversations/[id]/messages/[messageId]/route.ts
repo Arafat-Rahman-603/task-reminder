@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import ChatMessage from "@/models/ChatMessage";
-import { deleteAttachments } from "@/actions/cloudinary.actions";
+import { destroyCloudinaryAttachments } from "@/lib/comm/cloudinary-cleanup";
 import {
   assertConversationMember,
   getParticipantEntry,
@@ -13,6 +12,7 @@ import {
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
+import { hasGroupPermission } from "@/lib/comm/permissions";
 import { publishCommEventToMany } from "@/lib/notifications/sse-service";
 
 export const dynamic = "force-dynamic";
@@ -20,6 +20,7 @@ export const dynamic = "force-dynamic";
 const PatchMessageSchema = z.object({
   content: z.string().trim().min(1).max(5000).optional(),
   emoji: z.string().trim().min(1).max(16).optional(),
+  pinned: z.boolean().optional(),
 });
 
 export async function PATCH(
@@ -27,7 +28,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string; messageId: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -39,8 +40,13 @@ export async function PATCH(
 
     const body = await req.json().catch(() => null);
     const parsed = PatchMessageSchema.safeParse(body);
-    if (!parsed.success || (!parsed.data.content && !parsed.data.emoji)) {
-      return NextResponse.json({ error: "Provide content or emoji" }, { status: 400 });
+    if (
+      !parsed.success ||
+      (parsed.data.content === undefined &&
+        parsed.data.emoji === undefined &&
+        parsed.data.pinned === undefined)
+    ) {
+      return NextResponse.json({ error: "Provide content, emoji, or pinned" }, { status: 400 });
     }
 
     await dbConnect();
@@ -73,6 +79,28 @@ export async function PATCH(
         conv.lastMessage.text = parsed.data.content.slice(0, 160);
         await conv.save();
       }
+
+      const [dto] = await serializeMessages([msg.toObject() as unknown as Record<string, unknown>]);
+      publishCommEventToMany(audience, {
+        type: "chat:message_updated",
+        conversationId: id,
+        message: dto,
+      });
+
+      return NextResponse.json({ message: dto });
+    }
+
+    if (parsed.data.pinned !== undefined) {
+      if (conv.type === "group" && !hasGroupPermission(conv, myId, "pinMessages")) {
+        return NextResponse.json(
+          { error: "You do not have permission to pin messages in this group" },
+          { status: 403 }
+        );
+      }
+
+      msg.pinnedAt = parsed.data.pinned ? new Date() : null;
+      msg.pinnedBy = parsed.data.pinned ? new mongoose.Types.ObjectId(myId) : null;
+      await msg.save();
 
       const [dto] = await serializeMessages([msg.toObject() as unknown as Record<string, unknown>]);
       publishCommEventToMany(audience, {
@@ -133,7 +161,7 @@ export async function DELETE(
   context: { params: Promise<{ id: string; messageId: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -180,7 +208,7 @@ export async function DELETE(
     }
 
     if (msg.attachments?.length > 0) {
-      await deleteAttachments(msg.attachments).catch((err) =>
+      await destroyCloudinaryAttachments(msg.attachments).catch((err) =>
         console.warn("[Comm Message DELETE] Cloudinary cleanup warning:", err)
       );
     }

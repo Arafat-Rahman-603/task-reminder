@@ -103,6 +103,16 @@ interface PlanItem {
   [key: string]: unknown;
 }
 
+interface UpgradeRequestItem {
+  _id: string;
+  requestedPlan: string;
+  price?: string;
+  billingCycle?: string;
+  status: "pending" | "approved" | "rejected";
+  adminNotes?: string;
+  createdAt: string;
+}
+
 interface CustomizerConfig {
   basePrice: number;
   baseIncludedSections: number;
@@ -166,7 +176,8 @@ export default function ProfilePage() {
   const [upgradeLoading, setUpgradeLoading] = useState(false);
   const [upgradeSuccess, setUpgradeSuccess] = useState(false);
   const [upgradeError, setUpgradeError] = useState("");
-  const [_alreadyRequested, setAlreadyRequested] = useState(false);
+  const [upgradeRequests, setUpgradeRequests] = useState<UpgradeRequestItem[]>([]);
+  const [cancelingReqId, setCancelingReqId] = useState<string | null>(null);
 
   // Custom Plan Builder State
   const [showCustomizer, setShowCustomizer] = useState(true);
@@ -185,17 +196,12 @@ export default function ProfilePage() {
   });
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      setTimeout(() => {
-        setAlreadyRequested(localStorage.getItem("upgrade_request_sent") === "true");
-      }, 0);
-    }
-    
     Promise.all([
       fetch("/api/user/profile").then((r) => r.json()),
       fetch("/api/plans").then((r) => r.json()).catch(() => ({ plans: [] })),
+      fetch("/api/upgrade-request").then((r) => (r.ok ? r.json() : { requests: [] })).catch(() => ({ requests: [] })),
     ])
-      .then(([profileData, plansData]) => {
+      .then(([profileData, plansData, upgradeReqData]) => {
         if (profileData.user) {
           setUser(profileData.user);
           setNewName(profileData.user.name);
@@ -207,6 +213,9 @@ export default function ProfilePage() {
         }
         if (plansData.customizerConfig) {
           setCustomizerConfig(plansData.customizerConfig);
+        }
+        if (Array.isArray(upgradeReqData?.requests)) {
+          setUpgradeRequests(upgradeReqData.requests);
         }
       })
       .finally(() => setLoading(false));
@@ -470,14 +479,38 @@ export default function ProfilePage() {
       }
       
       setUpgradeSuccess(true);
+      if (data.request) {
+        setUpgradeRequests((prev) => [
+          data.request as UpgradeRequestItem,
+          ...prev.filter((r) => r._id !== (data.request as UpgradeRequestItem)._id),
+        ]);
+      }
       if (typeof window !== "undefined") {
         localStorage.setItem("upgrade_request_sent", "true");
-        setAlreadyRequested(true);
       }
     } catch (err: unknown) {
       setUpgradeError(err instanceof Error ? err.message : "Failed to send request");
     } finally {
       setUpgradeLoading(false);
+    }
+  };
+
+  const handleCancelUpgradeRequest = async (reqId: string) => {
+    if (cancelingReqId) return;
+    setCancelingReqId(reqId);
+    try {
+      const res = await fetch(`/api/upgrade-request?id=${encodeURIComponent(reqId)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        setUpgradeRequests((prev) => prev.filter((r) => r._id !== reqId));
+        showMessage("Pending upgrade request cancelled");
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showMessage(data.error || "Failed to cancel request", "error");
+      }
+    } finally {
+      setCancelingReqId(null);
     }
   };
 
@@ -560,9 +593,9 @@ export default function ProfilePage() {
             <ShieldCheck className="w-3.5 h-3.5 text-success" />
             App Member
           </p>
-          <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+          <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-2">
             <span className="text-[11px] font-medium text-on-surface-variant mr-1">
-              Default avatars:
+              Character avatars:
             </span>
             {AVATAR_PRESET_IDS.map((pid) => {
               const cfg = AVATAR_PRESETS[pid];
@@ -573,16 +606,19 @@ export default function ProfilePage() {
                   type="button"
                   onClick={() => void handleSelectAvatarPreset(pid)}
                   title={cfg.label}
-                  className={`h-6 w-6 rounded-full transition-transform hover:scale-110 ${
+                  className={`rounded-full transition-transform hover:scale-110 ${
                     isSelected
                       ? "ring-2 ring-stitch-primary ring-offset-2 ring-offset-surface-container-low scale-110"
                       : "opacity-85 hover:opacity-100"
                   }`}
-                  style={{
-                    background: `linear-gradient(135deg, ${cfg.from}, ${cfg.to})`,
-                  }}
                   aria-label={`Select ${cfg.label} avatar`}
-                />
+                >
+                  <CommAvatar
+                    name={cfg.label}
+                    avatarUrl={`preset:${pid}`}
+                    size="sm"
+                  />
+                </button>
               );
             })}
           </div>
@@ -1080,6 +1116,78 @@ export default function ProfilePage() {
           );
         })()}
 
+        {/* Upgrade Request Status Tracker */}
+        {upgradeRequests.length > 0 && (
+          <div className="rounded-2xl border border-outline-variant/60 bg-surface-container-high/50 p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-on-surface flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-stitch-primary" />
+                <span>Your Upgrade Requests ({upgradeRequests.length})</span>
+              </h3>
+              <span className="text-[11px] text-on-surface-variant">
+                Live admin review status
+              </span>
+            </div>
+            <div className="space-y-2">
+              {upgradeRequests.map((reqItem) => {
+                const isPending = reqItem.status === "pending";
+                const isApproved = reqItem.status === "approved";
+                return (
+                  <div
+                    key={reqItem._id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-outline-variant/40 bg-surface-container px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-on-surface truncate">
+                          {reqItem.requestedPlan}
+                        </span>
+                        <span className="font-mono text-[11px] text-stitch-primary font-semibold">
+                          {reqItem.price || "$0"}/{reqItem.billingCycle || "monthly"}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                            isPending
+                              ? "bg-amber-500/15 text-amber-500 border border-amber-500/30"
+                              : isApproved
+                                ? "bg-emerald-500/15 text-emerald-500 border border-emerald-500/30"
+                                : "bg-error/15 text-error border border-error/30"
+                          }`}
+                        >
+                          {isPending && (
+                            <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
+                          )}
+                          <span>
+                            {isPending
+                              ? "Pending Review"
+                              : isApproved
+                                ? "Approved"
+                                : "Declined"}
+                          </span>
+                        </span>
+                      </div>
+                      <p suppressHydrationWarning className="text-[11px] text-on-surface-variant">
+                        Submitted {formatDateLong(new Date(reqItem.createdAt))}
+                        {reqItem.adminNotes ? ` · ${reqItem.adminNotes}` : ""}
+                      </p>
+                    </div>
+                    {isPending && (
+                      <button
+                        type="button"
+                        disabled={cancelingReqId === reqItem._id}
+                        onClick={() => void handleCancelUpgradeRequest(reqItem._id)}
+                        className="shrink-0 self-start sm:self-center rounded-lg border border-outline-variant/60 bg-surface-container-high px-2.5 py-1 text-[11px] font-semibold text-on-surface-variant hover:text-error hover:border-error/40 transition-colors disabled:opacity-50"
+                      >
+                        {cancelingReqId === reqItem._id ? "Cancelling..." : "Cancel Request"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* All Plans Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {(plans.length > 0 ? plans : [
@@ -1119,6 +1227,14 @@ export default function ProfilePage() {
           ]).map((plan: PlanItem) => {
             const currentPlanSlug = user?.subscription?.plan || "free";
             const isCurrentPlan = currentPlanSlug.toLowerCase() === (plan.slug || "").toLowerCase();
+            const pendingForPlan = upgradeRequests.find((r) => {
+              if (r.status !== "pending") return false;
+              const reqName = r.requestedPlan.trim().toLowerCase();
+              return (
+                reqName === String(plan.name || "").trim().toLowerCase() ||
+                reqName === String(plan.slug || "").trim().toLowerCase()
+              );
+            });
 
             // Safe period formatting
             const cleanPeriod = (() => {
@@ -1147,11 +1263,15 @@ export default function ProfilePage() {
                         {plan.description}
                       </p>
                     </div>
-                    {isCurrentPlan && (
+                    {isCurrentPlan ? (
                       <span className="px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-full shrink-0">
                         Active
                       </span>
-                    )}
+                    ) : pendingForPlan ? (
+                      <span className="px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide bg-amber-500/20 text-amber-500 border border-amber-500/30 rounded-full shrink-0">
+                        Pending
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className="flex items-baseline gap-1">
@@ -1197,6 +1317,10 @@ export default function ProfilePage() {
                           {formatSubscriptionValidity(user.subscription)}
                         </div>
                       </div>
+                    </div>
+                  ) : pendingForPlan ? (
+                    <div className="w-full py-2 text-center text-xs font-bold text-amber-500 bg-amber-500/10 rounded-xl border border-amber-500/30">
+                      ⏳ Pending Admin Approval
                     </div>
                   ) : (
                     <button

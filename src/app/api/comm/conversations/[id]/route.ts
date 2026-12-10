@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import ChatConversation from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
-import { deleteAttachments } from "@/actions/cloudinary.actions";
+import { destroyCloudinaryAttachments } from "@/lib/comm/cloudinary-cleanup";
 import {
   assertConversationMember,
   getParticipantEntry,
@@ -16,8 +15,15 @@ import {
   isValidObjectId,
 } from "@/lib/comm/server-helpers";
 import { publishCommEventToMany } from "@/lib/notifications/sse-service";
+import {
+  ALL_ALLOWLIST_KEYS,
+  hasGroupPermission,
+  normalizeGroupPermissions,
+} from "@/lib/comm/permissions";
 
 export const dynamic = "force-dynamic";
+
+const ScopeEnum = z.enum(["everyone", "admins_only", "selected_members"]);
 
 const UpdateConversationSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
@@ -28,14 +34,34 @@ const UpdateConversationSchema = z.object({
   muted: z.boolean().optional(),
   pinned: z.boolean().optional(),
   requestAction: z.enum(["accept", "decline"]).optional(),
+  groupPermissions: z
+    .object({
+      sendMessages: ScopeEnum.optional(),
+      editGroupInfo: ScopeEnum.optional(),
+      addMembers: ScopeEnum.optional(),
+      startCalls: ScopeEnum.optional(),
+      pinMessages: ScopeEnum.optional(),
+      allowedSenders: z.array(z.string()).max(100).optional(),
+      allowedInfoEditors: z.array(z.string()).max(100).optional(),
+      allowedMemberAdders: z.array(z.string()).max(100).optional(),
+      allowedCallStarters: z.array(z.string()).max(100).optional(),
+      allowedMessagePinners: z.array(z.string()).max(100).optional(),
+    })
+    .optional(),
+  updateMemberRole: z
+    .object({
+      userId: z.string().min(1),
+      role: z.enum(["admin", "member"]),
+    })
+    .optional(),
 });
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -63,7 +89,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -136,6 +162,20 @@ export async function PATCH(
       }
       conv.participants = conv.participants.filter((p) => p.userId.toString() !== myId);
       removedUserId = myId;
+      if (conv.groupPermissions) {
+        const currentPerms = normalizeGroupPermissions(conv.groupPermissions);
+        for (const key of ALL_ALLOWLIST_KEYS) {
+          currentPerms[key] = currentPerms[key].filter((id) => id !== myId);
+        }
+        conv.set("groupPermissions", {
+          ...currentPerms,
+          allowedSenders: currentPerms.allowedSenders.map((id) => new mongoose.Types.ObjectId(id)),
+          allowedInfoEditors: currentPerms.allowedInfoEditors.map((id) => new mongoose.Types.ObjectId(id)),
+          allowedMemberAdders: currentPerms.allowedMemberAdders.map((id) => new mongoose.Types.ObjectId(id)),
+          allowedCallStarters: currentPerms.allowedCallStarters.map((id) => new mongoose.Types.ObjectId(id)),
+          allowedMessagePinners: currentPerms.allowedMessagePinners.map((id) => new mongoose.Types.ObjectId(id)),
+        });
+      }
       systemNote = `${session.user.name || "A member"} left the group`;
       if (
         conv.participants.length > 0 &&
@@ -145,22 +185,39 @@ export async function PATCH(
       }
     }
 
-    const wantsGroupAdminChange =
-      data.name !== undefined ||
-      data.description !== undefined ||
-      (data.addMemberIds && data.addMemberIds.length > 0) ||
-      Boolean(data.removeMemberId);
+    const wantsInfoEdit = data.name !== undefined || data.description !== undefined;
+    const wantsAddMembers = Boolean(data.addMemberIds && data.addMemberIds.length > 0);
+    const wantsAdminOnlyChange =
+      Boolean(data.removeMemberId) ||
+      Boolean(data.groupPermissions) ||
+      Boolean(data.updateMemberRole);
 
-    if (wantsGroupAdminChange) {
+    if (wantsInfoEdit || wantsAddMembers || wantsAdminOnlyChange) {
       if (conv.type !== "group") {
         return NextResponse.json(
-          { error: "Only group conversations support renaming or member edits" },
+          { error: "Only group conversations support renaming, permissions, or member edits" },
           { status: 400 }
         );
       }
-      if (myEntry.role !== "admin") {
+
+      const isAdmin = myEntry.role === "admin";
+      const currentPerms = normalizeGroupPermissions(conv.groupPermissions);
+
+      if (wantsAdminOnlyChange && !isAdmin) {
         return NextResponse.json(
-          { error: "Only group admins can update group settings or members" },
+          { error: "Only group admins can update group permissions, roles, or remove members" },
+          { status: 403 }
+        );
+      }
+      if (wantsInfoEdit && !hasGroupPermission(conv, myId, "editGroupInfo")) {
+        return NextResponse.json(
+          { error: "You do not have permission to edit group info" },
+          { status: 403 }
+        );
+      }
+      if (wantsAddMembers && !hasGroupPermission(conv, myId, "addMembers")) {
+        return NextResponse.json(
+          { error: "You do not have permission to add members to this group" },
           { status: 403 }
         );
       }
@@ -171,6 +228,53 @@ export async function PATCH(
       }
       if (data.description !== undefined) {
         conv.description = data.description;
+      }
+
+      if (data.groupPermissions) {
+        const participantSet = new Set(getParticipantUserIds(conv));
+        const cleanIds = (rawIds: string[] | undefined, fallback: string[]) =>
+          Array.from(
+            new Set(
+              (rawIds ?? fallback).filter((uid) => isValidObjectId(uid) && participantSet.has(uid))
+            )
+          ).map((uid) => new mongoose.Types.ObjectId(uid));
+
+        conv.set("groupPermissions", {
+          sendMessages: data.groupPermissions.sendMessages ?? currentPerms.sendMessages,
+          editGroupInfo: data.groupPermissions.editGroupInfo ?? currentPerms.editGroupInfo,
+          addMembers: data.groupPermissions.addMembers ?? currentPerms.addMembers,
+          startCalls: data.groupPermissions.startCalls ?? currentPerms.startCalls,
+          pinMessages: data.groupPermissions.pinMessages ?? currentPerms.pinMessages,
+          allowedSenders: cleanIds(data.groupPermissions.allowedSenders, currentPerms.allowedSenders),
+          allowedInfoEditors: cleanIds(data.groupPermissions.allowedInfoEditors, currentPerms.allowedInfoEditors),
+          allowedMemberAdders: cleanIds(data.groupPermissions.allowedMemberAdders, currentPerms.allowedMemberAdders),
+          allowedCallStarters: cleanIds(data.groupPermissions.allowedCallStarters, currentPerms.allowedCallStarters),
+          allowedMessagePinners: cleanIds(data.groupPermissions.allowedMessagePinners, currentPerms.allowedMessagePinners),
+        });
+        systemNote = `${session.user.name || "Admin"} updated group permissions`;
+      }
+
+      if (data.updateMemberRole) {
+        const targetUid = data.updateMemberRole.userId;
+        const targetParticipant = conv.participants.find(
+          (p) => p.userId.toString() === targetUid
+        );
+        if (!targetParticipant) {
+          return NextResponse.json({ error: "Member not found in group" }, { status: 404 });
+        }
+        const adminCount = conv.participants.filter((p) => p.role === "admin").length;
+        if (
+          targetParticipant.role === "admin" &&
+          data.updateMemberRole.role === "member" &&
+          adminCount <= 1
+        ) {
+          return NextResponse.json(
+            { error: "Cannot demote the last remaining group admin" },
+            { status: 400 }
+          );
+        }
+        targetParticipant.role = data.updateMemberRole.role;
+        systemNote = `${session.user.name || "Admin"} updated a member role to ${data.updateMemberRole.role}`;
       }
 
       if (data.addMemberIds && data.addMemberIds.length > 0) {
@@ -209,6 +313,20 @@ export async function PATCH(
           conv.participants = conv.participants.filter(
             (p) => p.userId.toString() !== targetUid
           );
+          if (conv.groupPermissions) {
+            const updatedPerms = normalizeGroupPermissions(conv.groupPermissions);
+            for (const key of ALL_ALLOWLIST_KEYS) {
+              updatedPerms[key] = updatedPerms[key].filter((id) => id !== targetUid);
+            }
+            conv.set("groupPermissions", {
+              ...updatedPerms,
+              allowedSenders: updatedPerms.allowedSenders.map((id) => new mongoose.Types.ObjectId(id)),
+              allowedInfoEditors: updatedPerms.allowedInfoEditors.map((id) => new mongoose.Types.ObjectId(id)),
+              allowedMemberAdders: updatedPerms.allowedMemberAdders.map((id) => new mongoose.Types.ObjectId(id)),
+              allowedCallStarters: updatedPerms.allowedCallStarters.map((id) => new mongoose.Types.ObjectId(id)),
+              allowedMessagePinners: updatedPerms.allowedMessagePinners.map((id) => new mongoose.Types.ObjectId(id)),
+            });
+          }
           removedUserId = targetUid;
           systemNote = `${session.user.name || "Admin"} removed a member`;
         }
@@ -245,7 +363,7 @@ export async function PATCH(
         .lean();
       const allAtts = msgsWithAtts.flatMap((m) => m.attachments || []);
       if (allAtts.length > 0) {
-        await deleteAttachments(allAtts).catch((err) =>
+        await destroyCloudinaryAttachments(allAtts).catch((err) =>
           console.warn("[Comm Conversation PATCH] Cloudinary cleanup warning:", err)
         );
       }
@@ -282,11 +400,11 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
@@ -296,6 +414,13 @@ export async function DELETE(
     const conv = await assertConversationMember(id, session.user.id);
     if (!conv) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    if (conv.isWorkspaceChannel) {
+      return NextResponse.json(
+        { error: "Built-in Team Workspace channels cannot be deleted directly" },
+        { status: 403 }
+      );
     }
 
     const myEntry = getParticipantEntry(conv, session.user.id);
@@ -316,7 +441,7 @@ export async function DELETE(
 
     const allAtts = msgsWithAtts.flatMap((m) => m.attachments || []);
     if (allAtts.length > 0) {
-      await deleteAttachments(allAtts).catch((err) =>
+      await destroyCloudinaryAttachments(allAtts).catch((err) =>
         console.warn("[Comm Conversation DELETE] Cloudinary cleanup warning:", err)
       );
     }

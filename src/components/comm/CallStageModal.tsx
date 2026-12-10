@@ -2,9 +2,13 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Briefcase,
   Check,
   ChevronDown,
+  ChevronUp,
+  ClipboardCopy,
   Copy,
+  FileText,
   Hand,
   LayoutGrid,
   Lock,
@@ -13,12 +17,13 @@ import {
   Mic,
   MicOff,
   MonitorUp,
+  Phone,
   PhoneOff,
+  Search,
   Send,
   Settings2,
   Share2,
   Smile,
-  Sparkles,
   Unlock,
   UserX,
   Users,
@@ -29,6 +34,7 @@ import {
 import { useComm } from "@/context/CommContext";
 import { CommAvatar } from "@/components/comm/CommAvatar";
 import type {
+  ActiveCallDTO,
   CallParticipantDTO,
   CommConversationDTO,
   CommMessageDTO,
@@ -45,12 +51,34 @@ function formatCallDuration(seconds: number): string {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
+function formatBulletMinutes(
+  title: string,
+  agenda: string | undefined,
+  rawNotes: string
+): string {
+  const lines = rawNotes
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (/^[-*•]\s+/.test(line) ? line : `- ${line}`));
+
+  const parts = [`**Meeting Minutes: ${title}**`];
+  if (agenda?.trim()) {
+    parts.push(`Agenda: ${agenda.trim()}`);
+  }
+  if (lines.length > 0) {
+    parts.push(lines.join("\n"));
+  }
+  return parts.join("\n\n");
+}
+
 interface VideoTileProps {
   participant: CallParticipantDTO;
   stream: MediaStream | null;
   isLocal: boolean;
   isScreenSpotlight?: boolean;
   compact?: boolean;
+  fullBleed?: boolean;
 }
 
 function VideoTile({
@@ -59,6 +87,7 @@ function VideoTile({
   isLocal,
   isScreenSpotlight = false,
   compact = false,
+  fullBleed = false,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -84,11 +113,13 @@ function VideoTile({
   return (
     <div
       className={`relative flex items-center justify-center overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low shadow-sm ${
-        isScreenSpotlight
-          ? "h-full min-h-[260px] w-full"
-          : compact
-            ? "aspect-video h-28 shrink-0 w-48"
-            : "aspect-video h-full min-h-[180px] w-full"
+        fullBleed
+          ? "h-full min-h-[280px] w-full"
+          : isScreenSpotlight
+            ? "h-full min-h-[260px] w-full"
+            : compact
+              ? "aspect-video h-28 w-48 shrink-0"
+              : "aspect-video h-full min-h-[180px] w-full"
       }`}
     >
       <video
@@ -99,7 +130,7 @@ function VideoTile({
         className={
           hasLiveVideo
             ? `h-full w-full ${
-                isScreenSpotlight ? "object-contain bg-black/90" : "object-cover"
+                isScreenSpotlight ? "bg-surface-container-lowest object-contain" : "object-cover"
               } ${isLocal && !participant.media.screenSharing && !isScreenSpotlight ? "scale-x-[-1]" : ""}`
             : "pointer-events-none absolute h-px w-px opacity-0"
         }
@@ -111,8 +142,8 @@ function VideoTile({
             name={participant.name}
             userId={participant.userId}
             avatarUrl={participant.avatarUrl}
-            size={compact ? "md" : "lg"}
-            shape="squircle"
+            size={fullBleed ? "xl" : compact ? "md" : "lg"}
+            shape={fullBleed ? "circle" : "squircle"}
           />
           {!compact && (
             <span className="text-xs text-on-surface-variant">Camera off</span>
@@ -129,7 +160,7 @@ function VideoTile({
           </span>
         )}
         {participant.media.handRaised && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-white shadow">
+          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-slate-950 shadow">
             <Hand className="h-3 w-3" />
             <span>Hand raised</span>
           </span>
@@ -160,12 +191,77 @@ function VideoTile({
   );
 }
 
+function SelfPreviewPip({
+  participant,
+  stream,
+}: {
+  participant: CallParticipantDTO;
+  stream: MediaStream | null;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    return () => {
+      if (el.srcObject) {
+        el.srcObject = null;
+      }
+    };
+  }, [stream]);
+
+  const hasLiveVideo = Boolean(
+    stream &&
+      stream.getVideoTracks().some((t) => t.readyState === "live" && t.enabled) &&
+      participant.media.videoEnabled
+  );
+
+  return (
+    <div className="absolute bottom-4 right-4 z-20 aspect-video w-32 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high shadow-2xl sm:w-44">
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        className={
+          hasLiveVideo
+            ? "h-full w-full scale-x-[-1] object-cover"
+            : "pointer-events-none absolute h-px w-px opacity-0"
+        }
+      />
+      {!hasLiveVideo && (
+        <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-surface-container">
+          <CommAvatar
+            name={participant.name}
+            userId={participant.userId}
+            avatarUrl={participant.avatarUrl}
+            size="sm"
+          />
+          <span className="text-[10px] font-medium text-on-surface-variant">Camera off</span>
+        </div>
+      )}
+      <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between gap-1">
+        <span className="truncate rounded-md bg-surface-container-highest/90 px-1.5 py-0.5 text-[10px] font-medium text-on-surface backdrop-blur-sm">
+          You
+        </span>
+        {!participant.media.audioEnabled && (
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-error text-on-error">
+            <MicOff className="h-2.5 w-2.5" />
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const CALL_REACTIONS = ["👍", "❤️", "😂", "👏", "🔥", "🎉"];
 
-export function CallStageModal() {
+function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
   const {
     currentUser,
-    activeCall,
     isMinimized,
     setIsMinimized,
     localStream,
@@ -186,11 +282,16 @@ export function CallStageModal() {
     switchVideoDevice,
     toggleRoomLock,
     kickParticipant,
+    muteAllParticipants,
   } = useComm();
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [upgradedToPro, setUpgradedToPro] = useState(false);
   const [layoutMode, setLayoutMode] = useState<"auto" | "gallery">("auto");
-  const [drawerTab, setDrawerTab] = useState<"closed" | "participants" | "chat">("closed");
+  const [drawerTab, setDrawerTab] = useState<
+    "closed" | "participants" | "chat" | "notes"
+  >("closed");
+  const [showAgenda, setShowAgenda] = useState(true);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showDeviceMenu, setShowDeviceMenu] = useState(false);
   const [showShareSheet, setShowShareSheet] = useState(false);
@@ -209,11 +310,17 @@ export function CallStageModal() {
 
   // Share to chat picker state
   const [shareConversations, setShareConversations] = useState<CommConversationDTO[]>([]);
+  const [shareSearchQuery, setShareSearchQuery] = useState("");
   const [sharedToIds, setSharedToIds] = useState<Record<string, boolean>>({});
+
+  // Meeting Notes state (Pro Mode)
+  const [meetingNotes, setMeetingNotes] = useState("");
+  const [copiedMinutes, setCopiedMinutes] = useState(false);
+  const [postingMinutes, setPostingMinutes] = useState(false);
+  const [postedMinutes, setPostedMinutes] = useState(false);
 
   // Elapsed timer
   useEffect(() => {
-    if (!activeCall) return;
     const update = () => {
       setElapsedSeconds(Math.max(0, Math.floor((Date.now() - activeCall.startedAt) / 1000)));
     };
@@ -223,7 +330,7 @@ export function CallStageModal() {
       window.clearTimeout(initTimer);
       window.clearInterval(timer);
     };
-  }, [activeCall]);
+  }, [activeCall.startedAt]);
 
   // Enumerate media devices when settings menu is opened
   useEffect(() => {
@@ -250,7 +357,9 @@ export function CallStageModal() {
       .then((data: { conversations?: CommConversationDTO[] } | null) => {
         if (!cancelled && data?.conversations) {
           setShareConversations(
-            data.conversations.filter((c) => c.requestStatus === "accepted" && !c.isBlockedByMe && !c.isBlockedByPeer)
+            data.conversations.filter(
+              (c) => c.requestStatus === "accepted" && !c.isBlockedByMe && !c.isBlockedByPeer
+            )
           );
         }
       })
@@ -262,7 +371,7 @@ export function CallStageModal() {
 
   // Load recent conversation messages if user opens In-Call Chat tab
   useEffect(() => {
-    const convId = activeCall?.conversationId;
+    const convId = activeCall.conversationId;
     if (!convId || drawerTab !== "chat") return;
 
     let cancelled = false;
@@ -289,10 +398,9 @@ export function CallStageModal() {
       cancelled = true;
       unsub();
     };
-  }, [activeCall?.conversationId, drawerTab]);
+  }, [activeCall.conversationId, drawerTab]);
 
   const participantsList = useMemo<CallParticipantDTO[]>(() => {
-    if (!activeCall) return [];
     const hasMe = activeCall.participants.some((p) => p.userId === currentUser.id);
     const list = activeCall.participants.map((p) =>
       p.userId === currentUser.id ? { ...p, media: localMedia } : p
@@ -309,7 +417,38 @@ export function CallStageModal() {
     return list;
   }, [activeCall, currentUser, localMedia]);
 
-  if (!activeCall) return null;
+  const filteredShareConversations = useMemo(() => {
+    const q = shareSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const matched = shareConversations.filter((c) => {
+      if (c.name.toLowerCase().includes(q)) return true;
+      if (c.description && c.description.toLowerCase().includes(q)) return true;
+      return c.participants.some(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          (p.email && p.email.toLowerCase().includes(q))
+      );
+    });
+    return matched.slice(0, 20);
+  }, [shareConversations, shareSearchQuery]);
+
+  const isProfessionalMode =
+    activeCall.callCategory === "professional" || activeCall.isGroup || upgradedToPro;
+
+  const meParticipant =
+    participantsList.find((p) => p.userId === currentUser.id) || {
+      userId: currentUser.id,
+      name: currentUser.name,
+      avatarUrl: currentUser.avatarUrl,
+      joinedAt: activeCall.startedAt,
+      media: localMedia,
+    };
+  const remotePeer = participantsList.find((p) => p.userId !== currentUser.id);
+  const directPeerName =
+    remotePeer?.name ||
+    (activeCall.hostId !== currentUser.id ? activeCall.hostName : activeCall.title);
+
+  const raisedHandParticipants = participantsList.filter((p) => p.media.handRaised);
 
   const meetUrl =
     typeof window !== "undefined"
@@ -393,11 +532,58 @@ export function CallStageModal() {
     }
   };
 
+  const handleCopyMinutes = () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    const formatted = formatBulletMinutes(activeCall.title, activeCall.agenda, meetingNotes);
+    void navigator.clipboard.writeText(formatted).then(() => {
+      setCopiedMinutes(true);
+      window.setTimeout(() => setCopiedMinutes(false), 2000);
+    });
+  };
+
+  const handlePostMinutesToChat = async () => {
+    const convId = activeCall.conversationId;
+    if (!convId || postingMinutes || (!meetingNotes.trim() && !activeCall.agenda?.trim())) return;
+    setPostingMinutes(true);
+    try {
+      const formatted = formatBulletMinutes(activeCall.title, activeCall.agenda, meetingNotes);
+      const res = await fetch(
+        `/api/comm/conversations/${encodeURIComponent(convId)}/messages`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: formatted }),
+        }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { message?: CommMessageDTO };
+        if (data.message) {
+          setInCallMessages((prev) =>
+            prev.some((m) => m.id === data.message!.id) ? prev : [...prev, data.message!]
+          );
+        }
+        setPostedMinutes(true);
+        window.setTimeout(() => setPostedMinutes(false), 2400);
+      }
+    } finally {
+      setPostingMinutes(false);
+    }
+  };
+
   const remotePresenter = participantsList.find(
     (p) => p.userId !== currentUser.id && p.media.screenSharing
   );
   const useSpotlight =
     layoutMode === "auto" && (Boolean(localScreenStream) || Boolean(remotePresenter));
+
+  const anyVideoActive =
+    Boolean(localScreenStream) ||
+    Boolean(remotePresenter) ||
+    participantsList.some((p) => p.media.videoEnabled || p.media.screenSharing) ||
+    Boolean(localStream?.getVideoTracks().some((t) => t.readyState === "live" && t.enabled)) ||
+    Object.values(remoteStreams).some((s) =>
+      s.getVideoTracks().some((t) => t.readyState === "live" && t.enabled)
+    );
 
   const gridColsClass =
     participantsList.length <= 1
@@ -418,12 +604,12 @@ export function CallStageModal() {
           {activeCall.mode === "video" ? (
             <Video className="h-4 w-4" />
           ) : (
-            <Mic className="h-4 w-4" />
+            <Phone className="h-4 w-4" />
           )}
         </div>
         <div className="min-w-0 max-w-[160px]">
           <p className="truncate text-xs font-semibold text-on-surface">
-            {activeCall.title}
+            {isProfessionalMode ? activeCall.title : directPeerName}
           </p>
           <p className="text-[11px] text-on-surface-variant">
             {formatCallDuration(elapsedSeconds)} · {participantsList.length} in call
@@ -469,94 +655,269 @@ export function CallStageModal() {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-stitch-background text-on-surface">
-      {/* Header Bar */}
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant/40 bg-surface-container-low/90 px-4 py-3 backdrop-blur-md">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-sky-400/25 bg-[#1b2940] text-sky-300 shadow-inner">
-            {activeCall.mode === "video" ? (
-              <Video className="h-4 w-4" />
-            ) : (
-              <Sparkles className="h-4 w-4" />
-            )}
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="truncate text-sm font-semibold text-on-surface md:text-base">
-                {activeCall.title}
-              </h2>
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-500">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-                {formatCallDuration(elapsedSeconds)}
-              </span>
-              {activeCall.isLocked && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-500">
-                  <Lock className="h-3 w-3" />
-                  <span>Locked</span>
-                </span>
+    <div className="fixed inset-0 z-50 flex flex-col bg-stitch-surface text-on-surface">
+      {/* HEADER BAR: Direct Personal Call vs Professional Meeting Studio */}
+      {!isProfessionalMode ? (
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant/40 bg-surface-container-low/90 px-4 py-3 backdrop-blur-md">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-primary-container/60 px-3 py-1 text-xs font-semibold text-on-primary-container">
+              {activeCall.mode === "video" ? (
+                <Video className="h-3.5 w-3.5" />
+              ) : (
+                <Phone className="h-3.5 w-3.5" />
               )}
-            </div>
-            <p className="truncate text-xs text-on-surface-variant">
-              Room: <span className="font-mono">{activeCall.roomCode}</span> · Free P2P WebRTC
-            </p>
+              <span>
+                {activeCall.mode === "video" ? "Direct Video Call" : "Direct Audio Call"}
+              </span>
+            </span>
+
+            <h2 className="truncate text-sm font-semibold text-on-surface md:text-base">
+              {directPeerName}
+            </h2>
+
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+              {activeCall.status === "ringing"
+                ? "Ringing"
+                : formatCallDuration(elapsedSeconds)}
+            </span>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setShowShareSheet((s) => !s);
-              setShowDeviceMenu(false);
-              setShowEmojiPicker(false);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-primary-container/70 px-3 py-1.5 text-xs font-semibold text-on-primary-container transition hover:opacity-90"
-          >
-            <Share2 className="h-3.5 w-3.5" />
-            <span>Share / Invite</span>
-          </button>
-
-          {isHost && (
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={() => void toggleRoomLock()}
-              className="hidden items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high sm:inline-flex"
-              title={activeCall.isLocked ? "Unlock room" : "Lock room"}
+              onClick={() => setUpgradedToPro(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface-variant transition hover:bg-surface-container-high hover:text-on-surface"
+              title="Upgrade call to Professional Meeting layout with Notes, Agenda & Invite Search"
             >
-              {activeCall.isLocked ? (
-                <Lock className="h-3.5 w-3.5 text-amber-500" />
-              ) : (
-                <Unlock className="h-3.5 w-3.5" />
-              )}
-              <span>{activeCall.isLocked ? "Unlock" : "Lock"}</span>
+              <Briefcase className="h-3.5 w-3.5 text-stitch-primary" />
+              <span className="hidden sm:inline">Upgrade to Meet</span>
             </button>
-          )}
 
-          {(localScreenStream || remotePresenter) && (
+            <button
+              type="button"
+              onClick={() => setIsMinimized(true)}
+              className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high"
+              title="Minimize call to floating PiP"
+            >
+              <ChevronDown className="h-4 w-4" />
+              <span className="hidden md:inline">Minimize</span>
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-outline-variant/40 bg-surface-container-low/95 px-4 py-2.5 backdrop-blur-md">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-stitch-primary px-2.5 py-1 text-[11px] font-bold tracking-wider text-on-primary shadow-xs">
+              <Briefcase className="h-3.5 w-3.5" />
+              <span>PRO MEETING</span>
+            </span>
+
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="truncate text-sm font-bold text-on-surface md:text-base">
+                  {activeCall.title}
+                </h2>
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  className="inline-flex items-center gap-1 rounded-lg border border-outline-variant/60 bg-surface-container px-2 py-0.5 font-mono text-[11px] font-medium text-on-surface transition hover:bg-surface-container-high"
+                  title="Copy room code"
+                >
+                  {copiedCode ? (
+                    <Check className="h-3 w-3 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3 w-3 text-on-surface-variant" />
+                  )}
+                  <span>{activeCall.roomCode}</span>
+                </button>
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                  {formatCallDuration(elapsedSeconds)}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-surface-container px-2 py-0.5 text-[11px] font-medium text-on-surface-variant">
+                  <Users className="h-3 w-3" />
+                  <span>{participantsList.length}</span>
+                </span>
+                {activeCall.isLocked && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                    <Lock className="h-3 w-3" />
+                    <span>Locked</span>
+                  </span>
+                )}
+                {activeCall.agenda && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAgenda((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-full border border-outline-variant/50 bg-surface-container px-2 py-0.5 text-[10px] font-medium text-on-surface-variant hover:text-on-surface"
+                  >
+                    <span>Agenda</span>
+                    {showAgenda ? (
+                      <ChevronUp className="h-3 w-3" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setShowShareSheet((s) => !s);
+                setShowDeviceMenu(false);
+                setShowEmojiPicker(false);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-primary-container/70 px-2.5 py-1.5 text-xs font-semibold text-on-primary-container transition hover:opacity-90"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              <span>Share / Invite</span>
+            </button>
+
+            {isHost && (
+              <>
+                {participantsList.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => void muteAllParticipants()}
+                    className="hidden items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high sm:inline-flex"
+                    title="Mute all participants"
+                  >
+                    <MicOff className="h-3.5 w-3.5 text-error" />
+                    <span>Mute All</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void toggleRoomLock()}
+                  className="hidden items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high sm:inline-flex"
+                  title={activeCall.isLocked ? "Unlock room" : "Lock room"}
+                >
+                  {activeCall.isLocked ? (
+                    <Lock className="h-3.5 w-3.5 text-amber-500" />
+                  ) : (
+                    <Unlock className="h-3.5 w-3.5" />
+                  )}
+                  <span>{activeCall.isLocked ? "Unlock" : "Lock"}</span>
+                </button>
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => setLayoutMode((m) => (m === "auto" ? "gallery" : "auto"))}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high"
               title="Toggle Spotlight / Gallery layout"
             >
               <LayoutGrid className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">
-                {layoutMode === "auto" ? "Gallery" : "Spotlight"}
+              <span className="hidden lg:inline">
+                {layoutMode === "auto" ? "Layout: Auto" : "Layout: Gallery"}
               </span>
             </button>
-          )}
 
+            <button
+              type="button"
+              onClick={() =>
+                setDrawerTab((t) => (t === "notes" ? "closed" : "notes"))
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                drawerTab === "notes"
+                  ? "border-stitch-primary bg-stitch-primary text-on-primary"
+                  : "border-outline-variant/60 bg-surface-container text-on-surface hover:bg-surface-container-high"
+              }`}
+              title="Meeting Notes & Agenda"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Notes & Agenda</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setDrawerTab((t) => (t === "participants" ? "closed" : "participants"))
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                drawerTab === "participants"
+                  ? "border-stitch-primary bg-stitch-primary text-on-primary"
+                  : "border-outline-variant/60 bg-surface-container text-on-surface hover:bg-surface-container-high"
+              }`}
+              title="Participants"
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Participants</span>
+            </button>
+
+            {activeCall.conversationId && (
+              <button
+                type="button"
+                onClick={() =>
+                  setDrawerTab((t) => (t === "chat" ? "closed" : "chat"))
+                }
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                  drawerTab === "chat"
+                    ? "border-stitch-primary bg-stitch-primary text-on-primary"
+                    : "border-outline-variant/60 bg-surface-container text-on-surface hover:bg-surface-container-high"
+                }`}
+                title="In-call Chat"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">Chat</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsMinimized(true)}
+              className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high"
+              title="Minimize call to floating PiP"
+            >
+              <ChevronDown className="h-4 w-4" />
+              <span className="hidden md:inline">Minimize</span>
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* Prominent Agenda Bar (Pro Mode) */}
+      {isProfessionalMode && activeCall.agenda && showAgenda && (
+        <div className="flex items-center justify-between gap-3 border-b border-outline-variant/40 bg-primary-container/40 px-4 py-2 text-xs text-on-surface">
+          <div className="flex min-w-0 items-center gap-2">
+            <Briefcase className="h-3.5 w-3.5 shrink-0 text-stitch-primary" />
+            <span className="shrink-0 font-bold uppercase tracking-wider text-stitch-primary">
+              Agenda:
+            </span>
+            <span className="truncate font-medium text-on-surface">{activeCall.agenda}</span>
+          </div>
           <button
             type="button"
-            onClick={() => setIsMinimized(true)}
-            className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high"
-            title="Minimize call to floating PiP"
+            onClick={() => setShowAgenda(false)}
+            className="rounded p-1 text-on-surface-variant hover:bg-surface-container-high"
+            aria-label="Hide agenda"
           >
-            <ChevronDown className="h-4 w-4" />
-            <span className="hidden md:inline">Minimize</span>
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
-      </header>
+      )}
+
+      {/* Raised Hand Queue Banner (Pro Mode) */}
+      {isProfessionalMode && raisedHandParticipants.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-2 py-0.5 text-[11px] font-bold text-slate-950">
+              <Hand className="h-3 w-3" />
+              <span>Raised Hands ({raisedHandParticipants.length})</span>
+            </span>
+            <span className="font-medium text-on-surface">
+              {raisedHandParticipants
+                .map((p) => (p.userId === currentUser.id ? `${p.name} (You)` : p.name))
+                .join(", ")}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Non-fatal warning banner */}
       {callError && (
@@ -565,7 +926,7 @@ export function CallStageModal() {
           <button
             type="button"
             onClick={clearCallError}
-            className="rounded p-1 hover:bg-black/10"
+            className="rounded p-1 hover:bg-surface-container-highest/40"
             aria-label="Dismiss call notice"
           >
             <X className="h-3.5 w-3.5" />
@@ -575,21 +936,25 @@ export function CallStageModal() {
 
       {/* Share & Invite Popover Sheet */}
       {showShareSheet && (
-        <div className="absolute right-4 top-16 z-40 w-[min(92vw,360px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-4 shadow-2xl">
+        <div className="absolute right-4 top-16 z-40 w-[min(92vw,380px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-4 shadow-2xl">
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-xs font-bold uppercase tracking-wider text-on-surface">
               Share Meeting Invite
             </h3>
             <button
               type="button"
-              onClick={() => setShowShareSheet(false)}
+              onClick={() => {
+                setShowShareSheet(false);
+                setShareSearchQuery("");
+              }}
               className="rounded-lg p-1 text-on-surface-variant hover:bg-surface-container-highest"
+              aria-label="Close share sheet"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
-          <div className="space-y-2 text-xs">
+          <div className="space-y-2.5 text-xs">
             <div className="flex items-center gap-2 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2">
               <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-on-surface">
                 {meetUrl}
@@ -610,7 +975,11 @@ export function CallStageModal() {
                 onClick={handleCopyCode}
                 className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container py-2 text-xs font-semibold text-on-surface hover:bg-surface-container-highest"
               >
-                {copiedCode ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedCode ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
                 <span>Code: {activeCall.roomCode}</span>
               </button>
               <button
@@ -635,38 +1004,87 @@ export function CallStageModal() {
               </label>
             )}
 
-            {shareConversations.length > 0 && (
-              <div className="pt-1">
-                <p className="mb-1.5 text-[11px] font-semibold text-on-surface-variant">
-                  Send Invite Directly to a Chat or Group
-                </p>
-                <div className="max-h-40 space-y-1 overflow-y-auto">
-                  {shareConversations.slice(0, 8).map((c) => (
-                    <div
-                      key={c.id}
-                      className="flex items-center justify-between gap-2 rounded-xl bg-surface-container px-2.5 py-1.5"
-                    >
-                      <span className="truncate font-medium text-on-surface">{c.name}</span>
-                      <button
-                        type="button"
-                        disabled={Boolean(sharedToIds[c.id])}
-                        onClick={() => void handleShareToConversation(c.id)}
-                        className="rounded-lg bg-stitch-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary disabled:bg-emerald-600"
-                      >
-                        {sharedToIds[c.id] ? "Sent" : "Send"}
-                      </button>
-                    </div>
-                  ))}
-                </div>
+            <div className="pt-1">
+              <p className="mb-1.5 text-[11px] font-semibold text-on-surface-variant">
+                Send Invite Directly to a Chat or Group
+              </p>
+
+              {/* Search Input with Search icon & clear button */}
+              <div className="relative mb-2">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
+                <input
+                  type="text"
+                  value={shareSearchQuery}
+                  onChange={(e) => setShareSearchQuery(e.target.value)}
+                  placeholder="Search people, chats, or groups..."
+                  className="w-full rounded-xl border border-outline-variant/60 bg-surface-container py-1.5 pl-8 pr-7 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+                />
+                {shareSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setShareSearchQuery("")}
+                    aria-label="Clear share search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
               </div>
-            )}
+
+              {!shareSearchQuery.trim() ? (
+                <p className="rounded-xl bg-surface-container px-3 py-3 text-center text-[11px] text-on-surface-variant">
+                  Type a chat or group name to find recipients.
+                </p>
+              ) : filteredShareConversations.length === 0 ? (
+                <p className="rounded-xl bg-surface-container px-3 py-3 text-center text-[11px] text-on-surface-variant">
+                  No chats or groups match &ldquo;{shareSearchQuery.trim()}&rdquo;.
+                </p>
+              ) : (
+                <div className="max-h-52 space-y-1 overflow-y-auto pr-0.5">
+                  {filteredShareConversations.map((c) => {
+                    const peer =
+                      c.type === "direct"
+                        ? c.participants.find((p) => p.userId !== currentUser.id)
+                        : undefined;
+                    return (
+                      <div
+                        key={c.id}
+                        className="flex items-center justify-between gap-2 rounded-xl bg-surface-container px-2.5 py-1.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <CommAvatar
+                            name={c.name}
+                            userId={peer?.userId || c.id}
+                            avatarUrl={peer?.avatarUrl}
+                            isGroup={c.type === "group"}
+                            size="xs"
+                          />
+                          <span className="truncate font-medium text-on-surface">{c.name}</span>
+                          <span className="shrink-0 rounded-full border border-outline-variant/50 bg-surface-container-high px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-on-surface-variant">
+                            {c.type === "group" ? "Group" : "DM"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(sharedToIds[c.id])}
+                          onClick={() => void handleShareToConversation(c.id)}
+                          className="shrink-0 rounded-lg bg-stitch-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary disabled:bg-emerald-600 disabled:text-white"
+                        >
+                          {sharedToIds[c.id] ? "Sent" : "Send"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
 
       {/* Main Content Area + Side Drawer */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Video Stage */}
+        {/* Call Stage */}
         <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto p-3 md:p-5">
           {reactions.length > 0 && (
             <div className="pointer-events-none absolute bottom-6 left-6 z-20 flex flex-wrap gap-2">
@@ -682,7 +1100,140 @@ export function CallStageModal() {
             </div>
           )}
 
-          {useSpotlight ? (
+          {!isProfessionalMode ? (
+            /* DIRECT / PERSONAL CALL STAGE */
+            useSpotlight ? (
+              <div className="flex h-full min-h-0 flex-col gap-3">
+                <div className="min-h-0 flex-1">
+                  {localScreenStream ? (
+                    <VideoTile
+                      participant={{
+                        userId: currentUser.id,
+                        name: `${currentUser.name} (Screen)`,
+                        avatarUrl: currentUser.avatarUrl,
+                        joinedAt: activeCall.startedAt,
+                        media: { ...localMedia, screenSharing: true, videoEnabled: true },
+                      }}
+                      stream={localScreenStream}
+                      isLocal={true}
+                      isScreenSpotlight={true}
+                    />
+                  ) : remotePresenter ? (
+                    <VideoTile
+                      participant={remotePresenter}
+                      stream={remoteStreams[remotePresenter.userId] || null}
+                      isLocal={false}
+                      isScreenSpotlight={true}
+                    />
+                  ) : null}
+                </div>
+
+                <div className="flex gap-3 overflow-x-auto pb-1">
+                  {participantsList.map((p) => {
+                    const isMe = p.userId === currentUser.id;
+                    return (
+                      <VideoTile
+                        key={p.userId}
+                        participant={p}
+                        stream={isMe ? localStream : remoteStreams[p.userId] || null}
+                        isLocal={isMe}
+                        compact={true}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            ) : activeCall.mode === "audio" && !anyVideoActive ? (
+              /* Personal Voice-Call Hero Card */
+              <div className="flex h-full w-full items-center justify-center p-4">
+                <div className="flex w-full max-w-md flex-col items-center rounded-3xl border border-outline-variant/50 bg-surface-container-low/90 px-8 py-10 text-center shadow-xl backdrop-blur-md">
+                  <div className="relative mb-6 flex h-32 w-32 items-center justify-center">
+                    <span className="absolute inset-0 animate-ping rounded-full bg-stitch-primary/15" />
+                    <span className="absolute inset-2 animate-pulse rounded-full bg-emerald-500/15" />
+                    <CommAvatar
+                      name={directPeerName}
+                      userId={remotePeer?.userId || activeCall.hostId}
+                      avatarUrl={remotePeer?.avatarUrl}
+                      size="xl"
+                      shape="circle"
+                      className="relative"
+                    />
+                  </div>
+
+                  <h3 className="text-xl font-bold text-on-surface">{directPeerName}</h3>
+                  <p className="mt-1.5 text-sm font-medium text-on-surface-variant tabular-nums">
+                    {activeCall.status === "ringing"
+                      ? "Ringing..."
+                      : `Connected · ${formatCallDuration(elapsedSeconds)}`}
+                  </p>
+
+                  <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
+                        localMedia.audioEnabled
+                          ? "bg-surface-container text-emerald-600 dark:text-emerald-400"
+                          : "bg-error-container text-on-error-container"
+                      }`}
+                    >
+                      {localMedia.audioEnabled ? (
+                        <Mic className="h-3.5 w-3.5" />
+                      ) : (
+                        <MicOff className="h-3.5 w-3.5" />
+                      )}
+                      <span>{localMedia.audioEnabled ? "Your mic is on" : "You are muted"}</span>
+                    </span>
+
+                    {remotePeer && (
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-surface-container px-3 py-1 text-xs font-medium text-on-surface-variant">
+                        {remotePeer.media.audioEnabled ? (
+                          <Mic className="h-3.5 w-3.5 text-emerald-500" />
+                        ) : (
+                          <MicOff className="h-3.5 w-3.5 text-error" />
+                        )}
+                        <span>
+                          {remotePeer.media.audioEnabled ? "Peer mic on" : "Peer muted"}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* Direct Video Full-Bleed Peer Canvas + Floating Self-Preview PiP */
+              <div className="relative flex h-full min-h-[280px] w-full items-center justify-center">
+                {remotePeer ? (
+                  <VideoTile
+                    participant={remotePeer}
+                    stream={remoteStreams[remotePeer.userId] || null}
+                    isLocal={false}
+                    fullBleed={true}
+                  />
+                ) : (
+                  <div className="flex h-full w-full flex-col items-center justify-center rounded-2xl border border-outline-variant/50 bg-surface-container-low p-6 text-center">
+                    <div className="relative mb-4 flex h-28 w-28 items-center justify-center">
+                      <span className="absolute inset-0 animate-ping rounded-full bg-stitch-primary/15" />
+                      <CommAvatar
+                        name={directPeerName}
+                        userId={activeCall.hostId}
+                        size="xl"
+                        shape="circle"
+                        className="relative"
+                      />
+                    </div>
+                    <p className="text-base font-semibold text-on-surface">{directPeerName}</p>
+                    <p className="mt-1 text-xs text-on-surface-variant">
+                      {activeCall.status === "ringing"
+                        ? "Ringing..."
+                        : "Waiting for peer video..."}
+                    </p>
+                  </div>
+                )}
+
+                <SelfPreviewPip participant={meParticipant} stream={localStream} />
+              </div>
+            )
+          ) : useSpotlight ? (
+            /* PROFESSIONAL MEETING SPOTLIGHT STAGE */
             <div className="flex h-full min-h-0 flex-col gap-3">
               <div className="min-h-0 flex-1">
                 {localScreenStream ? (
@@ -724,6 +1275,7 @@ export function CallStageModal() {
               </div>
             </div>
           ) : (
+            /* PROFESSIONAL MEETING GALLERY STAGE */
             <div className={`grid h-full w-full auto-rows-fr gap-3 ${gridColsClass}`}>
               {participantsList.map((p) => {
                 const isMe = p.userId === currentUser.id;
@@ -740,9 +1292,9 @@ export function CallStageModal() {
           )}
         </div>
 
-        {/* Right Side Drawer: Participants or In-Call Chat */}
-        {drawerTab !== "closed" && (
-          <aside className="flex w-full shrink-0 flex-col border-l border-outline-variant/40 bg-surface-container-low sm:w-80">
+        {/* Right Side Drawer: Participants, Meeting Notes & Agenda, or In-Call Chat */}
+        {isProfessionalMode && drawerTab !== "closed" && (
+          <aside className="flex w-full shrink-0 flex-col border-l border-outline-variant/40 bg-surface-container-low sm:w-80 lg:w-96">
             <div className="flex items-center justify-between border-b border-outline-variant/40 px-4 py-3">
               <div className="flex items-center gap-1 rounded-xl bg-surface-container p-1">
                 <button
@@ -755,6 +1307,17 @@ export function CallStageModal() {
                   }`}
                 >
                   People ({participantsList.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawerTab("notes")}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                    drawerTab === "notes"
+                      ? "bg-stitch-primary text-on-primary"
+                      : "text-on-surface-variant hover:text-on-surface"
+                  }`}
+                >
+                  Notes
                 </button>
                 {activeCall.conversationId && (
                   <button
@@ -782,6 +1345,16 @@ export function CallStageModal() {
 
             {drawerTab === "participants" ? (
               <div className="flex-1 space-y-2 overflow-y-auto p-3">
+                {isHost && participantsList.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => void muteAllParticipants()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-error/40 bg-error-container/60 px-3 py-2 text-xs font-semibold text-on-error-container transition hover:opacity-90"
+                  >
+                    <MicOff className="h-3.5 w-3.5" />
+                    <span>Mute All Participants</span>
+                  </button>
+                )}
                 {participantsList.map((p) => (
                   <div
                     key={p.userId}
@@ -828,6 +1401,73 @@ export function CallStageModal() {
                     </div>
                   </div>
                 ))}
+              </div>
+            ) : drawerTab === "notes" ? (
+              <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5">
+                <div className="rounded-2xl border border-outline-variant/50 bg-surface-container p-3 text-xs">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-stitch-primary">
+                    Meeting Agenda
+                  </p>
+                  <p className="mt-1 text-on-surface">
+                    {activeCall.agenda?.trim() || "No formal agenda provided for this meeting."}
+                  </p>
+                </div>
+
+                <div className="flex min-h-0 flex-1 flex-col">
+                  <label
+                    htmlFor="meeting-notes-textarea"
+                    className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant"
+                  >
+                    Minutes & Action Items
+                  </label>
+                  <textarea
+                    id="meeting-notes-textarea"
+                    value={meetingNotes}
+                    onChange={(e) => setMeetingNotes(e.target.value)}
+                    placeholder={"Capture key decisions, notes, and action items...\nEach line turns into a bullet when posted."}
+                    className="min-h-[200px] flex-1 resize-none rounded-2xl border border-outline-variant/60 bg-surface-container p-3 text-xs leading-relaxed text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyMinutes}
+                    disabled={!meetingNotes.trim() && !activeCall.agenda?.trim()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2 text-xs font-semibold text-on-surface transition hover:bg-surface-container-high disabled:opacity-45"
+                  >
+                    {copiedMinutes ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <ClipboardCopy className="h-3.5 w-3.5" />
+                    )}
+                    <span>{copiedMinutes ? "Minutes Copied" : "Copy Minutes"}</span>
+                  </button>
+
+                  {activeCall.conversationId && (
+                    <button
+                      type="button"
+                      onClick={() => void handlePostMinutesToChat()}
+                      disabled={
+                        postingMinutes || (!meetingNotes.trim() && !activeCall.agenda?.trim())
+                      }
+                      className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-stitch-primary px-3 py-2 text-xs font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-45"
+                    >
+                      {postedMinutes ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {postingMinutes
+                          ? "Posting..."
+                          : postedMinutes
+                            ? "Posted to Chat"
+                            : "Post Minutes to Chat"}
+                      </span>
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="flex min-h-0 flex-1 flex-col">
@@ -1008,18 +1648,20 @@ export function CallStageModal() {
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => void toggleHandRaise()}
-          className={`flex h-11 items-center justify-center rounded-2xl px-3.5 text-xs font-semibold transition ${
-            localMedia.handRaised
-              ? "bg-amber-500 text-white"
-              : "bg-surface-container text-on-surface hover:bg-surface-container-high"
-          }`}
-          title="Raise or lower hand"
-        >
-          <Hand className="h-4 w-4" />
-        </button>
+        {isProfessionalMode && (
+          <button
+            type="button"
+            onClick={() => void toggleHandRaise()}
+            className={`flex h-11 items-center justify-center rounded-2xl px-3.5 text-xs font-semibold transition ${
+              localMedia.handRaised
+                ? "bg-amber-500 text-slate-950"
+                : "bg-surface-container text-on-surface hover:bg-surface-container-high"
+            }`}
+            title="Raise or lower hand"
+          >
+            <Hand className="h-4 w-4" />
+          </button>
+        )}
 
         <button
           type="button"
@@ -1033,35 +1675,52 @@ export function CallStageModal() {
           <Smile className="h-4 w-4" />
         </button>
 
-        <button
-          type="button"
-          onClick={() =>
-            setDrawerTab((t) => (t === "participants" ? "closed" : "participants"))
-          }
-          className={`flex h-11 items-center gap-1.5 rounded-2xl px-3.5 text-xs font-semibold transition ${
-            drawerTab === "participants"
-              ? "bg-stitch-primary text-on-primary"
-              : "bg-surface-container text-on-surface hover:bg-surface-container-high"
-          }`}
-          title="Participants"
-        >
-          <Users className="h-4 w-4" />
-          <span>{participantsList.length}</span>
-        </button>
+        {isProfessionalMode && (
+          <>
+            <button
+              type="button"
+              onClick={() =>
+                setDrawerTab((t) => (t === "participants" ? "closed" : "participants"))
+              }
+              className={`flex h-11 items-center gap-1.5 rounded-2xl px-3.5 text-xs font-semibold transition ${
+                drawerTab === "participants"
+                  ? "bg-stitch-primary text-on-primary"
+                  : "bg-surface-container text-on-surface hover:bg-surface-container-high"
+              }`}
+              title="Participants"
+            >
+              <Users className="h-4 w-4" />
+              <span>{participantsList.length}</span>
+            </button>
 
-        {activeCall.conversationId && (
-          <button
-            type="button"
-            onClick={() => setDrawerTab((t) => (t === "chat" ? "closed" : "chat"))}
-            className={`flex h-11 items-center justify-center rounded-2xl px-3.5 transition ${
-              drawerTab === "chat"
-                ? "bg-stitch-primary text-on-primary"
-                : "bg-surface-container text-on-surface hover:bg-surface-container-high"
-            }`}
-            title="In-call chat"
-          >
-            <MessageSquare className="h-4 w-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() => setDrawerTab((t) => (t === "notes" ? "closed" : "notes"))}
+              className={`flex h-11 items-center justify-center rounded-2xl px-3.5 transition ${
+                drawerTab === "notes"
+                  ? "bg-stitch-primary text-on-primary"
+                  : "bg-surface-container text-on-surface hover:bg-surface-container-high"
+              }`}
+              title="Meeting Notes & Agenda"
+            >
+              <FileText className="h-4 w-4" />
+            </button>
+
+            {activeCall.conversationId && (
+              <button
+                type="button"
+                onClick={() => setDrawerTab((t) => (t === "chat" ? "closed" : "chat"))}
+                className={`flex h-11 items-center justify-center rounded-2xl px-3.5 transition ${
+                  drawerTab === "chat"
+                    ? "bg-stitch-primary text-on-primary"
+                    : "bg-surface-container text-on-surface hover:bg-surface-container-high"
+                }`}
+                title="In-call chat"
+              >
+                <MessageSquare className="h-4 w-4" />
+              </button>
+            )}
+          </>
         )}
 
         <button
@@ -1080,22 +1739,29 @@ export function CallStageModal() {
           type="button"
           onClick={() => void leaveActiveCall()}
           className="flex h-11 items-center gap-2 rounded-2xl bg-error px-4 text-xs font-semibold text-on-error transition hover:opacity-90"
+          title={activeCall.isGroup ? "Leave this group call" : "End call"}
         >
           <PhoneOff className="h-4 w-4" />
-          <span>Leave</span>
+          <span>{activeCall.isGroup ? "Leave" : "End Call"}</span>
         </button>
 
-        {isHost && activeCall.isGroup && participantsList.length > 1 && (
+        {isProfessionalMode && isHost && activeCall.isGroup && participantsList.length > 1 && (
           <button
             type="button"
             onClick={() => void endActiveCallForEveryone()}
-            className="hidden h-11 items-center rounded-2xl border border-error/50 bg-error-container px-3 text-xs font-semibold text-on-error-container transition hover:opacity-90 md:inline-flex"
+            className="inline-flex h-11 items-center rounded-2xl border border-error/50 bg-error-container px-3 text-xs font-semibold text-on-error-container transition hover:opacity-90"
             title="End call for everyone"
           >
-            End All
+            End for All
           </button>
         )}
       </footer>
     </div>
   );
+}
+
+export function CallStageModal() {
+  const { activeCall } = useComm();
+  if (!activeCall) return null;
+  return <CallStageModalInner key={activeCall.callId} activeCall={activeCall} />;
 }
