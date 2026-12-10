@@ -401,7 +401,7 @@ const MemoMessageBubble = memo(function MemoMessageBubble({
                         onOpenViewOnce(msg);
                       }
                     }}
-                    className={`flex w-full min-w-[200px] items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-xs transition ${
+                    className={`flex w-full min-w-0 sm:min-w-[200px] items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-xs transition ${
                       isMine
                         ? "border-on-primary/25 bg-on-primary/15 text-on-primary"
                         : msg.viewOnceOpened
@@ -453,8 +453,8 @@ const MemoMessageBubble = memo(function MemoMessageBubble({
                           : ""
                       } ${
                         imageAtts.length > 1
-                          ? "grid w-[min(70vw,320px)] grid-cols-2 gap-1.5"
-                          : "w-[min(70vw,300px)]"
+                          ? "grid max-w-full w-[min(70vw,320px)] grid-cols-2 gap-1.5"
+                          : "max-w-full w-[min(70vw,300px)]"
                       }`}
                     >
                       {imageAtts.map((att, aIdx) => {
@@ -514,7 +514,7 @@ const MemoMessageBubble = memo(function MemoMessageBubble({
                                 resourceType: att.resourceType || "video",
                               });
                             }}
-                            className={`flex w-full min-w-[220px] items-center gap-3 rounded-xl p-2.5 text-left text-xs transition ${
+                            className={`flex w-full min-w-0 sm:min-w-[220px] items-center gap-3 rounded-xl p-2.5 text-left text-xs transition ${
                               isMine
                                 ? "bg-on-primary/15 text-on-primary hover:bg-on-primary/25"
                                 : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
@@ -607,7 +607,7 @@ const MemoMessageBubble = memo(function MemoMessageBubble({
                   )}
 
                   {msg.content && (
-                    <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                    <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-relaxed">
                       {msg.content}
                     </p>
                   )}
@@ -2641,83 +2641,81 @@ function MessengerWorkspaceInner({
     <div className="flex h-full w-full overflow-hidden bg-stitch-surface">
       {/* LEFT SIDEBAR: ALL / TEAM / REQUESTS / GROUPS / CALLS */}
       <aside
-        className={`flex w-full shrink-0 flex-col border-r border-outline-variant/40 bg-surface-container-low md:w-80 lg:w-96 ${
+        className={`flex w-full shrink-0 flex-col border-r border-outline-variant/40 bg-surface-container-low md:w-80 xl:w-96 ${
           mobileShowThread ? "hidden md:flex" : "flex"
         }`}
       >
         {/* Top Toolbar */}
         <div className="border-b border-outline-variant/40 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container shadow-inner">
-                <MessagesSquare className="h-5 w-5" />
-              </div>
-              <div className="min-w-0">
-                <h1 className="truncate text-base font-bold text-on-surface">
-                  Messages & Meet
-                </h1>
-                <p className="truncate text-[11px] text-on-surface-variant">
-                  Chats, team channels, HD calls & voice notes
-                </p>
-              </div>
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container shadow-inner">
+              <MessagesSquare className="h-5 w-5" />
             </div>
-
-            <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={() => openMeetLauncher({ category: "professional" })}
-                className="flex h-9 items-center gap-1 rounded-xl bg-stitch-primary px-2.5 text-xs font-semibold text-on-primary transition hover:opacity-90"
-                title="Start or schedule Meet"
-              >
-                <Video className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Meet</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setUserSearch("");
-                  setDmModalOpen(true);
-                }}
-                className="flex h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
-                title="New Direct Chat / Request"
-              >
-                <MessageSquarePlus className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setUserSearch("");
-                  setSelectedMemberIds([]);
-                  setNewGroupName("");
-                  setNewGroupDesc("");
-                  setGroupModalOpen(true);
-                }}
-                className="flex h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
-                title="New Group Chat"
-              >
-                <Users className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setRingtoneNotice(null);
-                  setBlockedSearchQuery("");
-                  void loadBlockedUsers();
-                  setSettingsModalOpen(true);
-                }}
-                className="flex h-9 w-9 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
-                title="Ringtone & Privacy Settings"
-              >
-                <SlidersHorizontal className="h-4 w-4" />
-              </button>
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-base font-bold text-on-surface">
+                Messages & Meet
+              </h1>
+              <p className="truncate text-[11px] text-on-surface-variant">
+                Chats, team channels, HD calls & voice notes
+              </p>
             </div>
           </div>
 
+          <div className="mt-3 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => openMeetLauncher({ category: "professional" })}
+              className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-stitch-primary px-3 text-xs font-semibold text-on-primary transition hover:opacity-90"
+              title="Start or schedule Meet"
+            >
+              <Video className="h-3.5 w-3.5" />
+              <span>Meet</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setUserSearch("");
+                setDmModalOpen(true);
+              }}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
+              title="New Direct Chat / Request"
+            >
+              <MessageSquarePlus className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setUserSearch("");
+                setSelectedMemberIds([]);
+                setNewGroupName("");
+                setNewGroupDesc("");
+                setGroupModalOpen(true);
+              }}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
+              title="New Group Chat"
+            >
+              <Users className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRingtoneNotice(null);
+                setBlockedSearchQuery("");
+                void loadBlockedUsers();
+                setSettingsModalOpen(true);
+              }}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high"
+              title="Ringtone & Privacy Settings"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+          </div>
+
           {/* Search input */}
-          <div className="relative mt-3">
+          <div className="relative mt-2.5">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-on-surface-variant" />
             <input
               type="search"
@@ -2758,7 +2756,7 @@ function MessengerWorkspaceInner({
           )}
 
           {/* 5 Filter Tabs: All, Team, Requests, Groups, Calls */}
-          <div className="mt-3 grid grid-cols-5 gap-1 rounded-xl bg-surface-container p-1">
+          <div className="mt-2.5 flex items-center gap-1 rounded-xl bg-surface-container p-1">
             {(
               [
                 { id: "all", label: "All" },
@@ -2775,7 +2773,7 @@ function MessengerWorkspaceInner({
                   if (tab.id === "calls") setLoadingCalls(true);
                   setLeftTab(tab.id);
                 }}
-                className={`relative flex items-center justify-center gap-0.5 rounded-lg py-1.5 text-[11px] font-semibold transition ${
+                className={`relative flex min-w-0 flex-auto items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition ${
                   leftTab === tab.id
                     ? "bg-stitch-primary text-on-primary shadow-sm"
                     : "text-on-surface-variant hover:text-on-surface"
