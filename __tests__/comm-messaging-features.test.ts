@@ -783,7 +783,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
       );
       expect(twoCharRes.status).toBe(200);
       const twoCharJson = await twoCharRes.json();
-      expect(twoCharJson.requiresQuery).toBe(false);
+      expect(twoCharJson.requiresQuery).toBeUndefined();
       expect(twoCharJson.users).toHaveLength(1);
       expect(twoCharJson.users[0].name).toBe("Bob Karim");
     });
@@ -1013,7 +1013,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
       expect(detectPreviewFileType({ url: "/api/assets/v", title: "clip.mp4", resourceType: "video" })).toBe("video");
       expect(detectPreviewFileType({ url: "/api/assets/a", title: "voice-note.webm" })).toBe("audio");
       expect(detectPreviewFileType({ url: "/api/assets/d", title: "spec.pdf" })).toBe("pdf");
-      expect(detectPreviewFileType({ url: "/api/assets/f", title: "archive.zip" })).toBe("unsupported");
+      expect(detectPreviewFileType({ url: "/api/assets/f", title: "archive.zip" })).toBe("other");
 
       setSessionUser(alice);
       await Workspace.create({
@@ -1037,7 +1037,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
       expect(createRes.status).toBe(200);
       const createJson = await createRes.json();
       expect(createJson.request.status).toBe("pending");
-      expect(createJson.request.requestedPlan).toBe("Pro");
+      expect(createJson.request.requestedPlan).toBe("Pro Workspace");
       const reqId = createJson.request._id as string;
 
       // Duplicate pending request is rejected with 409
@@ -1045,7 +1045,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
         makeJsonReq("http://localhost/api/upgrade-request", "POST", {
           name: alice.name,
           email: alice.email,
-          plan: "Pro",
+          plan: "Pro Workspace",
         })
       );
       expect(dupRes.status).toBe(409);

@@ -48,6 +48,17 @@ jest.mock("@/actions/cloudinary.actions", () => ({
   getSignedUrl: (...args: unknown[]) => mockGetSignedUrl(...args),
 }));
 
+const mockCloudinaryDestroy = jest.fn().mockResolvedValue({ result: "ok" });
+jest.mock("cloudinary", () => ({
+  v2: {
+    config: jest.fn(),
+    uploader: {
+      destroy: (...args: unknown[]) => mockCloudinaryDestroy(...args),
+      upload_stream: jest.fn(),
+    },
+  },
+}));
+
 jest.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(),
   useRouter: () => ({ push: jest.fn(), replace: jest.fn(), refresh: jest.fn() }),
@@ -134,6 +145,7 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
     clearRealtimeHubForTests();
     clearCommRateLimitsForTests();
     mockDeleteAttachments.mockClear();
+    mockCloudinaryDestroy.mockClear();
 
     await Promise.all([
       User.deleteMany({}),
@@ -506,10 +518,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
         { params: Promise.resolve({ id: convId, messageId: m3.id }) }
       );
       expect(delM3.status).toBe(200);
-      expect(mockDeleteAttachments).toHaveBeenCalledWith(
-        expect.arrayContaining([
-          expect.objectContaining({ publicId: "manageo-chat/doc-123" }),
-        ])
+      expect(mockCloudinaryDestroy).toHaveBeenCalledWith(
+        "manageo-chat/doc-123",
+        expect.objectContaining({ resource_type: expect.any(String), type: "authenticated" })
       );
 
       // Bob leaves group, then Alice deletes the whole group
@@ -967,10 +978,9 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
         { params: Promise.resolve({ id: conversation.id, messageId: message.id }) }
       );
       expect(aliceDelAll.status).toBe(200);
-      expect(mockDeleteAttachments).toHaveBeenCalledWith(
-        expect.arrayContaining([
-          expect.objectContaining({ publicId: "manageo/chat/secret-img-1" }),
-        ])
+      expect(mockCloudinaryDestroy).toHaveBeenCalledWith(
+        "manageo/chat/secret-img-1",
+        expect.objectContaining({ resource_type: "image", type: "authenticated" })
       );
     });
 

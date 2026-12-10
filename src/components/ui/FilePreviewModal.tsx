@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatDate } from "@/lib/dateUtils";
-import { stripUrlParams } from "@/lib/media-utils";
+import { isAudioAsset, stripUrlParams } from "@/lib/media-utils";
 
 export interface PreviewableFile {
   title: string;
@@ -93,18 +93,24 @@ export function detectPreviewFileType(file: PreviewableFile | null | undefined):
   }
 
   if (
-    resType === "video" ||
-    mime.startsWith("video/") ||
-    exts.some((ext) => ["mp4", "webm", "mov", "mkv"].includes(ext))
+    mime.startsWith("audio/") ||
+    isAudioAsset({
+      resourceType: file.resourceType,
+      mimeType: file.mimeType,
+      originalFilename: file.originalFilename || file.title,
+      url: file.fallbackUrl || file.url,
+    }) ||
+    exts.some((ext) => ["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"].includes(ext))
   ) {
-    return "video";
+    return "audio";
   }
 
   if (
-    mime.startsWith("audio/") ||
-    exts.some((ext) => ["mp3", "wav", "ogg", "m4a", "flac"].includes(ext))
+    resType === "video" ||
+    mime.startsWith("video/") ||
+    exts.some((ext) => ["mp4", "webm", "mov", "mkv", "m4v"].includes(ext))
   ) {
-    return "audio";
+    return "video";
   }
 
   if (
