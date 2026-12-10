@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { useComm } from "@/context/CommContext";
 import { CommAvatar } from "@/components/comm/CommAvatar";
+import { deriveCallStatusInfo, formatCallDuration } from "@/lib/comm/call-status";
 import type {
   ActiveCallDTO,
   CallParticipantDTO,
@@ -41,15 +42,6 @@ import type {
   CommRealtimeEvent,
 } from "@/lib/comm/types";
 import { subscribeToCommEvents } from "@/lib/notifications/notification-events";
-
-function formatCallDuration(seconds: number): string {
-  const safe = Math.max(0, Math.floor(seconds));
-  const hrs = Math.floor(safe / 3600);
-  const mins = Math.floor((safe % 3600) / 60);
-  const secs = safe % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
-}
 
 function formatBulletMinutes(
   title: string,
@@ -257,6 +249,32 @@ function SelfPreviewPip({
   );
 }
 
+function RemoteAudioSink({ stream }: { stream: MediaStream }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    return () => {
+      if (el.srcObject) el.srcObject = null;
+    };
+  }, [stream]);
+  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
+}
+
+function FloatingHeadVideo({ stream }: { stream: MediaStream }) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    return () => {
+      if (el.srcObject) el.srcObject = null;
+    };
+  }, [stream]);
+  return <video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-cover" />;
+}
+
 const CALL_REACTIONS = ["👍", "❤️", "😂", "👏", "🔥", "🎉"];
 
 function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
@@ -267,6 +285,9 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
     localStream,
     localScreenStream,
     remoteStreams,
+    peerConnectionStates,
+    callConnectedAt,
+    presenceOverrides,
     localMedia,
     callError,
     clearCallError,
@@ -287,6 +308,17 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [upgradedToPro, setUpgradedToPro] = useState(false);
+  const [headPos, setHeadPos] = useState<{ x: number; y: number } | null>(null);
+  const [snappedSide, setSnappedSide] = useState<"left" | "right">("right");
+  const [isDraggingHead, setIsDraggingHead] = useState(false);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
   const [layoutMode, setLayoutMode] = useState<"auto" | "gallery">("auto");
   const [drawerTab, setDrawerTab] = useState<
     "closed" | "participants" | "chat" | "notes"
@@ -319,10 +351,27 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
   const [postingMinutes, setPostingMinutes] = useState(false);
   const [postedMinutes, setPostedMinutes] = useState(false);
 
-  // Elapsed timer
+  const callStatus = useMemo(
+    () =>
+      deriveCallStatusInfo({
+        call: activeCall,
+        currentUserId: currentUser.id,
+        presenceOverrides,
+        peerConnectionStates,
+        localConnectedAt: callConnectedAt,
+        requireWebRtc: true,
+      }),
+    [activeCall, currentUser.id, presenceOverrides, peerConnectionStates, callConnectedAt]
+  );
+
+  // Elapsed timer starts ONLY once the WebRTC/peer connection is established
   useEffect(() => {
+    if (!callStatus.showTimer || callStatus.connectedAt === null) {
+      return;
+    }
+    const connectedAtMs = callStatus.connectedAt;
     const update = () => {
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - activeCall.startedAt) / 1000)));
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - connectedAtMs) / 1000)));
     };
     const initTimer = window.setTimeout(update, 0);
     const timer = window.setInterval(update, 1000);
@@ -330,7 +379,16 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
       window.clearTimeout(initTimer);
       window.clearInterval(timer);
     };
-  }, [activeCall.startedAt]);
+  }, [callStatus.showTimer, callStatus.connectedAt]);
+
+  const displayElapsed =
+    callStatus.showTimer && callStatus.connectedAt !== null ? elapsedSeconds : 0;
+  const statusBadgeText = callStatus.showTimer
+    ? formatCallDuration(displayElapsed)
+    : callStatus.label;
+  const compactStatusText = callStatus.showTimer
+    ? formatCallDuration(displayElapsed)
+    : callStatus.compactLabel;
 
   // Enumerate media devices when settings menu is opened
   useEffect(() => {
@@ -596,61 +654,209 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
 
   const isHost = activeCall.hostId === currentUser.id;
 
-  // Minimized Floating PiP Pill (bottom-left so it never overlaps bottom-right AiAssistantWidget)
+  // Minimized Messenger-Style Floating Draggable Circular Call Head
   if (isMinimized) {
+    const remoteAudioEntries = Object.entries(remoteStreams);
+    const remoteHeadStream = remotePeer ? remoteStreams[remotePeer.userId] || null : null;
+    const remoteHeadHasVideo = Boolean(
+      remoteHeadStream &&
+        remotePeer?.media.videoEnabled &&
+        remoteHeadStream.getVideoTracks().some((t) => t.readyState === "live" && t.enabled)
+    );
+    const defaultPos =
+      typeof window !== "undefined"
+        ? {
+            x: Math.max(12, window.innerWidth - 76),
+            y: Math.max(76, Math.min(window.innerHeight - 170, 120)),
+          }
+        : { x: 24, y: 110 };
+    const resolvedPos = headPos || defaultPos;
+    const headTitle = isProfessionalMode ? activeCall.title : directPeerName;
+
+    const handleHeadPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      dragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        originX: resolvedPos.x,
+        originY: resolvedPos.y,
+        moved: false,
+      };
+    };
+
+    const handleHeadPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      const d = dragRef.current;
+      if (!d || d.pointerId !== e.pointerId || typeof window === "undefined") return;
+      const dx = e.clientX - d.startX;
+      const dy = e.clientY - d.startY;
+      if (!d.moved && Math.hypot(dx, dy) > 4) {
+        d.moved = true;
+        setIsDraggingHead(true);
+      }
+      if (!d.moved) return;
+      const nx = Math.max(12, Math.min(window.innerWidth - 72, d.originX + dx));
+      const ny = Math.max(12, Math.min(window.innerHeight - 92, d.originY + dy));
+      setHeadPos({ x: nx, y: ny });
+    };
+
+    const handleHeadPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+      const d = dragRef.current;
+      if (!d || d.pointerId !== e.pointerId) return;
+      dragRef.current = null;
+      setIsDraggingHead(false);
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore if already released
+      }
+
+      if (!d.moved) {
+        setIsMinimized(false);
+        return;
+      }
+
+      if (typeof window !== "undefined") {
+        const dx = e.clientX - d.startX;
+        const dy = e.clientY - d.startY;
+        const rawX = d.originX + dx;
+        const clampedY = Math.max(12, Math.min(window.innerHeight - 92, d.originY + dy));
+        const snapLeft = rawX + 30 < window.innerWidth / 2;
+        setSnappedSide(snapLeft ? "left" : "right");
+        setHeadPos({
+          x: snapLeft ? 12 : Math.max(12, window.innerWidth - 72),
+          y: clampedY,
+        });
+      }
+    };
+
     return (
-      <div className="fixed bottom-20 left-4 z-40 flex items-center gap-3 rounded-2xl border border-outline-variant/60 bg-surface-container-high/95 px-3.5 py-2.5 text-on-surface shadow-2xl backdrop-blur-md md:bottom-6 md:left-72">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
-          {activeCall.mode === "video" ? (
-            <Video className="h-4 w-4" />
-          ) : (
-            <Phone className="h-4 w-4" />
-          )}
-        </div>
-        <div className="min-w-0 max-w-[160px]">
-          <p className="truncate text-xs font-semibold text-on-surface">
-            {isProfessionalMode ? activeCall.title : directPeerName}
-          </p>
-          <p className="text-[11px] text-on-surface-variant">
-            {formatCallDuration(elapsedSeconds)} · {participantsList.length} in call
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => void toggleAudio()}
-          className={`flex h-8 w-8 items-center justify-center rounded-xl transition ${
-            localMedia.audioEnabled
-              ? "bg-surface-container text-on-surface hover:bg-surface-container-highest"
-              : "bg-error text-on-error"
+      <>
+        {remoteAudioEntries.map(([uid, stream]) => (
+          <RemoteAudioSink key={uid} stream={stream} />
+        ))}
+        <div
+          style={{
+            left: resolvedPos.x,
+            top: resolvedPos.y,
+            touchAction: "none",
+          }}
+          onPointerDown={handleHeadPointerDown}
+          onPointerMove={handleHeadPointerMove}
+          onPointerUp={handleHeadPointerEnd}
+          onPointerCancel={handleHeadPointerEnd}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setIsMinimized(false);
+            }
+          }}
+          aria-label={`Floating call with ${headTitle}, ${compactStatusText}. Drag to move or click to expand.`}
+          title={`${headTitle} (${compactStatusText}) — Drag to move or tap to expand`}
+          className={`group fixed z-50 flex select-none flex-col items-center ${
+            isDraggingHead
+              ? "cursor-grabbing scale-105"
+              : "cursor-grab transition-[left,top,transform] duration-200 ease-out"
           }`}
-          title={localMedia.audioEnabled ? "Mute mic" : "Unmute mic"}
         >
-          {localMedia.audioEnabled ? (
-            <Mic className="h-3.5 w-3.5" />
-          ) : (
-            <MicOff className="h-3.5 w-3.5" />
-          )}
-        </button>
+          <div className="relative h-[60px] w-[60px]">
+            <span
+              className={`pointer-events-none absolute -inset-1 rounded-full ${
+                callStatus.showTimer
+                  ? "animate-pulse bg-emerald-500/25 ring-2 ring-emerald-500/60"
+                  : "animate-ping bg-stitch-primary/20"
+              }`}
+            />
+            <div className="relative flex h-[60px] w-[60px] items-center justify-center overflow-hidden rounded-full border-2 border-stitch-primary bg-surface-container-high shadow-2xl">
+              {remoteHeadHasVideo && remoteHeadStream ? (
+                <FloatingHeadVideo stream={remoteHeadStream} />
+              ) : (
+                <CommAvatar
+                  name={headTitle}
+                  userId={remotePeer?.userId || activeCall.hostId}
+                  avatarUrl={remotePeer?.avatarUrl}
+                  size="lg"
+                  shape="circle"
+                />
+              )}
+            </div>
 
-        <button
-          type="button"
-          onClick={() => setIsMinimized(false)}
-          className="flex h-8 w-8 items-center justify-center rounded-xl bg-stitch-primary text-on-primary transition hover:opacity-90"
-          title="Expand call window"
-        >
-          <Maximize2 className="h-3.5 w-3.5" />
-        </button>
+            {!localMedia.audioEnabled && (
+              <span
+                className="pointer-events-none absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full border border-stitch-surface bg-error text-on-error shadow"
+                title="Microphone muted"
+              >
+                <MicOff className="h-2.5 w-2.5" />
+              </span>
+            )}
 
-        <button
-          type="button"
-          onClick={() => void leaveActiveCall()}
-          className="flex h-8 w-8 items-center justify-center rounded-xl bg-error text-on-error transition hover:opacity-90"
-          title="Leave call"
-        >
-          <PhoneOff className="h-3.5 w-3.5" />
-        </button>
-      </div>
+            {/* Quick inline controls on the inward side of the snapped edge */}
+            <div
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onClick={(ev) => ev.stopPropagation()}
+              className={`absolute top-1/2 flex -translate-y-1/2 items-center gap-1 rounded-full border border-outline-variant/60 bg-surface-container-high/95 p-1 shadow-xl backdrop-blur-md transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 ${
+                snappedSide === "right" ? "right-[66px]" : "left-[66px]"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => void toggleAudio()}
+                className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+                  localMedia.audioEnabled
+                    ? "bg-surface-container text-on-surface hover:bg-surface-container-highest"
+                    : "bg-error text-on-error"
+                }`}
+                title={localMedia.audioEnabled ? "Mute mic" : "Unmute mic"}
+                aria-label={localMedia.audioEnabled ? "Mute mic" : "Unmute mic"}
+              >
+                {localMedia.audioEnabled ? (
+                  <Mic className="h-3.5 w-3.5" />
+                ) : (
+                  <MicOff className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsMinimized(false)}
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-stitch-primary text-on-primary transition hover:opacity-90"
+                title="Expand call window"
+                aria-label="Expand call window"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void leaveActiveCall()}
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-error text-on-error transition hover:opacity-90"
+                title="End call"
+                aria-label="End call"
+              >
+                <PhoneOff className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <span
+            className={`mt-1 inline-flex items-center gap-1 rounded-full border border-outline-variant/50 px-2 py-0.5 text-[10px] font-semibold tabular-nums shadow-md backdrop-blur-md ${
+              callStatus.showTimer
+                ? "bg-surface-container-high/95 text-emerald-500"
+                : "bg-surface-container-high/95 text-on-surface"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                callStatus.showTimer ? "bg-emerald-500" : "animate-pulse bg-stitch-primary"
+              }`}
+            />
+            <span>{compactStatusText}</span>
+          </span>
+        </div>
+      </>
     );
   }
 
@@ -677,9 +883,7 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
 
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-              {activeCall.status === "ringing"
-                ? "Ringing"
-                : formatCallDuration(elapsedSeconds)}
+              {statusBadgeText}
             </span>
           </div>
 
@@ -733,7 +937,7 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
                 </button>
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-                  {formatCallDuration(elapsedSeconds)}
+                  {statusBadgeText}
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-full bg-surface-container px-2 py-0.5 text-[11px] font-medium text-on-surface-variant">
                   <Users className="h-3 w-3" />
@@ -1162,9 +1366,9 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
 
                   <h3 className="text-xl font-bold text-on-surface">{directPeerName}</h3>
                   <p className="mt-1.5 text-sm font-medium text-on-surface-variant tabular-nums">
-                    {activeCall.status === "ringing"
-                      ? "Ringing..."
-                      : `Connected · ${formatCallDuration(elapsedSeconds)}`}
+                    {callStatus.showTimer
+                      ? `Connected · ${formatCallDuration(displayElapsed)}`
+                      : callStatus.label}
                   </p>
 
                   <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
@@ -1222,9 +1426,7 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
                     </div>
                     <p className="text-base font-semibold text-on-surface">{directPeerName}</p>
                     <p className="mt-1 text-xs text-on-surface-variant">
-                      {activeCall.status === "ringing"
-                        ? "Ringing..."
-                        : "Waiting for peer video..."}
+                      {callStatus.showTimer ? "Waiting for peer video..." : callStatus.label}
                     </p>
                   </div>
                 )}

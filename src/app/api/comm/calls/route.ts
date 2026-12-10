@@ -25,7 +25,11 @@ import {
   getActiveCallsForUser,
   joinCallRoom,
 } from "@/lib/comm/realtime-hub";
-import { publishCommEventToMany } from "@/lib/notifications/sse-service";
+import {
+  isUserConnectedSSE,
+  publishCommEventToMany,
+} from "@/lib/notifications/sse-service";
+import { sendPushNotification } from "@/lib/notifications/firebase-server";
 import type { CallHistoryDTO } from "@/lib/comm/types";
 
 export const dynamic = "force-dynamic";
@@ -202,7 +206,12 @@ export async function POST(req: NextRequest) {
         await CallSession.updateOne(
           { _id: existingRoom.callId },
           {
-            $set: { status: "active" },
+            $set: {
+              status: "active",
+              ...(joined.call.answeredAt
+                ? { answeredAt: new Date(joined.call.answeredAt) }
+                : {}),
+            },
             $push: { participantLogs: { userId: userObjId, joinedAt: new Date() } },
           }
         );
@@ -359,6 +368,21 @@ export async function POST(req: NextRequest) {
         type: "call:incoming",
         call: activeCall,
       });
+
+      const offlineInvited = otherParticipants.filter(
+        (uid) => uid !== userId && !isUserConnectedSSE(uid)
+      );
+      if (offlineInvited.length > 0) {
+        void sendPushNotification({
+          userId: offlineInvited,
+          title: `Incoming ${mode === "video" ? "Video" : "Audio"} Call`,
+          body: `${hostName} is calling you on Manageo`,
+          url: `/dashboard/messages/meet/${roomCode}`,
+          type: "comm_call",
+          entityId: callId,
+          collapseId: `comm-call-${callId}`,
+        }).catch(() => {});
+      }
     }
 
     return NextResponse.json(

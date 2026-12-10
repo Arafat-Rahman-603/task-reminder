@@ -13,7 +13,7 @@ import dbConnect from "@/lib/db";
 import { sanitizePreferencesForClient } from "@/lib/sanitize-preferences";
 
 import { SectionSecurityProvider, SectionLockConfig } from "@/context/SectionSecurityContext";
-import { SectionSecurityGuard } from "@/components/security/SectionSecurityGuard";
+import { DashboardMainContent } from "@/components/DashboardMainContent";
 import { AppLockProvider, AppLockSettings, BiometricConfig } from "@/context/AppLockContext";
 import { AppLockGuard } from "@/components/security/AppLockGuard";
 import { UploadProvider } from "@/context/UploadContext";
@@ -198,33 +198,7 @@ export default async function DashboardLayout({
                 unreadSupportCount={unreadSupportCount}
                 staffUnreadSupportCount={staffUnreadSupportCount}
               />
-              <main
-                id="dashboard-main-scroll"
-                className="flex-1 min-w-0 overflow-y-auto overscroll-contain overflow-x-hidden"
-                style={{
-                  paddingLeft: "var(--safe-area-left, env(safe-area-inset-left, 0px))",
-                  paddingRight: "var(--safe-area-right, env(safe-area-inset-right, 0px))",
-                }}
-                // overscroll-contain prevents scroll chaining to the window on iOS
-              >
-                {/* Top safe-area spacer (mobile only) — pushes content below fixed header + notch */}
-                <div
-                  className="md:hidden shrink-0"
-                  style={{ height: "calc(3.5rem + var(--safe-area-top, env(safe-area-inset-top, 0px)))" }}
-                  aria-hidden="true"
-                />
-                <div className="mx-auto max-w-7xl pt-3 pb-6 px-3.5 sm:px-6 md:px-8 md:pt-8 md:pb-8">
-                  <SectionSecurityGuard>
-                    {children}
-                  </SectionSecurityGuard>
-                </div>
-                {/* Bottom safe-area spacer (mobile only) — pushes content above fixed bottom bar + home indicator */}
-                <div
-                  className="md:hidden shrink-0"
-                  style={{ height: "calc(4.5rem + var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))" }}
-                  aria-hidden="true"
-                />
-              </main>
+              <DashboardMainContent>{children}</DashboardMainContent>
               {/* Persistent Background Upload Drawer / Widget */}
               <BackgroundUploadWidget />
               {/* Floating Manageo AI Assistant (Text & Voice) */}

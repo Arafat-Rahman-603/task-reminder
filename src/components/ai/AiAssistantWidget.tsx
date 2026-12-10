@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   History,
@@ -131,6 +131,7 @@ export function AiAssistantWidget({
   initialAiSettings,
 }: AiAssistantWidgetProps) {
   const router = useRouter();
+  const pathname = usePathname();
   const composerId = useId();
   const [isOpen, setIsOpen] = useState(false);
 
@@ -595,6 +596,10 @@ export function AiAssistantWidget({
   );
 
   const PermIcon = PERMISSION_META[permissionMode].icon;
+
+  if (pathname?.startsWith("/dashboard/messages")) {
+    return null;
+  }
 
   return (
     <>

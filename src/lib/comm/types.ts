@@ -156,6 +156,10 @@ export interface ActiveCallDTO {
   status: "ringing" | "active" | "ended";
   isLocked?: boolean;
   startedAt: number;
+  answeredAt?: number | null;
+  connectedAt?: number | null;
+  invitedOnlineUserIds?: string[];
+  calleeOnline?: boolean;
   participants: CallParticipantDTO[];
   invitedUserIds: string[];
 }
@@ -267,6 +271,12 @@ export type CommRealtimeEvent =
       type: "call:accepted";
       callId: string;
       userId: string;
+      call: ActiveCallDTO;
+    }
+  | {
+      type: "call:connected";
+      callId: string;
+      connectedAt: number;
       call: ActiveCallDTO;
     }
   | {

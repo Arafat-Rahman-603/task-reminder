@@ -14,7 +14,11 @@ import {
 } from "@/lib/comm/server-helpers";
 import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import { hasGroupPermission } from "@/lib/comm/permissions";
-import { publishCommEventToMany } from "@/lib/notifications/sse-service";
+import {
+  isUserConnectedSSE,
+  publishCommEventToMany,
+} from "@/lib/notifications/sse-service";
+import { sendPushNotification } from "@/lib/notifications/firebase-server";
 
 export const dynamic = "force-dynamic";
 
@@ -281,6 +285,21 @@ export async function POST(
       conversationId: id,
       message: messageDto,
     });
+
+    const offlineRecipients = audience.filter(
+      (uid) => uid !== myId && !isUserConnectedSSE(uid)
+    );
+    if (offlineRecipients.length > 0) {
+      void sendPushNotification({
+        userId: offlineRecipients,
+        title: senderName,
+        body: summaryText.slice(0, 140),
+        url: `/dashboard/messages?chat=${encodeURIComponent(id)}`,
+        type: "comm_message",
+        entityId: id,
+        collapseId: `comm-msg-${id}`,
+      }).catch(() => {});
+    }
 
     return NextResponse.json({ message: messageDto }, { status: 201 });
   } catch (err) {

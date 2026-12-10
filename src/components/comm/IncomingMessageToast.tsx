@@ -1,0 +1,166 @@
+"use client";
+
+import React, { useState } from "react";
+import { useRouter } from "next/navigation";
+import { Loader2, MessageSquare, Send, X } from "lucide-react";
+import { useComm } from "@/context/CommContext";
+import { CommAvatar } from "@/components/comm/CommAvatar";
+
+export function IncomingMessageToast() {
+  const router = useRouter();
+  const { incomingCall, incomingMessageToasts, dismissMessageToast } = useComm();
+  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [sendingReply, setSendingReply] = useState(false);
+
+  if (incomingMessageToasts.length === 0) return null;
+
+  const handleOpenChat = (toastId: string, conversationId: string) => {
+    dismissMessageToast(toastId);
+    router.push(`/dashboard/messages?chat=${encodeURIComponent(conversationId)}`);
+  };
+
+  const handleSendQuickReply = async (
+    ev: React.FormEvent,
+    toastId: string,
+    conversationId: string
+  ) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const content = replyDraft.trim();
+    if (!content || sendingReply) return;
+    setSendingReply(true);
+    try {
+      const res = await fetch(
+        `/api/comm/conversations/${encodeURIComponent(conversationId)}/messages`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content }),
+        }
+      );
+      if (res.ok) {
+        setReplyDraft("");
+        setReplyOpenId(null);
+        dismissMessageToast(toastId);
+      }
+    } finally {
+      setSendingReply(false);
+    }
+  };
+
+  return (
+    <div
+      className={`pointer-events-none fixed left-3 right-3 z-[55] flex flex-col gap-2.5 sm:left-auto sm:right-4 sm:w-[360px] ${
+        incomingCall ? "top-[196px]" : "top-16 md:top-4"
+      }`}
+      aria-live="polite"
+    >
+      {incomingMessageToasts.map((toast) => {
+        const isReplying = replyOpenId === toast.id;
+        return (
+          <div
+            key={toast.id}
+            onClick={() => handleOpenChat(toast.id, toast.conversationId)}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                handleOpenChat(toast.id, toast.conversationId);
+              }
+            }}
+            className="pointer-events-auto cursor-pointer overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high/95 p-3 text-on-surface shadow-2xl backdrop-blur-xl transition hover:border-stitch-primary/50"
+          >
+            <div className="flex items-start gap-3">
+              <CommAvatar
+                name={toast.senderName}
+                userId={toast.senderId}
+                avatarUrl={toast.senderAvatarUrl}
+                size="sm"
+                online
+              />
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-xs font-bold text-on-surface">
+                      {toast.senderName}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-primary-container/70 px-1.5 py-0.5 text-[10px] font-semibold text-on-primary-container">
+                      Just now
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      dismissMessageToast(toast.id);
+                    }}
+                    aria-label="Dismiss notification"
+                    className="rounded-lg p-1 text-on-surface-variant transition hover:bg-surface-container-highest hover:text-on-surface"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <p className="mt-0.5 line-clamp-2 text-xs text-on-surface-variant">
+                  {toast.preview}
+                </p>
+
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setReplyOpenId((cur) => (cur === toast.id ? null : toast.id));
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1 text-[11px] font-semibold text-on-surface transition hover:bg-surface-container-highest"
+                  >
+                    <MessageSquare className="h-3 w-3 text-stitch-primary" />
+                    <span>Quick Reply</span>
+                  </button>
+
+                  <span className="text-[11px] font-medium text-stitch-primary">
+                    Open Chat
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {isReplying && (
+              <form
+                onSubmit={(ev) =>
+                  void handleSendQuickReply(ev, toast.id, toast.conversationId)
+                }
+                onClick={(ev) => ev.stopPropagation()}
+                className="mt-2.5 flex items-center gap-1.5 border-t border-outline-variant/40 pt-2"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={replyDraft}
+                  onChange={(ev) => setReplyDraft(ev.target.value)}
+                  placeholder={`Reply to ${toast.senderName}...`}
+                  className="min-w-0 flex-1 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-1.5 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!replyDraft.trim() || sendingReply}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-stitch-primary text-on-primary transition hover:opacity-90 disabled:opacity-40"
+                  aria-label="Send quick reply"
+                >
+                  {sendingReply ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </form>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}

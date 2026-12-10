@@ -3,7 +3,11 @@ import User from "@/models/User";
 import UserBlock from "@/models/UserBlock";
 import ChatConversation, { IChatConversation } from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
-import { getActiveCallForConversation, isUserOnline } from "@/lib/comm/realtime-hub";
+import {
+  getActiveCallForConversation,
+  getActiveCallRoom,
+  isUserOnline,
+} from "@/lib/comm/realtime-hub";
 import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import { normalizeGroupPermissions } from "@/lib/comm/permissions";
 import { isVideoAsset } from "@/lib/media-utils";
@@ -340,6 +344,42 @@ export async function serializeMessages(
           : "image"
         : undefined;
 
+    let reconciledCallMeta = callMetaRaw
+      ? {
+          callId: callMetaRaw.callId,
+          roomCode: callMetaRaw.roomCode,
+          mode: callMetaRaw.mode,
+          status: callMetaRaw.status,
+          durationSeconds: callMetaRaw.durationSeconds,
+          participantCount: callMetaRaw.participantCount,
+        }
+      : undefined;
+
+    if (
+      reconciledCallMeta &&
+      (reconciledCallMeta.status === "ringing" ||
+        reconciledCallMeta.status === "active")
+    ) {
+      const liveRoom = getActiveCallRoom(reconciledCallMeta.callId);
+      if (!liveRoom) {
+        const resolvedStatus: "ended" | "missed" =
+          (reconciledCallMeta.participantCount || 0) > 1 ? "ended" : "missed";
+        reconciledCallMeta = {
+          ...reconciledCallMeta,
+          status: resolvedStatus,
+        };
+        if (mongoose.Types.ObjectId.isValid(String(d._id))) {
+          void ChatMessage.updateOne(
+            {
+              _id: d._id,
+              "callMetadata.status": { $in: ["ringing", "active"] },
+            },
+            { $set: { "callMetadata.status": resolvedStatus } }
+          ).catch(() => {});
+        }
+      }
+    }
+
     return {
       id: String(d._id),
       conversationId: String(d.conversationId),
@@ -375,16 +415,7 @@ export async function serializeMessages(
         userId: r.userId.toString(),
         readAt: r.readAt ? new Date(r.readAt).toISOString() : new Date().toISOString(),
       })),
-      callMetadata: callMetaRaw
-        ? {
-            callId: callMetaRaw.callId,
-            roomCode: callMetaRaw.roomCode,
-            mode: callMetaRaw.mode,
-            status: callMetaRaw.status,
-            durationSeconds: callMetaRaw.durationSeconds,
-            participantCount: callMetaRaw.participantCount,
-          }
-        : undefined,
+      callMetadata: reconciledCallMeta,
       editedAt: d.editedAt ? new Date(d.editedAt as Date).toISOString() : null,
       pinnedAt:
         !isDeleted && d.pinnedAt ? new Date(d.pinnedAt as Date).toISOString() : null,

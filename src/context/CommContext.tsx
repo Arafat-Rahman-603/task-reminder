@@ -30,6 +30,23 @@ export interface CommCurrentUser {
   avatarUrl?: string;
 }
 
+export interface IncomingMessageToastItem {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatarUrl?: string;
+  preview: string;
+  createdAt: string;
+}
+
+interface QueuedRtcSignal {
+  fromUserId: string;
+  signalType: "offer" | "answer" | "ice";
+  payload: unknown;
+  receivedAt: number;
+}
+
 interface CommContextValue {
   currentUser: CommCurrentUser;
   incomingCall: ActiveCallDTO | null;
@@ -40,6 +57,8 @@ interface CommContextValue {
   localStream: MediaStream | null;
   localScreenStream: MediaStream | null;
   remoteStreams: Record<string, MediaStream>;
+  peerConnectionStates: Record<string, RTCPeerConnectionState>;
+  callConnectedAt: number | null;
   localMedia: CallParticipantMediaState;
   callError: string | null;
   clearCallError: () => void;
@@ -47,6 +66,11 @@ interface CommContextValue {
   presenceOverrides: Record<string, boolean>;
   unreadMessagesCount: number;
   setUnreadMessagesCount: React.Dispatch<React.SetStateAction<number>>;
+  incomingMessageToasts: IncomingMessageToastItem[];
+  dismissMessageToast: (id: string) => void;
+  setActiveConversationId: (id: string | null) => void;
+  browserNotificationPermission: NotificationPermission | "unsupported";
+  requestBrowserNotificationPermission: () => Promise<NotificationPermission | "unsupported">;
   commSettings: CommSettingsDTO;
   updateCommSettings: (patch: Partial<CommSettingsDTO>) => Promise<void>;
   setCommSettingsLocal: (next: CommSettingsDTO) => void;
@@ -131,11 +155,25 @@ export function CommProvider({
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [peerConnectionStates, setPeerConnectionStates] = useState<
+    Record<string, RTCPeerConnectionState>
+  >({});
+  const [callConnectedAt, setCallConnectedAt] = useState<number | null>(null);
   const [localMedia, setLocalMedia] = useState<CallParticipantMediaState>(DEFAULT_MEDIA);
   const [callError, setCallError] = useState<string | null>(null);
   const [reactions, setReactions] = useState<CallReactionBurst[]>([]);
   const [presenceOverrides, setPresenceOverrides] = useState<Record<string, boolean>>({});
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
+  const [incomingMessageToasts, setIncomingMessageToasts] = useState<
+    IncomingMessageToastItem[]
+  >([]);
+  const [browserNotificationPermission, setBrowserNotificationPermission] = useState<
+    NotificationPermission | "unsupported"
+  >(() =>
+    typeof window !== "undefined" && "Notification" in window
+      ? Notification.permission
+      : "unsupported"
+  );
   const [commSettings, setCommSettings] = useState<CommSettingsDTO>(() =>
     commRingtone.getConfig()
   );
@@ -148,6 +186,127 @@ export function CommProvider({
   const activeIncidentRef = useRef<AiIncidentCallDTO | null>(null);
   const localMediaRef = useRef<CallParticipantMediaState>(DEFAULT_MEDIA);
   const joiningCallRef = useRef(false);
+  const reportedConnectedCallIdRef = useRef<string | null>(null);
+  const activeConversationIdRef = useRef<string | null>(null);
+  const pendingSignalsRef = useRef<Map<string, QueuedRtcSignal[]>>(new Map());
+  const activeOsCallNotificationsRef = useRef<Map<string, Notification>>(new Map());
+
+  const setActiveConversationId = useCallback((id: string | null) => {
+    activeConversationIdRef.current = id;
+  }, []);
+
+  const dismissMessageToast = useCallback((id: string) => {
+    setIncomingMessageToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const requestBrowserNotificationPermission = useCallback(async (): Promise<
+    NotificationPermission | "unsupported"
+  > => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      setBrowserNotificationPermission("unsupported");
+      return "unsupported";
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setBrowserNotificationPermission(perm);
+      return perm;
+    } catch {
+      const fallback = Notification.permission;
+      setBrowserNotificationPermission(fallback);
+      return fallback;
+    }
+  }, []);
+
+  const closeOsCallNotification = useCallback((callId: string) => {
+    const existing = activeOsCallNotificationsRef.current.get(callId);
+    if (existing) {
+      try {
+        existing.close();
+      } catch {
+        // Ignore already closed notification
+      }
+      activeOsCallNotificationsRef.current.delete(callId);
+    }
+  }, []);
+
+  const showOsNotification = useCallback(
+    (
+      title: string,
+      options: NotificationOptions & { url?: string },
+      callIdKey?: string
+    ) => {
+      if (
+        typeof window === "undefined" ||
+        !("Notification" in window) ||
+        Notification.permission !== "granted"
+      ) {
+        return;
+      }
+      const { url, ...restOptions } = options;
+      const payload: NotificationOptions = {
+        icon: "/icon-192x192.png",
+        badge: "/icon-192x192.png",
+        ...restOptions,
+      };
+      try {
+        const notif = new Notification(title, payload);
+        if (callIdKey) {
+          closeOsCallNotification(callIdKey);
+          activeOsCallNotificationsRef.current.set(callIdKey, notif);
+          notif.onclose = () => {
+            activeOsCallNotificationsRef.current.delete(callIdKey);
+          };
+        }
+        notif.onclick = () => {
+          try {
+            window.focus();
+            notif.close();
+            if (url) {
+              window.location.assign(url);
+            }
+          } catch {
+            // Ignore focus error
+          }
+        };
+      } catch {
+        // Fallback for browsers (e.g. Android Chrome) that require ServiceWorkerRegistration.showNotification
+        if (typeof navigator !== "undefined" && navigator.serviceWorker?.getRegistration) {
+          void navigator.serviceWorker
+            .getRegistration()
+            .then((reg) => {
+              if (!reg) return;
+              return reg.showNotification(title, {
+                ...payload,
+                data: url ? { url } : undefined,
+              });
+            })
+            .catch(() => {});
+        }
+      }
+    },
+    [closeOsCallNotification]
+  );
+
+  const flushPendingSignals = useCallback(
+    (callId: string, manager: WebRTCMeshManager) => {
+      const queued = pendingSignalsRef.current.get(callId);
+      if (!queued || queued.length === 0) return;
+      pendingSignalsRef.current.delete(callId);
+
+      const now = Date.now();
+      const fresh = queued.filter((s) => now - s.receivedAt <= 20_000);
+      // Apply SDP offers/answers before buffered ICE candidates
+      fresh.sort((a, b) => {
+        const aIsIce = a.signalType === "ice" ? 1 : 0;
+        const bIsIce = b.signalType === "ice" ? 1 : 0;
+        return aIsIce - bIsIce;
+      });
+      for (const sig of fresh) {
+        void manager.handleIncomingSignal(sig.fromUserId, sig.signalType, sig.payload);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     activeCallRef.current = activeCall;
@@ -199,6 +358,10 @@ export function CommProvider({
     setLocalStream(null);
     setLocalScreenStream(null);
     setRemoteStreams({});
+    setPeerConnectionStates({});
+    setCallConnectedAt(null);
+    reportedConnectedCallIdRef.current = null;
+    pendingSignalsRef.current.clear();
     setLocalMedia(DEFAULT_MEDIA);
     setIsMinimized(false);
     setReactions([]);
@@ -239,6 +402,40 @@ export function CommProvider({
             }
             return { ...prev, [remoteUserId]: stream };
           });
+        },
+        onPeerConnectionStateChange: (remoteUserId, state) => {
+          setPeerConnectionStates((prev) => {
+            if (state === "closed") {
+              if (!(remoteUserId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[remoteUserId];
+              return copy;
+            }
+            if (prev[remoteUserId] === state) return prev;
+            return { ...prev, [remoteUserId]: state };
+          });
+
+          if (state === "connected" && activeCallRef.current?.callId === callId) {
+            setCallConnectedAt((prev) => prev ?? Date.now());
+            if (reportedConnectedCallIdRef.current !== callId) {
+              reportedConnectedCallIdRef.current = callId;
+              void fetch(`/api/comm/calls/${encodeURIComponent(callId)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "connected" }),
+              })
+                .then((res) => (res.ok ? res.json() : null))
+                .then((data: { call?: ActiveCallDTO; connectedAt?: number } | null) => {
+                  if (data?.call && activeCallRef.current?.callId === callId) {
+                    setActiveCall(data.call);
+                    if (typeof data.call.connectedAt === "number") {
+                      setCallConnectedAt(data.call.connectedAt);
+                    }
+                  }
+                })
+                .catch(() => {});
+            }
+          }
         },
         onScreenShareStoppedByBrowser: () => {
           const updated: CallParticipantMediaState = {
@@ -309,8 +506,49 @@ export function CommProvider({
         case "chat:message": {
           if (ev.message.senderId !== currentUser.id) {
             setUnreadMessagesCount((prev) => prev + 1);
-            if (!activeCallRef.current && typeof document !== "undefined" && document.hidden) {
-              commRingtone.playMessageChime();
+            const isTabHidden =
+              typeof document !== "undefined" ? document.hidden : false;
+            const isViewingThisThread =
+              !isTabHidden && activeConversationIdRef.current === ev.conversationId;
+
+            if (!isViewingThisThread) {
+              if (!activeCallRef.current) {
+                commRingtone.playMessageChime();
+              }
+              const previewText =
+                ev.message.content ||
+                (ev.message.viewOnce
+                  ? "Sent a view-once photo"
+                  : ev.message.attachments?.length
+                    ? "Sent an attachment"
+                    : "New message");
+
+              const toastItem: IncomingMessageToastItem = {
+                id: ev.message.id,
+                conversationId: ev.conversationId,
+                senderId: ev.message.senderId,
+                senderName: ev.message.senderName,
+                senderAvatarUrl: ev.message.senderAvatarUrl,
+                preview: previewText,
+                createdAt: ev.message.createdAt,
+              };
+              setIncomingMessageToasts((prev) => {
+                const withoutDup = prev.filter((t) => t.id !== toastItem.id);
+                return [toastItem, ...withoutDup].slice(0, 3);
+              });
+              window.setTimeout(() => {
+                setIncomingMessageToasts((prev) =>
+                  prev.filter((t) => t.id !== toastItem.id)
+                );
+              }, 7000);
+
+              if (isTabHidden) {
+                showOsNotification(ev.message.senderName, {
+                  body: previewText,
+                  tag: `manageo-msg-${ev.conversationId}`,
+                  url: `/dashboard/messages?chat=${encodeURIComponent(ev.conversationId)}`,
+                });
+              }
             }
           }
           break;
@@ -329,9 +567,22 @@ export function CommProvider({
           if (curActive) break;
           setIncomingCall(ev.call);
           commRingtone.startIncomingRingtone();
+          if (typeof document !== "undefined" && document.hidden) {
+            showOsNotification(
+              `Incoming ${ev.call.mode === "video" ? "Video" : "Voice"} Call`,
+              {
+                body: `${ev.call.hostName} is calling you on Manageo`,
+                tag: `manageo-call-${ev.call.callId}`,
+                requireInteraction: true,
+                url: "/dashboard/messages",
+              },
+              ev.call.callId
+            );
+          }
           break;
         }
         case "call:accepted": {
+          closeOsCallNotification(ev.callId);
           if (incomingCallRef.current?.callId === ev.callId) {
             // Accepted from another tab or accepted by host's view
             setIncomingCall(null);
@@ -342,10 +593,23 @@ export function CommProvider({
           if (activeCallRef.current?.callId === ev.callId) {
             commRingtone.stopAllTones();
             setActiveCall(ev.call);
+            if (typeof ev.call.connectedAt === "number") {
+              setCallConnectedAt((prev) => prev ?? ev.call.connectedAt!);
+            }
+            rtcRef.current?.syncPeers(ev.call.participants.map((p) => p.userId));
+          }
+          break;
+        }
+        case "call:connected": {
+          if (activeCallRef.current?.callId === ev.callId) {
+            commRingtone.stopAllTones();
+            setActiveCall(ev.call);
+            setCallConnectedAt((prev) => prev ?? ev.connectedAt);
           }
           break;
         }
         case "call:declined": {
+          closeOsCallNotification(ev.callId);
           if (incomingCallRef.current?.callId === ev.callId) {
             setIncomingCall(null);
             commRingtone.stopAllTones();
@@ -361,6 +625,9 @@ export function CommProvider({
           if (activeCallRef.current?.callId === ev.callId) {
             commRingtone.stopAllTones();
             setActiveCall(ev.call);
+            if (typeof ev.call.connectedAt === "number") {
+              setCallConnectedAt((prev) => prev ?? ev.call.connectedAt!);
+            }
             rtcRef.current?.syncPeers(ev.call.participants.map((p) => p.userId));
           }
           break;
@@ -394,6 +661,7 @@ export function CommProvider({
           break;
         }
         case "call:ended": {
+          closeOsCallNotification(ev.callId);
           if (incomingCallRef.current?.callId === ev.callId) {
             incomingCallRef.current = null;
             setIncomingCall(null);
@@ -459,15 +727,29 @@ export function CommProvider({
           break;
         }
         case "rtc:signal": {
-          if (
-            activeCallRef.current?.callId === ev.callId &&
-            ev.targetUserId === currentUser.id
-          ) {
-            void rtcRef.current?.handleIncomingSignal(
-              ev.fromUserId,
-              ev.signalType,
-              ev.payload
-            );
+          if (ev.targetUserId === currentUser.id) {
+            if (
+              activeCallRef.current?.callId === ev.callId &&
+              rtcRef.current
+            ) {
+              void rtcRef.current.handleIncomingSignal(
+                ev.fromUserId,
+                ev.signalType,
+                ev.payload
+              );
+            } else {
+              const now = Date.now();
+              const existing = (pendingSignalsRef.current.get(ev.callId) || []).filter(
+                (s) => now - s.receivedAt <= 20_000
+              );
+              existing.push({
+                fromUserId: ev.fromUserId,
+                signalType: ev.signalType,
+                payload: ev.payload,
+                receivedAt: now,
+              });
+              pendingSignalsRef.current.set(ev.callId, existing.slice(-40));
+            }
           }
           break;
         }
@@ -477,7 +759,14 @@ export function CommProvider({
     return () => {
       unsubscribe();
     };
-  }, [cleanupRtcResources, currentUser.id, refreshUnreadCount, syncServerMedia]);
+  }, [
+    cleanupRtcResources,
+    closeOsCallNotification,
+    currentUser.id,
+    refreshUnreadCount,
+    showOsNotification,
+    syncServerMedia,
+  ]);
 
   // Guaranteed cleanup on tab close / unload / unmount
   useEffect(() => {
@@ -525,6 +814,7 @@ export function CommProvider({
       incomingCallRef.current = null;
       setIncomingCall(null);
       setIsMinimized(false);
+      setCallConnectedAt(call.connectedAt ?? null);
       activeCallRef.current = call;
       setActiveCall(call);
 
@@ -571,9 +861,10 @@ export function CommProvider({
 
       const latestParticipants = activeCallRef.current.participants || call.participants;
       manager.syncPeers(latestParticipants.map((p) => p.userId));
+      flushPendingSignals(call.callId, manager);
       void syncServerMedia(call.callId, nextMedia);
     },
-    [createRtcManager, syncServerMedia]
+    [createRtcManager, flushPendingSignals, syncServerMedia]
   );
 
   const startConversationCall = useCallback(
@@ -921,45 +1212,107 @@ export function CommProvider({
 
       joiningCallRef.current = true;
       setIsJoiningCall(true);
+      setCallError(null);
       commRingtone.stopAllTones();
+      closeOsCallNotification(incoming.callId);
       incomingCallRef.current = null;
       setIncomingCall(null);
       broadcastCrossTabCallControl({ type: "call:accepted", callId: incoming.callId });
 
       const wantVideo = modeOverride ? modeOverride === "video" : incoming.mode === "video";
+      const initialMedia: CallParticipantMediaState = {
+        audioEnabled: true,
+        videoEnabled: wantVideo,
+        screenSharing: false,
+        handRaised: false,
+      };
+
+      // Open stage and start hardware acquisition in parallel with POST /accept so WebRTC connects fast
+      setIsMinimized(false);
+      setCallConnectedAt(incoming.connectedAt ?? null);
+      activeCallRef.current = incoming;
+      setActiveCall(incoming);
+      localMediaRef.current = initialMedia;
+      setLocalMedia(initialMedia);
+      const manager = createRtcManager(incoming.callId);
+
       try {
-        const res = await fetch(`/api/comm/calls/${encodeURIComponent(incoming.callId)}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "accept",
-            media: { audioEnabled: true, videoEnabled: wantVideo },
-          }),
-        });
-        const data = (await res.json()) as { call?: ActiveCallDTO; error?: string };
-        if (!res.ok || !data.call) {
-          setCallError(data.error || "Call is no longer available.");
+        const [acceptOutcome, actualMedia] = await Promise.all([
+          fetch(`/api/comm/calls/${encodeURIComponent(incoming.callId)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "accept",
+              media: { audioEnabled: true, videoEnabled: wantVideo },
+            }),
+          })
+            .then(async (res) => {
+              const data = (await res.json().catch(() => ({}))) as {
+                call?: ActiveCallDTO;
+                error?: string;
+              };
+              return { ok: res.ok, data };
+            })
+            .catch(() => ({ ok: false, data: { error: "Failed to accept call." } as { call?: ActiveCallDTO; error?: string } })),
+          manager.initLocalMedia({ audio: true, video: wantVideo }),
+        ]);
+
+        if (!activeCallRef.current || activeCallRef.current.callId !== incoming.callId) {
+          manager.destroy();
           return;
         }
-        await enterCallRoom(data.call, {
-          audioEnabled: true,
-          videoEnabled: wantVideo,
-          playOutgoingTone: false,
-        });
+
+        if (!acceptOutcome.ok || !acceptOutcome.data.call) {
+          activeCallRef.current = null;
+          setActiveCall(null);
+          cleanupRtcResources();
+          setCallError(acceptOutcome.data.error || "Call is no longer available.");
+          return;
+        }
+
+        const confirmedCall = acceptOutcome.data.call;
+        activeCallRef.current = confirmedCall;
+        setActiveCall(confirmedCall);
+        if (typeof confirmedCall.connectedAt === "number") {
+          setCallConnectedAt((prev) => prev ?? confirmedCall.connectedAt!);
+        }
+
+        const nextMedia: CallParticipantMediaState = {
+          audioEnabled: actualMedia.audioEnabled,
+          videoEnabled: actualMedia.videoEnabled,
+          screenSharing: false,
+          handRaised: false,
+        };
+        localMediaRef.current = nextMedia;
+        setLocalMedia(nextMedia);
+
+        manager.syncPeers(confirmedCall.participants.map((p) => p.userId));
+        flushPendingSignals(confirmedCall.callId, manager);
+        void syncServerMedia(confirmedCall.callId, nextMedia);
       } catch {
+        activeCallRef.current = null;
+        setActiveCall(null);
+        cleanupRtcResources();
         setCallError("Failed to accept call.");
       } finally {
         joiningCallRef.current = false;
         setIsJoiningCall(false);
       }
     },
-    [enterCallRoom]
+    [
+      cleanupRtcResources,
+      closeOsCallNotification,
+      createRtcManager,
+      flushPendingSignals,
+      syncServerMedia,
+    ]
   );
 
   const declineIncomingCall = useCallback(async () => {
     const incoming = incomingCallRef.current;
     if (!incoming) return;
     commRingtone.stopAllTones();
+    closeOsCallNotification(incoming.callId);
     incomingCallRef.current = null;
     setIncomingCall(null);
     broadcastCrossTabCallControl({ type: "call:declined", callId: incoming.callId });
@@ -972,7 +1325,7 @@ export function CommProvider({
     } catch {
       // Ignore
     }
-  }, []);
+  }, [closeOsCallNotification]);
 
   const leaveActiveCall = useCallback(async () => {
     const call = activeCallRef.current;
@@ -1121,6 +1474,8 @@ export function CommProvider({
         localStream,
         localScreenStream,
         remoteStreams,
+        peerConnectionStates,
+        callConnectedAt,
         localMedia,
         callError,
         clearCallError,
@@ -1128,6 +1483,11 @@ export function CommProvider({
         presenceOverrides,
         unreadMessagesCount,
         setUnreadMessagesCount,
+        incomingMessageToasts,
+        dismissMessageToast,
+        setActiveConversationId,
+        browserNotificationPermission,
+        requestBrowserNotificationPermission,
         commSettings,
         updateCommSettings,
         setCommSettingsLocal,

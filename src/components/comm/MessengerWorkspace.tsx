@@ -18,7 +18,6 @@ import {
   FileText,
   Film,
   FolderOpen,
-  Image as ImageIcon,
   Info,
   Link2,
   Loader2,
@@ -151,6 +150,7 @@ interface MemoMessageBubbleProps {
   isJoiningCall: boolean;
   isHighlighted: boolean;
   canPin: boolean;
+  activeCallId?: string | null;
   onToggleBubbleMenu: (msgId: string) => void;
   onOpenPreview: (file: PreviewableFile, gallery?: PreviewableFile[]) => void;
   onOpenViewOnce: (msg: CommMessageDTO) => void;
@@ -176,6 +176,7 @@ const MemoMessageBubble = memo(function MemoMessageBubble({
   isJoiningCall,
   isHighlighted,
   canPin,
+  activeCallId,
   onToggleBubbleMenu,
   onOpenPreview,
   onOpenViewOnce,
@@ -244,56 +245,62 @@ const MemoMessageBubble = memo(function MemoMessageBubble({
           </span>
         </div>
       ) : msg.type === "call" && msg.callMetadata ? (
-        <div className="my-2 flex justify-center">
-          <div className="flex items-center gap-3 rounded-2xl border border-outline-variant/50 bg-surface-container px-4 py-2.5 text-xs shadow-xs">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container">
-              {msg.callMetadata.mode === "video" ? (
-                <Video className="h-4 w-4" />
-              ) : (
-                <Phone className="h-4 w-4" />
-              )}
-            </div>
-            <div>
-              <p className="font-semibold text-on-surface">
-                {msg.senderName} ·{" "}
-                {msg.callMetadata.mode === "video" ? "Video Call" : "Audio Call"}
-              </p>
-              <p className="text-[11px] text-on-surface-variant">
-                {msg.callMetadata.status === "ended" && msg.callMetadata.durationSeconds
-                  ? `Ended · ${formatCompactDuration(msg.callMetadata.durationSeconds)}`
-                  : msg.callMetadata.status === "missed"
-                    ? "Missed call"
-                    : msg.callMetadata.status === "declined"
-                      ? "Declined"
-                      : msg.callMetadata.status === "ringing" ||
-                          msg.callMetadata.status === "active"
-                        ? "Active now"
-                        : msg.callMetadata.status}
-              </p>
-            </div>
-            {(msg.callMetadata.status === "ringing" ||
-              msg.callMetadata.status === "active") && (
-              <button
-                type="button"
-                disabled={isJoiningCall}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onJoinCall(msg.callMetadata!.callId);
-                }}
-                className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {isJoiningCall ? (
-                  <>
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    <span>Joining...</span>
-                  </>
-                ) : (
-                  <span>Join</span>
+        (() => {
+          const isLiveCallCard =
+            (msg.callMetadata.status === "ringing" ||
+              msg.callMetadata.status === "active") &&
+            Boolean(activeCallId && activeCallId === msg.callMetadata.callId);
+          return (
+            <div className="my-2 flex justify-center">
+              <div className="flex items-center gap-3 rounded-2xl border border-outline-variant/50 bg-surface-container px-4 py-2.5 text-xs shadow-xs">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-stitch-primary/30 bg-primary-container/60 text-on-primary-container">
+                  {msg.callMetadata.mode === "video" ? (
+                    <Video className="h-4 w-4" />
+                  ) : (
+                    <Phone className="h-4 w-4" />
+                  )}
+                </div>
+                <div>
+                  <p className="font-semibold text-on-surface">
+                    {msg.senderName} ·{" "}
+                    {msg.callMetadata.mode === "video" ? "Video Call" : "Audio Call"}
+                  </p>
+                  <p className="text-[11px] text-on-surface-variant">
+                    {isLiveCallCard
+                      ? "Active now"
+                      : msg.callMetadata.durationSeconds
+                        ? `Ended · ${formatCompactDuration(msg.callMetadata.durationSeconds)}`
+                        : msg.callMetadata.status === "missed"
+                          ? "Missed call"
+                          : msg.callMetadata.status === "declined"
+                            ? "Declined"
+                            : "Ended"}
+                  </p>
+                </div>
+                {isLiveCallCard && (
+                  <button
+                    type="button"
+                    disabled={isJoiningCall}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onJoinCall(msg.callMetadata!.callId);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {isJoiningCall ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span>Joining...</span>
+                      </>
+                    ) : (
+                      <span>Join</span>
+                    )}
+                  </button>
                 )}
-              </button>
-            )}
-          </div>
-        </div>
+              </div>
+            </div>
+          );
+        })()
       ) : (
         <div
           className={`group flex items-start gap-2 ${
@@ -798,6 +805,9 @@ function MessengerWorkspaceInner({
     isJoiningCall,
     presenceOverrides,
     setUnreadMessagesCount,
+    setActiveConversationId,
+    browserNotificationPermission,
+    requestBrowserNotificationPermission,
     commSettings,
     updateCommSettings,
     setCommSettingsLocal,
@@ -806,6 +816,7 @@ function MessengerWorkspaceInner({
     createMeetLinkOnly,
     joinCallRoomById,
   } = useComm();
+  const [notifBannerDismissed, setNotifBannerDismissed] = useState(false);
 
   const initialChatParam = searchParams?.get("chat");
   const [conversations, setConversations] =
@@ -868,8 +879,6 @@ function MessengerWorkspaceInner({
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [viewOnceDraft, setViewOnceDraft] = useState(false);
   const [pastingImage, setPastingImage] = useState(false);
-  const [uploadingQuickMedia, setUploadingQuickMedia] = useState(false);
-  const quickMediaInputRef = useRef<HTMLInputElement | null>(null);
   const [showAttachmentBox, setShowAttachmentBox] = useState(false);
   const [replyTarget, setReplyTarget] = useState<CommMessageDTO | null>(null);
   const [editingMessage, setEditingMessage] = useState<CommMessageDTO | null>(null);
@@ -961,7 +970,23 @@ function MessengerWorkspaceInner({
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
-  }, [selectedId]);
+    setActiveConversationId(selectedId);
+    return () => {
+      setActiveConversationId(null);
+    };
+  }, [selectedId, setActiveConversationId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      if (window.localStorage.getItem("manageo_comm_notif_dismissed") === "1") {
+        const timer = window.setTimeout(() => setNotifBannerDismissed(true), 0);
+        return () => window.clearTimeout(timer);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
 
   const selectedConversation = useMemo(
     () => conversations.find((c) => c.id === selectedId) || null,
@@ -999,6 +1024,17 @@ function MessengerWorkspaceInner({
       .reduce((sum, c) => sum + (c.unreadCount || 0), 0);
     setUnreadMessagesCount(total);
   }, [conversations, setUnreadMessagesCount]);
+
+  // Switch thread if ?chat=<id> query param updates from notification toast navigation
+  useEffect(() => {
+    const chatId = searchParams?.get("chat");
+    if (!chatId) return;
+    const timer = window.setTimeout(() => {
+      setSelectedId((cur) => (cur === chatId ? cur : chatId));
+      setMobileShowThread(true);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [searchParams]);
 
   // Handle ?newMeet=1 once from Command Menu
   useEffect(() => {
@@ -1933,48 +1969,6 @@ function MessengerWorkspaceInner({
     [discardUploadFromCloudinary]
   );
 
-  const handleQuickMediaSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    e.target.value = "";
-    if (files.length === 0) return;
-
-    setUploadingQuickMedia(true);
-    setActionError(null);
-    try {
-      const uploadedItems: Attachment[] = [];
-      for (const file of files.slice(0, 6)) {
-        const fd = new FormData();
-        fd.append("file", file, file.name);
-        fd.append("folder", "manageo/chat");
-        const res = await fetch("/api/comm/upload", { method: "POST", body: fd });
-        const data = (await res.json().catch(() => ({}))) as {
-          url?: string;
-          publicId?: string;
-          resourceType?: string;
-          originalFilename?: string;
-          error?: string;
-        };
-        if (res.ok && data.url && data.publicId) {
-          uploadedItems.push({
-            url: data.url,
-            publicId: data.publicId,
-            resourceType: data.resourceType || (file.type.startsWith("video/") ? "video" : "image"),
-            originalFilename: data.originalFilename || file.name,
-          });
-        } else {
-          setActionError(data.error || `Failed to upload ${file.name}.`);
-        }
-      }
-      if (uploadedItems.length > 0) {
-        setAttachments((prev) => [...prev, ...uploadedItems]);
-      }
-    } catch {
-      setActionError("Network error while uploading media.");
-    } finally {
-      setUploadingQuickMedia(false);
-    }
-  };
-
   // Stable callbacks for MemoMessageBubble
   const handleToggleBubbleMenu = useCallback((msgId: string) => {
     setActiveBubbleMenuId((cur) => (cur === msgId ? null : msgId));
@@ -2644,7 +2638,7 @@ function MessengerWorkspaceInner({
   };
 
   return (
-    <div className="flex h-[calc(100dvh-10.5rem)] min-h-[500px] w-full overflow-hidden rounded-3xl border border-outline-variant/50 bg-stitch-surface shadow-sm md:h-[calc(100dvh-4.5rem)]">
+    <div className="flex h-full w-full overflow-hidden bg-stitch-surface">
       {/* LEFT SIDEBAR: ALL / TEAM / REQUESTS / GROUPS / CALLS */}
       <aside
         className={`flex w-full shrink-0 flex-col border-r border-outline-variant/40 bg-surface-container-low md:w-80 lg:w-96 ${
@@ -2733,6 +2727,35 @@ function MessengerWorkspaceInner({
               className="w-full rounded-xl border border-outline-variant/60 bg-surface-container py-2 pl-9 pr-3 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
             />
           </div>
+
+          {/* Subtle 1-click OS Notification Enable Pill */}
+          {browserNotificationPermission === "default" && !notifBannerDismissed && (
+            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-stitch-primary/30 bg-primary-container/35 px-2.5 py-1.5 text-[11px] text-on-surface">
+              <button
+                type="button"
+                onClick={() => void requestBrowserNotificationPermission()}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium text-on-surface hover:text-stitch-primary"
+              >
+                <Bell className="h-3.5 w-3.5 shrink-0 text-stitch-primary" />
+                <span className="truncate">Enable desktop call &amp; message alerts</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNotifBannerDismissed(true);
+                  try {
+                    window.localStorage.setItem("manageo_comm_notif_dismissed", "1");
+                  } catch {
+                    // Ignore
+                  }
+                }}
+                aria-label="Dismiss notification prompt"
+                className="rounded p-0.5 text-on-surface-variant hover:bg-surface-container-highest"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
 
           {/* 5 Filter Tabs: All, Team, Requests, Groups, Calls */}
           <div className="mt-3 grid grid-cols-5 gap-1 rounded-xl bg-surface-container p-1">
@@ -3807,6 +3830,7 @@ function MessengerWorkspaceInner({
                         isJoiningCall={isJoiningCall}
                         isHighlighted={highlightedMsgId === msg.id}
                         canPin={canPinMessages}
+                        activeCallId={selectedConversation.activeCall?.callId || null}
                         onToggleBubbleMenu={handleToggleBubbleMenu}
                         onOpenPreview={handleOpenPreview}
                         onOpenViewOnce={handleOpenViewOnce}
@@ -4160,42 +4184,36 @@ function MessengerWorkspaceInner({
 
             {/* Pasted / Queued Photos & Videos Strip */}
             {!showAttachmentBox && attachments.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-outline-variant/40 bg-surface-container-low px-4 py-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  {attachments.map((att, idx) => (
-                    <div
-                      key={`${att.publicId}-${idx}`}
-                      className="relative flex items-center gap-2 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs"
-                    >
-                      <span className="max-w-[140px] truncate font-medium">
-                        {att.originalFilename || "Media"}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveStagedAttachment(idx)}
-                        className="rounded-full p-0.5 text-on-surface-variant hover:bg-surface-container-highest"
-                        aria-label="Remove attachment"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
+              <div className="space-y-1.5 border-t border-outline-variant/40 bg-surface-container-low px-4 py-2">
+                {viewOnceDraft &&
+                  attachments.some((a) => isImageAsset(a) || isVideoAsset(a)) && (
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-stitch-primary">
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
+                      <span>One-time view enabled — recipient can open this only once</span>
                     </div>
-                  ))}
+                  )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {attachments.map((att, idx) => (
+                      <div
+                        key={`${att.publicId}-${idx}`}
+                        className="relative flex items-center gap-2 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="max-w-[140px] truncate font-medium">
+                          {att.originalFilename || "Media"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveStagedAttachment(idx)}
+                          className="rounded-full p-0.5 text-on-surface-variant hover:bg-surface-container-highest"
+                          aria-label="Remove attachment"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-                {attachments.some((a) => isImageAsset(a) || isVideoAsset(a)) && (
-                  <button
-                    type="button"
-                    onClick={() => setViewOnceDraft((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
-                      viewOnceDraft
-                        ? "border-stitch-primary bg-primary-container text-on-primary-container"
-                        : "border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
-                    }`}
-                    title="Recipient can open this photo or video only once"
-                  >
-                    <Eye className="h-3.5 w-3.5" />
-                    <span>1-Time View {viewOnceDraft ? "ON" : "OFF"}</span>
-                  </button>
-                )}
               </div>
             )}
 
@@ -4267,50 +4285,26 @@ function MessengerWorkspaceInner({
             ) : (
               <form
                 onSubmit={handleSubmitComposer}
-                className="flex shrink-0 items-end gap-2 border-t border-outline-variant/40 bg-surface-container-low p-3"
+                className="flex shrink-0 items-end gap-2 border-t border-outline-variant/40 bg-surface-container-low p-2.5 sm:p-3"
               >
                 {!editingMessage && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setShowAttachmentBox((v) => !v)}
-                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border transition ${
-                        showAttachmentBox || attachments.length > 0
-                          ? "border-stitch-primary bg-primary-container/50 text-stitch-primary"
-                          : "border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
-                      }`}
-                      title="Attach files & documents"
-                    >
-                      {pastingImage ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Paperclip className="h-4 w-4" />
-                      )}
-                    </button>
-
-                    <input
-                      ref={quickMediaInputRef}
-                      type="file"
-                      accept="image/*,video/*"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => void handleQuickMediaSelect(e)}
-                    />
-                    <button
-                      type="button"
-                      disabled={sending || uploadingQuickMedia}
-                      onClick={() => quickMediaInputRef.current?.click()}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-outline-variant/60 bg-surface-container text-on-surface-variant transition hover:text-on-surface disabled:opacity-40"
-                      title="Send photo or video"
-                      aria-label="Send photo or video"
-                    >
-                      {uploadingQuickMedia ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <ImageIcon className="h-4 w-4" />
-                      )}
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={() => setShowAttachmentBox((v) => !v)}
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border transition ${
+                      showAttachmentBox || attachments.length > 0
+                        ? "border-stitch-primary bg-primary-container/50 text-stitch-primary"
+                        : "border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
+                    }`}
+                    title="Attach photos, videos or files"
+                    aria-label="Attach files"
+                  >
+                    {pastingImage ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Paperclip className="h-4 w-4" />
+                    )}
+                  </button>
                 )}
 
                 <textarea
@@ -4331,18 +4325,42 @@ function MessengerWorkspaceInner({
                   }}
                   placeholder={
                     editingMessage
-                      ? "Edit your message..."
+                      ? "Edit message..."
                       : isDirectPending
-                        ? "Write 1 intro message request… (Enter to send)"
-                        : "Write a message or paste an image (Ctrl+V)…"
+                        ? "Write intro message..."
+                        : "Message..."
                   }
-                  className="max-h-32 min-h-[40px] flex-1 resize-none rounded-2xl border border-outline-variant/60 bg-surface-container px-3.5 py-2.5 text-sm text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
+                  className="max-h-28 min-h-[40px] flex-1 resize-none rounded-2xl border border-outline-variant/60 bg-surface-container px-3.5 py-2 text-sm leading-6 text-on-surface placeholder:text-on-surface-variant focus:border-stitch-primary focus:outline-none"
                 />
+
+                {!editingMessage &&
+                  attachments.some((a) => isImageAsset(a) || isVideoAsset(a)) && (
+                    <button
+                      type="button"
+                      aria-pressed={viewOnceDraft}
+                      aria-label="Toggle one-time view"
+                      onClick={() => setViewOnceDraft((v) => !v)}
+                      title={
+                        viewOnceDraft
+                          ? "View once ON — Recipient can view only 1 time"
+                          : "Send as View-Once (recipient can view only 1 time)"
+                      }
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl transition ${
+                        viewOnceDraft
+                          ? "bg-stitch-primary text-on-primary ring-2 ring-stitch-primary/30"
+                          : "border border-outline-variant/60 bg-surface-container text-on-surface-variant hover:text-on-surface"
+                      }`}
+                    >
+                      <span className="flex h-5 w-5 items-center justify-center rounded-full border-2 border-current text-[11px] font-bold leading-none">
+                        1
+                      </span>
+                    </button>
+                  )}
 
                 {!editingMessage && !draft.trim() && attachments.length === 0 ? (
                   <button
                     type="button"
-                    disabled={sending || uploadingVoiceNote || uploadingQuickMedia}
+                    disabled={sending || uploadingVoiceNote}
                     onClick={() => void handleStartVoiceRecording()}
                     className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-outline-variant/60 bg-surface-container text-on-surface transition hover:bg-surface-container-high disabled:opacity-40"
                     title="Record Voice Note"
@@ -4361,7 +4379,6 @@ function MessengerWorkspaceInner({
                       sending ||
                       pastingImage ||
                       uploadingVoiceNote ||
-                      uploadingQuickMedia ||
                       (!draft.trim() && attachments.length === 0)
                     }
                     className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-stitch-primary text-on-primary transition hover:opacity-90 disabled:opacity-40"

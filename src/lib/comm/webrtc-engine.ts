@@ -30,8 +30,6 @@ export function getFreeIceServers(): RTCIceServer[] {
     {
       urls: [
         "stun:stun.l.google.com:19302",
-        "stun:stun1.l.google.com:19302",
-        "stun:stun2.l.google.com:19302",
         "stun:stun.cloudflare.com:3478",
       ],
     },
@@ -404,6 +402,8 @@ export class WebRTCMeshManager {
     const pc = new RTCPeerConnection({
       iceServers: getFreeIceServers(),
       iceCandidatePoolSize: 4,
+      bundlePolicy: "max-bundle",
+      rtcpMuxPolicy: "require",
     });
 
     const polite = this.myUserId < remoteUserId;
@@ -478,6 +478,12 @@ export class WebRTCMeshManager {
         remoteUserId,
         this.cloneStreamRef(state.remoteStream)
       );
+      if (
+        pc.iceConnectionState === "connected" ||
+        pc.iceConnectionState === "completed"
+      ) {
+        this.callbacks.onPeerConnectionStateChange?.(remoteUserId, "connected");
+      }
     };
 
     pc.onnegotiationneeded = async () => {
@@ -508,8 +514,12 @@ export class WebRTCMeshManager {
         } catch {
           // Ignore if connection closing
         }
-      } else if (pc.iceConnectionState === "connected") {
+      } else if (
+        pc.iceConnectionState === "connected" ||
+        pc.iceConnectionState === "completed"
+      ) {
         state.iceRestartAttempted = false;
+        this.callbacks.onPeerConnectionStateChange?.(remoteUserId, "connected");
       }
     };
 
@@ -624,6 +634,7 @@ export class WebRTCMeshManager {
       // Already closed
     }
 
+    this.callbacks.onPeerConnectionStateChange?.(remoteUserId, "closed");
     this.callbacks.onRemoteStreamChange(remoteUserId, null);
   }
 

@@ -30,6 +30,8 @@ interface InternalCallRoom {
   status: "ringing" | "active" | "ended";
   isLocked: boolean;
   startedAt: number;
+  answeredAt: number | null;
+  connectedAt: number | null;
   lastActivityAt: number;
   emptySince: number | null;
   invitedUserIds: string[];
@@ -52,6 +54,9 @@ const activeCalls = globalHub.commActiveCalls;
 const roomCodeIndex = globalHub.commRoomCodeIndex;
 
 function toPublicCall(room: InternalCallRoom): ActiveCallDTO {
+  const invitedOnlineUserIds = room.invitedUserIds.filter(
+    (uid) => uid !== room.hostId && isUserOnline(uid)
+  );
   return {
     callId: room.callId,
     roomCode: room.roomCode,
@@ -67,6 +72,10 @@ function toPublicCall(room: InternalCallRoom): ActiveCallDTO {
     status: room.status,
     isLocked: room.isLocked,
     startedAt: room.startedAt,
+    answeredAt: room.answeredAt,
+    connectedAt: room.connectedAt,
+    invitedOnlineUserIds,
+    calleeOnline: invitedOnlineUserIds.length > 0,
     participants: Array.from(room.participants.values()),
     invitedUserIds: [...room.invitedUserIds],
   };
@@ -156,6 +165,8 @@ export function createCallRoom(params: {
     status: params.invitedUserIds.length > 0 && !params.emptyHost ? "ringing" : "active",
     isLocked: Boolean(params.isLocked),
     startedAt: now,
+    answeredAt: null,
+    connectedAt: null,
     lastActivityAt: now,
     emptySince: null,
     invitedUserIds: Array.from(new Set(params.invitedUserIds)),
@@ -248,10 +259,39 @@ export function joinCallRoom(params: {
   if (room.participants.size >= 2 || room.hostId !== params.userId) {
     room.status = "active";
   }
+  if (room.participants.size >= 2 && room.answeredAt === null) {
+    room.answeredAt = now;
+  }
   room.emptySince = null;
   room.lastActivityAt = now;
 
   return { ok: true, call: toPublicCall(room), participant };
+}
+
+export function markCallRoomConnected(
+  callId: string,
+  userId: string
+): { call: ActiveCallDTO; newlyConnected: boolean; recipientIds: string[] } | null {
+  const room = activeCalls.get(callId);
+  if (!room || room.status === "ended") return null;
+  if (!room.participants.has(userId) || room.participants.size < 2) {
+    return null;
+  }
+
+  let newlyConnected = false;
+  const now = Date.now();
+  if (room.connectedAt === null) {
+    room.connectedAt = now;
+    if (room.answeredAt === null) room.answeredAt = now;
+    newlyConnected = true;
+  }
+  room.lastActivityAt = now;
+  const dto = toPublicCall(room);
+  return {
+    call: dto,
+    newlyConnected,
+    recipientIds: getRoomAudienceUserIds(dto),
+  };
 }
 
 export function updateCallParticipantMedia(

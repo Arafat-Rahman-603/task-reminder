@@ -21,6 +21,8 @@ export interface ICallSession extends Document {
   status: "ringing" | "active" | "ended" | "missed" | "declined";
   isLocked: boolean;
   startedAt: Date;
+  answeredAt?: Date | null;
+  connectedAt?: Date | null;
   endedAt?: Date | null;
   durationSeconds?: number;
   createdAt: Date;
@@ -69,6 +71,8 @@ const CallSessionSchema = new Schema<ICallSession>(
     },
     isLocked: { type: Boolean, default: false },
     startedAt: { type: Date, default: Date.now },
+    answeredAt: { type: Date, default: null },
+    connectedAt: { type: Date, default: null },
     endedAt: { type: Date, default: null },
     durationSeconds: { type: Number, default: 0 },
   },

@@ -5,10 +5,15 @@ import { authOptions } from "@/lib/auth";
 import {
   getConnectedSSEUserIds,
   isUserConnectedSSE,
+  publishCommEvent,
   publishCommEventToMany,
   registerSSEClient,
 } from "@/lib/notifications/sse-service";
-import { markUserOffline, touchUserPresence } from "@/lib/comm/realtime-hub";
+import {
+  getActiveCallsForUser,
+  markUserOffline,
+  touchUserPresence,
+} from "@/lib/comm/realtime-hub";
 
 const KEEPALIVE_BYTES = new TextEncoder().encode(": keepalive\n\n");
 
@@ -66,6 +71,17 @@ export async function GET(req: Request) {
           { type: "presence:update", userId, online: true },
           userId
         );
+      }
+
+      // Deliver any currently ringing call invites immediately upon connecting
+      for (const call of getActiveCallsForUser(userId)) {
+        if (
+          call.status === "ringing" &&
+          call.hostId !== userId &&
+          !call.participants.some((p) => p.userId === userId)
+        ) {
+          publishCommEvent(userId, { type: "call:incoming", call });
+        }
       }
 
       heartbeatTimer = setInterval(() => {

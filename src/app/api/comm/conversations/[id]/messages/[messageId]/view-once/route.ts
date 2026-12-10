@@ -5,7 +5,6 @@ import dbConnect from "@/lib/db";
 import ChatMessage from "@/models/ChatMessage";
 import {
   assertConversationMember,
-  getParticipantUserIds,
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
@@ -87,8 +86,10 @@ export async function POST(
       [msg.toObject() as unknown as Record<string, unknown>],
       myId
     );
-    const audience = getParticipantUserIds(conv);
-    publishCommEventToMany(audience, {
+    const viewOnceAudience = Array.from(
+      new Set([myId, msg.senderId.toString()])
+    );
+    publishCommEventToMany(viewOnceAudience, {
       type: "chat:message_updated",
       conversationId: id,
       message: dto,

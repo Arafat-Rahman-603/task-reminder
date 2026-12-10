@@ -14,9 +14,21 @@ import {
   clearRealtimeHubForTests,
   getActiveCallRoom,
   leaveCallRoom,
+  touchUserPresence,
 } from "@/lib/comm/realtime-hub";
+import {
+  deriveCallStatusInfo,
+  formatCallDuration,
+} from "@/lib/comm/call-status";
 import { registerSSEClient } from "@/lib/notifications/sse-service";
 import { getCommAuthSession } from "@/lib/comm/auth-helper";
+import { getFreeIceServers } from "@/lib/comm/webrtc-engine";
+import { serializeMessages } from "@/lib/comm/server-helpers";
+
+const mockSendPushNotification = jest.fn().mockResolvedValue(null);
+jest.mock("@/lib/notifications/firebase-server", () => ({
+  sendPushNotification: (...args: unknown[]) => mockSendPushNotification(...args),
+}));
 
 const mockGetServerSession = jest.fn();
 jest.mock("next-auth", () => ({
@@ -1053,6 +1065,279 @@ describe("Comm Calls, Hangup, 1-Click Join, Direct vs Professional Meet, Custom 
       expect(
         convListJson.conversations.some((c: { id: string }) => c.id === convId)
       ).toBe(true);
+    });
+  });
+
+  describe("6. Call Status Transitions (Calling vs Ringing vs Connecting vs Connected Timer)", () => {
+    it("deriveCallStatusInfo distinguishes calling (offline), ringing (online), waiting (solo), connecting, and connected timer", () => {
+      const baseCall = {
+        status: "ringing" as const,
+        hostId: "host-1",
+        isGroup: false,
+        invitedUserIds: ["peer-1"],
+        invitedOnlineUserIds: [],
+        calleeOnline: false,
+        answeredAt: null,
+        connectedAt: null,
+        participants: [
+          {
+            userId: "host-1",
+            name: "Alice",
+            joinedAt: 1000,
+            media: {
+              audioEnabled: true,
+              videoEnabled: false,
+              screenSharing: false,
+              handRaised: false,
+            },
+          },
+        ],
+      };
+
+      // 1. Offline invited peer -> "calling" ("Calling..."), timer OFF
+      const callingState = deriveCallStatusInfo({
+        call: baseCall,
+        currentUserId: "host-1",
+      });
+      expect(callingState.phase).toBe("calling");
+      expect(callingState.label).toBe("Calling...");
+      expect(callingState.showTimer).toBe(false);
+      expect(callingState.connectedAt).toBeNull();
+      expect(callingState.calleeOnline).toBe(false);
+
+      // 2. Online invited peer (via invitedOnlineUserIds or live presenceOverrides) -> "ringing" ("Ringing..."), timer OFF
+      const ringingFromServer = deriveCallStatusInfo({
+        call: { ...baseCall, invitedOnlineUserIds: ["peer-1"], calleeOnline: true },
+        currentUserId: "host-1",
+      });
+      expect(ringingFromServer.phase).toBe("ringing");
+      expect(ringingFromServer.label).toBe("Ringing...");
+      expect(ringingFromServer.showTimer).toBe(false);
+
+      const ringingFromSseOverride = deriveCallStatusInfo({
+        call: baseCall,
+        currentUserId: "host-1",
+        presenceOverrides: { "peer-1": true },
+      });
+      expect(ringingFromSseOverride.phase).toBe("ringing");
+      expect(ringingFromSseOverride.calleeOnline).toBe(true);
+      expect(ringingFromSseOverride.showTimer).toBe(false);
+
+      // 3. Solo instant meet room (nobody invited yet) -> "waiting", timer OFF
+      const waitingState = deriveCallStatusInfo({
+        call: { ...baseCall, invitedUserIds: [], status: "active" },
+        currentUserId: "host-1",
+      });
+      expect(waitingState.phase).toBe("waiting");
+      expect(waitingState.label).toBe("Waiting for others...");
+      expect(waitingState.showTimer).toBe(false);
+
+      // 4. Peer joined/answered, WebRTC handshake still connecting -> "connecting", timer STILL OFF
+      const withPeer = {
+        ...baseCall,
+        status: "active" as const,
+        answeredAt: 2000,
+        participants: [
+          ...baseCall.participants,
+          {
+            userId: "peer-1",
+            name: "Bob",
+            joinedAt: 2000,
+            media: {
+              audioEnabled: true,
+              videoEnabled: false,
+              screenSharing: false,
+              handRaised: false,
+            },
+          },
+        ],
+      };
+      const connectingState = deriveCallStatusInfo({
+        call: withPeer,
+        currentUserId: "host-1",
+        peerConnectionStates: { "peer-1": "connecting" },
+        requireWebRtc: true,
+      });
+      expect(connectingState.phase).toBe("connecting");
+      expect(connectingState.label).toBe("Connecting...");
+      expect(connectingState.showTimer).toBe(false);
+
+      // 5. WebRTC connected -> "connected", timer ON from connectedAt
+      const connectedState = deriveCallStatusInfo({
+        call: { ...withPeer, connectedAt: 4500 },
+        currentUserId: "host-1",
+        peerConnectionStates: { "peer-1": "connected" },
+        localConnectedAt: 4500,
+        requireWebRtc: true,
+      });
+      expect(connectedState.phase).toBe("connected");
+      expect(connectedState.showTimer).toBe(true);
+      expect(connectedState.connectedAt).toBe(4500);
+      expect(formatCallDuration(65)).toBe("01:05");
+    });
+
+    it("tracks offline vs online presence, answeredAt vs connectedAt, call:connected SSE, and 0s unanswered duration", async () => {
+      const convId = await createAcceptedDirectConversation(alice, bob);
+      const aliceSse = trackSseSpy(alice._id.toString());
+
+      // Case A: Bob is OFFLINE -> calleeOnline: false, connectedAt: null; ending unanswered -> durationSeconds: 0
+      setSessionUser(alice);
+      const offlineCallRes = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          conversationId: convId,
+          mode: "audio",
+        })
+      );
+      expect(offlineCallRes.status).toBe(201);
+      const offlineJson = await offlineCallRes.json();
+      expect(offlineJson.call.calleeOnline).toBe(false);
+      expect(offlineJson.call.invitedOnlineUserIds).toEqual([]);
+      expect(offlineJson.call.connectedAt).toBeNull();
+      expect(offlineJson.call.answeredAt).toBeNull();
+
+      const endUnanswered = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${offlineJson.call.callId}`, "POST", {
+          action: "end",
+        }),
+        { params: Promise.resolve({ callId: offlineJson.call.callId }) }
+      );
+      expect(endUnanswered.status).toBe(200);
+      const dbMissed = await CallSession.findById(offlineJson.call.callId).lean();
+      expect(dbMissed?.durationSeconds).toBe(0);
+
+      // Case B: Bob is ONLINE -> calleeOnline: true; accept sets answeredAt ONLY; connected sets connectedAt & emits call:connected
+      touchUserPresence(bob._id.toString());
+      aliceSse.clear();
+      setSessionUser(alice);
+      const onlineCallRes = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          conversationId: convId,
+          mode: "video",
+        })
+      );
+      expect(onlineCallRes.status).toBe(201);
+      const onlineJson = await onlineCallRes.json();
+      const onlineCallId = onlineJson.call.callId as string;
+      expect(onlineJson.call.calleeOnline).toBe(true);
+      expect(onlineJson.call.invitedOnlineUserIds).toEqual([bob._id.toString()]);
+      expect(onlineJson.call.connectedAt).toBeNull();
+
+      // Bob accepts -> answeredAt set, connectedAt STILL null
+      setSessionUser(bob);
+      const acceptRes = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${onlineCallId}`, "POST", {
+          action: "accept",
+        }),
+        { params: Promise.resolve({ callId: onlineCallId }) }
+      );
+      expect(acceptRes.status).toBe(200);
+      const acceptJson = await acceptRes.json();
+      expect(typeof acceptJson.call.answeredAt).toBe("number");
+      expect(acceptJson.call.connectedAt).toBeNull();
+
+      const dbAfterAccept = await CallSession.findById(onlineCallId).lean();
+      expect(dbAfterAccept?.answeredAt).toBeTruthy();
+      expect(dbAfterAccept?.connectedAt).toBeNull();
+
+      // WebRTC connects -> action: "connected" sets connectedAt on room + DB and emits call:connected
+      setSessionUser(alice);
+      const connectedRes = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${onlineCallId}`, "POST", {
+          action: "connected",
+        }),
+        { params: Promise.resolve({ callId: onlineCallId }) }
+      );
+      expect(connectedRes.status).toBe(200);
+      const connectedJson = await connectedRes.json();
+      expect(typeof connectedJson.connectedAt).toBe("number");
+      expect(connectedJson.call.connectedAt).toBe(connectedJson.connectedAt);
+
+      const dbAfterConnect = await CallSession.findById(onlineCallId).lean();
+      expect(dbAfterConnect?.connectedAt).toBeTruthy();
+
+      expect(
+        aliceSse.events.some(
+          (ev) => ev.type === "call:connected" && ev.callId === onlineCallId
+        )
+      ).toBe(true);
+
+      // Clean up active room
+      await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${onlineCallId}`, "POST", {
+          action: "end",
+        }),
+        { params: Promise.resolve({ callId: onlineCallId }) }
+      );
+    });
+
+    it("provides fast STUN ICE config, dispatches push to offline callees, and reconciles stale active/ringing callMetadata", async () => {
+      const iceServers = getFreeIceServers();
+      expect(iceServers[0]?.urls).toEqual([
+        "stun:stun.l.google.com:19302",
+        "stun:stun.cloudflare.com:3478",
+      ]);
+
+      const convId = await createAcceptedDirectConversation(alice, bob);
+      mockSendPushNotification.mockClear();
+
+      // Bob is offline (not connected to SSE) -> POST /api/comm/calls sends push notification to Bob
+      setSessionUser(alice);
+      const res = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          conversationId: convId,
+          mode: "audio",
+        })
+      );
+      expect(res.status).toBe(201);
+      const { call } = await res.json();
+      expect(mockSendPushNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: [bob._id.toString()],
+          type: "comm_call",
+          entityId: call.callId,
+        })
+      );
+
+      // End live room so realtime-hub no longer holds it
+      await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}`, "POST", {
+          action: "end",
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+
+      // Simulate stale ChatMessage still stuck in "active" / "ringing" in DB without an active room
+      const staleMissed = await ChatMessage.create({
+        conversationId: new mongoose.Types.ObjectId(convId),
+        senderId: alice._id,
+        type: "call",
+        content: "Started a video call",
+        callMetadata: {
+          callId: "dead-room-id-1",
+          mode: "video",
+          status: "ringing",
+          participantCount: 1,
+        },
+      });
+      const staleEnded = await ChatMessage.create({
+        conversationId: new mongoose.Types.ObjectId(convId),
+        senderId: bob._id,
+        type: "call",
+        content: "Started an audio call",
+        callMetadata: {
+          callId: "dead-room-id-2",
+          mode: "audio",
+          status: "active",
+          participantCount: 2,
+        },
+      });
+
+      const dtos = await serializeMessages([
+        staleMissed.toObject() as unknown as Record<string, unknown>,
+        staleEnded.toObject() as unknown as Record<string, unknown>,
+      ]);
+      expect(dtos[0].callMetadata?.status).toBe("missed");
+      expect(dtos[1].callMetadata?.status).toBe("ended");
     });
   });
 });

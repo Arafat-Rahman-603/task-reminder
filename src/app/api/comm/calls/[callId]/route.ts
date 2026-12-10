@@ -23,6 +23,7 @@ import {
   joinCallRoom,
   kickCallParticipant,
   leaveCallRoom,
+  markCallRoomConnected,
   removeCallRoom,
   setCallRoomLocked,
   updateCallParticipantMedia,
@@ -35,6 +36,7 @@ const CallActionSchema = z.object({
   action: z.enum([
     "join",
     "accept",
+    "connected",
     "decline",
     "leave",
     "end",
@@ -169,6 +171,8 @@ export async function GET(
         hostId: callSession.hostId.toString(),
         status: callSession.status,
         startedAt: callSession.startedAt,
+        answeredAt: callSession.answeredAt || null,
+        connectedAt: callSession.connectedAt || null,
         endedAt: callSession.endedAt,
         durationSeconds: callSession.durationSeconds || 0,
       },
@@ -296,6 +300,9 @@ export async function POST(
       }
 
       callSession.status = "active";
+      if (joined.call.answeredAt && !callSession.answeredAt) {
+        callSession.answeredAt = new Date(joined.call.answeredAt);
+      }
       const existingLog = callSession.participantLogs.find(
         (l: { userId: mongoose.Types.ObjectId; leftAt?: Date | null }) =>
           l.userId.toString() === userId && !l.leftAt
@@ -345,6 +352,38 @@ export async function POST(
       }
 
       return NextResponse.json({ call: joined.call });
+    }
+
+    if (action === "connected") {
+      const marked = markCallRoomConnected(resolvedCallId, userId);
+      if (!marked) {
+        return NextResponse.json(
+          { error: "Call is not active with peers yet" },
+          { status: 409 }
+        );
+      }
+
+      if (marked.newlyConnected && marked.call.connectedAt) {
+        callSession.status = "active";
+        if (marked.call.answeredAt && !callSession.answeredAt) {
+          callSession.answeredAt = new Date(marked.call.answeredAt);
+        }
+        callSession.connectedAt = new Date(marked.call.connectedAt);
+        await callSession.save();
+
+        const audience = Array.from(new Set([...marked.recipientIds, ...convUserIds]));
+        await publishCommEventToMany(audience, {
+          type: "call:connected",
+          callId: resolvedCallId,
+          connectedAt: marked.call.connectedAt,
+          call: marked.call,
+        });
+      }
+
+      return NextResponse.json({
+        call: marked.call,
+        connectedAt: marked.call.connectedAt,
+      });
     }
 
     if (action === "decline") {
@@ -432,12 +471,14 @@ export async function POST(
       if (shouldEnd) {
         removeCallRoom(resolvedCallId);
         const hadOtherJoiner = callSession.participantLogs.length > 1;
-        const durationSeconds = hadOtherJoiner
-          ? Math.max(
-              1,
-              Math.round((now.getTime() - new Date(callSession.startedAt).getTime()) / 1000)
-            )
-          : 0;
+        const startRef = callSession.connectedAt || callSession.answeredAt;
+        const durationSeconds =
+          hadOtherJoiner && startRef
+            ? Math.max(
+                1,
+                Math.round((now.getTime() - new Date(startRef).getTime()) / 1000)
+              )
+            : 0;
         const finalStatus =
           callSession.status === "ringing" && !hadOtherJoiner ? "missed" : "ended";
 
@@ -513,12 +554,14 @@ export async function POST(
       }
 
       const hadOtherJoiner = callSession.participantLogs.length > 1;
-      const durationSeconds = hadOtherJoiner
-        ? Math.max(
-            1,
-            Math.round((now.getTime() - new Date(callSession.startedAt).getTime()) / 1000)
-          )
-        : 0;
+      const startRef = callSession.connectedAt || callSession.answeredAt;
+      const durationSeconds =
+        hadOtherJoiner && startRef
+          ? Math.max(
+              1,
+              Math.round((now.getTime() - new Date(startRef).getTime()) / 1000)
+            )
+          : 0;
       const finalStatus =
         callSession.status === "ringing" && !hadOtherJoiner ? "missed" : "ended";
 
