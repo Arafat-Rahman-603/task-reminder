@@ -21,6 +21,7 @@ import { BackgroundUploadWidget } from "@/components/ui/BackgroundUploadWidget";
 import { AiAssistantWidget } from "@/components/ai/AiAssistantWidget";
 import { CommProvider } from "@/context/CommContext";
 import { GlobalCallLayer } from "@/components/comm/GlobalCallLayer";
+import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import { getNoIndexMetadata } from "@/lib/seo/metadata";
 
 function maskEmailAddress(email?: string | null): string | undefined {
@@ -163,7 +164,12 @@ export default async function DashboardLayout({
                 id: userId || "",
                 name: (user as { name?: string }).name || "User",
                 email: (user as { email?: string }).email || "",
-                avatarUrl: (user as { avatarUrl?: string }).avatarUrl,
+                avatarUrl: resolveUserAvatarUrl({
+                  id: userId,
+                  name: (user as { name?: string }).name,
+                  avatarUrl: (user as { avatarUrl?: string }).avatarUrl,
+                  avatarPublicId: (user as { avatarPublicId?: string }).avatarPublicId,
+                }),
               }}
             >
               {/* Use 100dvh so mobile browser chrome collapse/expand doesn't break layout */}

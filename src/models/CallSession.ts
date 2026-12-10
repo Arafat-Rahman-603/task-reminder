@@ -16,6 +16,7 @@ export interface ICallSession extends Document {
   invitedUserIds: Types.ObjectId[];
   participantLogs: ICallParticipantLog[];
   status: "ringing" | "active" | "ended" | "missed" | "declined";
+  isLocked: boolean;
   startedAt: Date;
   endedAt?: Date | null;
   durationSeconds?: number;
@@ -52,6 +53,7 @@ const CallSessionSchema = new Schema<ICallSession>(
       default: "ringing",
       index: true,
     },
+    isLocked: { type: Boolean, default: false },
     startedAt: { type: Date, default: Date.now },
     endedAt: { type: Date, default: null },
     durationSeconds: { type: Number, default: 0 },

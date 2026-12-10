@@ -10,9 +10,11 @@ import React, {
 } from "react";
 import type {
   ActiveCallDTO,
+  AiIncidentCallDTO,
   CallParticipantMediaState,
   CallReactionBurst,
   CommRealtimeEvent,
+  CommSettingsDTO,
 } from "@/lib/comm/types";
 import { WebRTCMeshManager } from "@/lib/comm/webrtc-engine";
 import { commRingtone } from "@/lib/comm/ringtone";
@@ -44,6 +46,12 @@ interface CommContextValue {
   presenceOverrides: Record<string, boolean>;
   unreadMessagesCount: number;
   setUnreadMessagesCount: React.Dispatch<React.SetStateAction<number>>;
+  commSettings: CommSettingsDTO;
+  updateCommSettings: (patch: Partial<CommSettingsDTO>) => Promise<void>;
+  activeIncidentCall: AiIncidentCallDTO | null;
+  acknowledgeIncident: (incidentId: string) => Promise<void>;
+  resolveIncident: (incidentId: string) => Promise<void>;
+  dismissIncidentCall: () => void;
   refreshUnreadCount: () => Promise<void>;
   startConversationCall: (
     conversationId: string,
@@ -53,7 +61,16 @@ interface CommContextValue {
     title?: string;
     mode?: "audio" | "video";
     invitedUserIds?: string[];
+    isLocked?: boolean;
   }) => Promise<ActiveCallDTO | null>;
+  createMeetLinkOnly: (options?: {
+    title?: string;
+    mode?: "audio" | "video";
+    isLocked?: boolean;
+    conversationId?: string;
+  }) => Promise<{ call: ActiveCallDTO; meetPath: string } | null>;
+  toggleRoomLock: () => Promise<void>;
+  kickParticipant: (targetUserId: string) => Promise<void>;
   joinCallRoomById: (
     callIdOrCode: string,
     options?: {
@@ -103,17 +120,24 @@ export function CommProvider({
   const [reactions, setReactions] = useState<CallReactionBurst[]>([]);
   const [presenceOverrides, setPresenceOverrides] = useState<Record<string, boolean>>({});
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
+  const [commSettings, setCommSettings] = useState<CommSettingsDTO>(() =>
+    commRingtone.getConfig()
+  );
+  const [activeIncidentCall, setActiveIncidentCall] =
+    useState<AiIncidentCallDTO | null>(null);
 
   const rtcRef = useRef<WebRTCMeshManager | null>(null);
   const activeCallRef = useRef<ActiveCallDTO | null>(null);
   const incomingCallRef = useRef<ActiveCallDTO | null>(null);
+  const activeIncidentRef = useRef<AiIncidentCallDTO | null>(null);
   const localMediaRef = useRef<CallParticipantMediaState>(DEFAULT_MEDIA);
 
   useEffect(() => {
     activeCallRef.current = activeCall;
     incomingCallRef.current = incomingCall;
+    activeIncidentRef.current = activeIncidentCall;
     localMediaRef.current = localMedia;
-  }, [activeCall, incomingCall, localMedia]);
+  }, [activeCall, incomingCall, activeIncidentCall, localMedia]);
 
   const clearCallError = useCallback(() => setCallError(null), []);
 
@@ -218,7 +242,7 @@ export function CommProvider({
     [currentUser.id, syncServerMedia]
   );
 
-  // Initial unread count sync + clean up ringing/RTC if connection changes
+  // Initial unread count & comm preferences sync
   useEffect(() => {
     let cancelled = false;
     void fetch("/api/comm/conversations", { cache: "no-store" })
@@ -232,6 +256,16 @@ export function CommProvider({
         setUnreadMessagesCount(total);
       })
       .catch(() => {});
+
+    void fetch("/api/comm/preferences", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { commSettings?: CommSettingsDTO } | null) => {
+        if (cancelled || !data?.commSettings) return;
+        const synced = commRingtone.setConfig(data.commSettings);
+        setCommSettings(synced);
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
     };
@@ -355,6 +389,36 @@ export function CommProvider({
             }
             setActiveCall(null);
             cleanupRtcResources();
+          }
+          break;
+        }
+        case "call:room_locked": {
+          if (activeCallRef.current?.callId === ev.callId) {
+            setActiveCall((prev) =>
+              prev && prev.callId === ev.callId
+                ? { ...prev, isLocked: ev.isLocked }
+                : prev
+            );
+          }
+          break;
+        }
+        case "call:kicked": {
+          if (activeCallRef.current?.callId === ev.callId) {
+            setCallError(ev.reason || "You were removed from the call by the host.");
+            setActiveCall(null);
+            cleanupRtcResources();
+          }
+          break;
+        }
+        case "ai:incident_call": {
+          setActiveIncidentCall(ev.incident);
+          commRingtone.startIncidentRingtone();
+          break;
+        }
+        case "ai:incident_resolved": {
+          if (activeIncidentRef.current?.incidentId === ev.incidentId) {
+            setActiveIncidentCall(null);
+            commRingtone.stopAllTones();
           }
           break;
         }
@@ -495,6 +559,7 @@ export function CommProvider({
       title?: string;
       mode?: "audio" | "video";
       invitedUserIds?: string[];
+      isLocked?: boolean;
     }): Promise<ActiveCallDTO | null> => {
       if (activeCallRef.current) {
         setCallError("Leave your current call before starting a new Meet.");
@@ -510,6 +575,7 @@ export function CommProvider({
             mode,
             title: options?.title,
             invitedUserIds: options?.invitedUserIds || [],
+            isLocked: Boolean(options?.isLocked),
           }),
         });
         const data = (await res.json()) as { call?: ActiveCallDTO; error?: string };
@@ -530,6 +596,142 @@ export function CommProvider({
     },
     [enterCallRoom]
   );
+
+  const createMeetLinkOnly = useCallback(
+    async (options?: {
+      title?: string;
+      mode?: "audio" | "video";
+      isLocked?: boolean;
+      conversationId?: string;
+    }): Promise<{ call: ActiveCallDTO; meetPath: string } | null> => {
+      try {
+        const res = await fetch("/api/comm/calls", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            isInstantMeet: !options?.conversationId,
+            conversationId: options?.conversationId,
+            mode: options?.mode || "video",
+            title: options?.title,
+            isLocked: Boolean(options?.isLocked),
+            createLinkOnly: true,
+          }),
+        });
+        const data = (await res.json()) as {
+          call?: ActiveCallDTO;
+          meetPath?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.call || !data.meetPath) {
+          setCallError(data.error || "Failed to generate Meet link");
+          return null;
+        }
+        return { call: data.call, meetPath: data.meetPath };
+      } catch {
+        setCallError("Network error generating Meet link.");
+        return null;
+      }
+    },
+    []
+  );
+
+  const toggleRoomLock = useCallback(async () => {
+    const call = activeCallRef.current;
+    if (!call || call.hostId !== currentUser.id) return;
+    const nextLocked = !Boolean(call.isLocked);
+    try {
+      const res = await fetch(`/api/comm/calls/${encodeURIComponent(call.callId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "lock", locked: nextLocked }),
+      });
+      if (res.ok) {
+        setActiveCall((prev) =>
+          prev && prev.callId === call.callId ? { ...prev, isLocked: nextLocked } : prev
+        );
+      }
+    } catch {
+      // ignore
+    }
+  }, [currentUser.id]);
+
+  const kickParticipant = useCallback(
+    async (targetUserId: string) => {
+      const call = activeCallRef.current;
+      if (!call || call.hostId !== currentUser.id) return;
+      try {
+        const res = await fetch(`/api/comm/calls/${encodeURIComponent(call.callId)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "kick", targetUserId }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { call?: ActiveCallDTO | null };
+          if (data.call) {
+            setActiveCall(data.call);
+            rtcRef.current?.syncPeers(data.call.participants.map((p) => p.userId));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [currentUser.id]
+  );
+
+  const updateCommSettings = useCallback(async (patch: Partial<CommSettingsDTO>) => {
+    const merged = commRingtone.setConfig(patch);
+    setCommSettings(merged);
+    try {
+      const res = await fetch("/api/comm/preferences", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(merged),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { commSettings?: CommSettingsDTO };
+        if (data.commSettings) {
+          const confirmed = commRingtone.setConfig(data.commSettings);
+          setCommSettings(confirmed);
+        }
+      }
+    } catch {
+      // LocalStorage config still retained
+    }
+  }, []);
+
+  const acknowledgeIncident = useCallback(async (incidentId: string) => {
+    commRingtone.stopAllTones();
+    try {
+      await fetch(`/api/incidents/${encodeURIComponent(incidentId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "acknowledge" }),
+      });
+    } catch {
+      // ignore
+    }
+    setActiveIncidentCall(null);
+  }, []);
+
+  const resolveIncident = useCallback(async (incidentId: string) => {
+    commRingtone.stopAllTones();
+    try {
+      await fetch(`/api/incidents/${encodeURIComponent(incidentId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "resolve" }),
+      });
+    } catch {
+      // ignore
+    }
+    setActiveIncidentCall(null);
+  }, []);
+
+  const dismissIncidentCall = useCallback(() => {
+    commRingtone.stopAllTones();
+    setActiveIncidentCall(null);
+  }, []);
 
   const joinCallRoomById = useCallback(
     async (
@@ -780,9 +982,18 @@ export function CommProvider({
         presenceOverrides,
         unreadMessagesCount,
         setUnreadMessagesCount,
+        commSettings,
+        updateCommSettings,
+        activeIncidentCall,
+        acknowledgeIncident,
+        resolveIncident,
+        dismissIncidentCall,
         refreshUnreadCount,
         startConversationCall,
         startInstantMeet,
+        createMeetLinkOnly,
+        toggleRoomLock,
+        kickParticipant,
         joinCallRoomById,
         acceptIncomingCall,
         declineIncomingCall,

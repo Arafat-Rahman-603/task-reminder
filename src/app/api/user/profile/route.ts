@@ -7,11 +7,23 @@ import { NotificationPreference } from "@/models/NotificationPreference";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 
+import { isAvatarPreset } from "@/lib/comm/avatars";
+
 const profileSchema = z.object({
   name: z.string().min(1).max(200).optional(),
   currency: z.string().length(3).optional(),
   timezone: z.string().min(1).max(100).optional(),
-  avatarUrl: z.string().url().optional().nullable(),
+  avatarUrl: z
+    .string()
+    .refine(
+      (v) =>
+        isAvatarPreset(v) ||
+        v.startsWith("/api/") ||
+        /^https?:\/\/.+/i.test(v),
+      "Invalid avatar URL or preset"
+    )
+    .optional()
+    .nullable(),
   avatarPublicId: z.string().optional().nullable(),
 });
 
@@ -74,8 +86,15 @@ export async function PATCH(req: NextRequest) {
           { upsert: true }
         );
       }
-      if (validated.avatarUrl !== undefined) user.avatarUrl = validated.avatarUrl || undefined;
-      if (validated.avatarPublicId !== undefined) user.avatarPublicId = validated.avatarPublicId || undefined;
+      if (validated.avatarUrl !== undefined) {
+        user.avatarUrl = validated.avatarUrl || undefined;
+        if (validated.avatarUrl && isAvatarPreset(validated.avatarUrl)) {
+          user.avatarPublicId = undefined;
+        }
+      }
+      if (validated.avatarPublicId !== undefined && !isAvatarPreset(validated.avatarUrl)) {
+        user.avatarPublicId = validated.avatarPublicId || undefined;
+      }
       
       // If it's explicitly null, remove them
       if (validated.avatarUrl === null) user.avatarUrl = undefined;

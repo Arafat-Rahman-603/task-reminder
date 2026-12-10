@@ -25,6 +25,7 @@ interface InternalCallRoom {
   hostId: string;
   hostName: string;
   status: "ringing" | "active" | "ended";
+  isLocked: boolean;
   startedAt: number;
   lastActivityAt: number;
   emptySince: number | null;
@@ -58,6 +59,7 @@ function toPublicCall(room: InternalCallRoom): ActiveCallDTO {
     hostId: room.hostId,
     hostName: room.hostName,
     status: room.status,
+    isLocked: room.isLocked,
     startedAt: room.startedAt,
     participants: Array.from(room.participants.values()),
     invitedUserIds: [...room.invitedUserIds],
@@ -109,22 +111,26 @@ export function createCallRoom(params: {
   hostName: string;
   hostAvatarUrl?: string;
   invitedUserIds: string[];
+  isLocked?: boolean;
+  emptyHost?: boolean;
 }): ActiveCallDTO {
   ensureGcLoop();
   const now = Date.now();
   const participants = new Map<string, CallParticipantDTO>();
-  participants.set(params.hostId, {
-    userId: params.hostId,
-    name: params.hostName,
-    avatarUrl: params.hostAvatarUrl,
-    joinedAt: now,
-    media: {
-      audioEnabled: true,
-      videoEnabled: params.mode === "video",
-      screenSharing: false,
-      handRaised: false,
-    },
-  });
+  if (!params.emptyHost) {
+    participants.set(params.hostId, {
+      userId: params.hostId,
+      name: params.hostName,
+      avatarUrl: params.hostAvatarUrl,
+      joinedAt: now,
+      media: {
+        audioEnabled: true,
+        videoEnabled: params.mode === "video",
+        screenSharing: false,
+        handRaised: false,
+      },
+    });
+  }
 
   const room: InternalCallRoom = {
     callId: params.callId,
@@ -135,7 +141,8 @@ export function createCallRoom(params: {
     isGroup: params.isGroup,
     hostId: params.hostId,
     hostName: params.hostName,
-    status: params.invitedUserIds.length > 0 ? "ringing" : "active",
+    status: params.invitedUserIds.length > 0 && !params.emptyHost ? "ringing" : "active",
+    isLocked: Boolean(params.isLocked),
     startedAt: now,
     lastActivityAt: now,
     emptySince: null,
@@ -308,6 +315,32 @@ export function getRoomAudienceUserIds(call: ActiveCallDTO): string[] {
       ...call.participants.map((p) => p.userId),
     ])
   );
+}
+
+export function setCallRoomLocked(
+  callId: string,
+  locked: boolean
+): ActiveCallDTO | null {
+  const room = activeCalls.get(callId);
+  if (!room) return null;
+  room.isLocked = locked;
+  room.lastActivityAt = Date.now();
+  return toPublicCall(room);
+}
+
+export function kickCallParticipant(
+  callId: string,
+  targetUserId: string
+): { call: ActiveCallDTO; recipientIds: string[] } | null {
+  const room = activeCalls.get(callId);
+  if (!room) return null;
+  room.participants.delete(targetUserId);
+  room.invitedUserIds = room.invitedUserIds.filter((id) => id !== targetUserId);
+  room.lastActivityAt = Date.now();
+  const recipientIds = Array.from(
+    new Set([room.hostId, ...Array.from(room.participants.keys())])
+  );
+  return { call: toPublicCall(room), recipientIds };
 }
 
 export function broadcastCallReaction(callId: string, reaction: CallReactionBurst) {

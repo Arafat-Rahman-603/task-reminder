@@ -3,6 +3,7 @@
 import React, { useEffect, useRef } from "react";
 import { Phone, PhoneOff, Video, Users, X } from "lucide-react";
 import { useComm } from "@/context/CommContext";
+import { CommAvatar } from "@/components/comm/CommAvatar";
 
 export function IncomingCallModal() {
   const { incomingCall, acceptIncomingCall, declineIncomingCall } = useComm();
@@ -26,22 +27,12 @@ export function IncomingCallModal() {
   }, [incomingCall]);
 
   if (!incomingCall) {
-    return (
-      <dialog
-        ref={dialogRef}
-        aria-label="Incoming call"
-        className="hidden"
-      />
-    );
+    return <dialog ref={dialogRef} aria-label="Incoming call" className="hidden" />;
   }
 
-  const hostInitials = incomingCall.hostName
-    .split(" ")
-    .map((p) => p[0])
-    .filter(Boolean)
-    .slice(0, 2)
-    .join("")
-    .toUpperCase();
+  const hostParticipant = incomingCall.participants.find(
+    (p) => p.userId === incomingCall.hostId
+  );
 
   return (
     <dialog
@@ -79,9 +70,14 @@ export function IncomingCallModal() {
 
         <div className="relative my-3 flex h-20 w-20 items-center justify-center">
           <span className="absolute inset-0 animate-ping rounded-full bg-stitch-primary/30" />
-          <div className="relative flex h-20 w-20 items-center justify-center rounded-full bg-stitch-primary text-xl font-bold text-on-primary shadow-lg">
-            {hostInitials || "U"}
-          </div>
+          <CommAvatar
+            name={incomingCall.hostName}
+            userId={incomingCall.hostId}
+            avatarUrl={hostParticipant?.avatarUrl}
+            size="lg"
+            shape="squircle"
+            className="relative"
+          />
         </div>
 
         <h2 className="mt-2 text-lg font-semibold text-on-surface">

@@ -5,9 +5,15 @@ import { z } from "zod";
 import { authOptions } from "@/lib/auth";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
+import UserBlock from "@/models/UserBlock";
 import ChatConversation, { buildDirectConversationKey } from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
-import { hydrateConversationDTOs, isValidObjectId } from "@/lib/comm/server-helpers";
+import {
+  getBlockRelation,
+  hydrateConversationDTOs,
+  isValidObjectId,
+  serializeMessages,
+} from "@/lib/comm/server-helpers";
 import { publishCommEventToMany } from "@/lib/notifications/sse-service";
 
 export const dynamic = "force-dynamic";
@@ -17,6 +23,7 @@ const CreateConversationSchema = z.discriminatedUnion("type", [
     type: z.literal("direct"),
     targetUserId: z.string().min(1),
     workspaceId: z.string().optional(),
+    introMessage: z.string().trim().max(1000).optional(),
   }),
   z.object({
     type: z.literal("group"),
@@ -94,12 +101,21 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Target user not found" }, { status: 404 });
       }
 
+      const block = await getBlockRelation(myId, data.targetUserId);
+      if (block.anyBlocked) {
+        return NextResponse.json(
+          { error: "Messaging is unavailable because a user block is active." },
+          { status: 403 }
+        );
+      }
+
       const directKey = buildDirectConversationKey(myId, data.targetUserId);
-      let conv = await ChatConversation.findOne({ directKey }).lean();
+      let conv = await ChatConversation.findOne({ directKey });
+      const now = new Date();
+      let introMsgDto = null;
 
       if (!conv) {
-        const now = new Date();
-        const created = await ChatConversation.create({
+        conv = await ChatConversation.create({
           type: "direct",
           directKey,
           workspaceId:
@@ -107,6 +123,9 @@ export async function POST(req: NextRequest) {
               ? new mongoose.Types.ObjectId(data.workspaceId)
               : undefined,
           createdBy: myObjId,
+          requestStatus: "pending",
+          requestedBy: myObjId,
+          requestMessageCount: 0,
           participants: [
             { userId: myObjId, role: "admin", joinedAt: now, lastReadAt: now },
             {
@@ -118,19 +137,62 @@ export async function POST(req: NextRequest) {
           ],
           lastMessageAt: now,
         });
-        conv = created.toObject();
+      }
+
+      const introText = (data.introMessage || "").trim();
+      if (
+        introText &&
+        conv.requestStatus === "pending" &&
+        conv.requestedBy?.toString() === myId &&
+        (conv.requestMessageCount || 0) < 1
+      ) {
+        const senderName = session.user.name || "User";
+        const msg = await ChatMessage.create({
+          conversationId: conv._id,
+          senderId: myObjId,
+          type: "text",
+          content: introText,
+          attachments: [],
+          readBy: [{ userId: myObjId, readAt: now }],
+        });
+        conv.requestMessageCount = 1;
+        conv.lastMessage = {
+          messageId: msg._id,
+          senderId: myObjId,
+          senderName,
+          text: introText.slice(0, 160),
+          type: "text",
+          createdAt: now,
+        };
+        conv.lastMessageAt = now;
+        await conv.save();
+
+        const serialized = await serializeMessages([
+          msg.toObject() as unknown as Record<string, unknown>,
+        ]);
+        introMsgDto = serialized[0] || null;
       }
 
       const [hydrated] = await hydrateConversationDTOs(
-        [conv as unknown as Record<string, unknown>],
+        [conv.toObject() as unknown as Record<string, unknown>],
         myId
       );
       publishCommEventToMany([myId, data.targetUserId], {
         type: "chat:conversation_updated",
         conversationId: hydrated.id,
       });
+      if (introMsgDto) {
+        publishCommEventToMany([myId, data.targetUserId], {
+          type: "chat:message",
+          conversationId: hydrated.id,
+          message: introMsgDto,
+        });
+      }
 
-      return NextResponse.json({ conversation: hydrated }, { status: 201 });
+      return NextResponse.json(
+        { conversation: hydrated, ...(introMsgDto ? { message: introMsgDto } : {}) },
+        { status: 201 }
+      );
     }
 
     // Group creation
@@ -144,14 +206,28 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const foundUsers = await User.find({
-      _id: { $in: validMemberIds.map((id) => new mongoose.Types.ObjectId(id)) },
-    })
-      .select("_id")
-      .lean();
-    const verifiedIds = foundUsers.map((u) => u._id.toString());
+    const memberObjIds = validMemberIds.map((id) => new mongoose.Types.ObjectId(id));
+    const [foundUsers, blocks] = await Promise.all([
+      User.find({ _id: { $in: memberObjIds } }).select("_id").lean(),
+      UserBlock.find({
+        $or: [
+          { blockerId: myObjId, blockedId: { $in: memberObjIds } },
+          { blockerId: { $in: memberObjIds }, blockedId: myObjId },
+        ],
+      })
+        .select("blockerId blockedId")
+        .lean(),
+    ]);
+    const blockedPeers = new Set<string>();
+    for (const b of blocks) {
+      if (b.blockerId.toString() === myId) blockedPeers.add(b.blockedId.toString());
+      if (b.blockedId.toString() === myId) blockedPeers.add(b.blockerId.toString());
+    }
+    const verifiedIds = foundUsers
+      .map((u) => u._id.toString())
+      .filter((id) => !blockedPeers.has(id));
     if (verifiedIds.length === 0) {
-      return NextResponse.json({ error: "No valid users found" }, { status: 404 });
+      return NextResponse.json({ error: "No valid unblocked users found" }, { status: 400 });
     }
 
     const now = new Date();

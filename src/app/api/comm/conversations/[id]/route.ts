@@ -27,6 +27,7 @@ const UpdateConversationSchema = z.object({
   leaveGroup: z.boolean().optional(),
   muted: z.boolean().optional(),
   pinned: z.boolean().optional(),
+  requestAction: z.enum(["accept", "decline"]).optional(),
 });
 
 export async function GET(
@@ -96,6 +97,37 @@ export async function PATCH(
     }
     if (typeof data.pinned === "boolean") {
       myEntry.pinned = data.pinned;
+    }
+
+    if (data.requestAction) {
+      if (conv.type !== "direct") {
+        return NextResponse.json(
+          { error: "Message requests apply only to direct conversations" },
+          { status: 400 }
+        );
+      }
+      if (data.requestAction === "accept") {
+        if (conv.requestedBy && conv.requestedBy.toString() === myId && conv.requestStatus === "pending") {
+          return NextResponse.json(
+            { error: "Only the recipient can accept a message request" },
+            { status: 403 }
+          );
+        }
+        conv.requestStatus = "accepted";
+        systemNote = `${session.user.name || "User"} accepted the message request — you can now chat and call freely.`;
+        publishCommEventToMany(audienceBefore, {
+          type: "chat:request_updated",
+          conversationId: id,
+          requestStatus: "accepted",
+        });
+      } else if (data.requestAction === "decline") {
+        conv.requestStatus = "declined";
+        publishCommEventToMany(audienceBefore, {
+          type: "chat:request_updated",
+          conversationId: id,
+          requestStatus: "declined",
+        });
+      }
     }
 
     if (data.leaveGroup) {

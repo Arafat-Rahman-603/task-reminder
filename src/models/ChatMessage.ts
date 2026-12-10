@@ -45,6 +45,7 @@ export interface IChatMessage extends Document {
   editedAt?: Date | null;
   isDeleted: boolean;
   deletedAt?: Date | null;
+  deletedForUserIds: Types.ObjectId[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -123,6 +124,10 @@ const ChatMessageSchema = new Schema<IChatMessage>(
     editedAt: { type: Date, default: null },
     isDeleted: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
+    deletedForUserIds: {
+      type: [{ type: Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+    },
   },
   { timestamps: true }
 );

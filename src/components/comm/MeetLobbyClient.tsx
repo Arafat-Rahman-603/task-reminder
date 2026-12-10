@@ -14,6 +14,7 @@ import {
   VideoOff,
 } from "lucide-react";
 import { useComm } from "@/context/CommContext";
+import { CommAvatar } from "@/components/comm/CommAvatar";
 
 interface MeetLobbyClientProps {
   roomCode: string;
@@ -140,15 +141,6 @@ export function MeetLobbyClient({
     });
   };
 
-  const initials =
-    currentUser.name
-      .split(" ")
-      .map((s) => s[0])
-      .filter(Boolean)
-      .slice(0, 2)
-      .join("")
-      .toUpperCase() || "U";
-
   return (
     <div className="mx-auto max-w-4xl py-4">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -193,9 +185,13 @@ export function MeetLobbyClient({
               />
             ) : (
               <div className="flex flex-col items-center gap-2 text-center">
-                <div className="flex h-20 w-20 items-center justify-center rounded-full bg-stitch-primary/15 text-xl font-bold text-stitch-primary">
-                  {initials}
-                </div>
+                <CommAvatar
+                  name={currentUser.name}
+                  userId={currentUser.id}
+                  avatarUrl={currentUser.avatarUrl}
+                  size="xl"
+                  shape="squircle"
+                />
                 <p className="text-xs text-on-surface-variant">Camera is off</p>
               </div>
             )}

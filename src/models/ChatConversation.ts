@@ -26,6 +26,9 @@ export interface IChatConversation extends Document {
   avatarColor?: string;
   workspaceId?: Types.ObjectId;
   createdBy: Types.ObjectId;
+  requestStatus: "pending" | "accepted" | "declined";
+  requestedBy?: Types.ObjectId;
+  requestMessageCount: number;
   participants: IChatParticipant[];
   lastMessage?: IChatLastMessage;
   lastMessageAt: Date;
@@ -70,6 +73,14 @@ const ChatConversationSchema = new Schema<IChatConversation>(
     avatarColor: { type: String, default: "#6366f1" },
     workspaceId: { type: Schema.Types.ObjectId, ref: "Workspace", index: true },
     createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    requestStatus: {
+      type: String,
+      enum: ["pending", "accepted", "declined"],
+      default: "accepted",
+      index: true,
+    },
+    requestedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    requestMessageCount: { type: Number, default: 0 },
     participants: { type: [ChatParticipantSchema], required: true },
     lastMessage: { type: ChatLastMessageSchema, default: undefined },
     lastMessageAt: { type: Date, default: Date.now, index: true },

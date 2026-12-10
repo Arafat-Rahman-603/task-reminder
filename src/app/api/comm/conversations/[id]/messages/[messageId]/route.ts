@@ -8,6 +8,7 @@ import ChatMessage from "@/models/ChatMessage";
 import { deleteAttachments } from "@/actions/cloudinary.actions";
 import {
   assertConversationMember,
+  getParticipantEntry,
   getParticipantUserIds,
   isValidObjectId,
   serializeMessages,
@@ -128,7 +129,7 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string; messageId: string }> }
 ) {
   try {
@@ -140,6 +141,13 @@ export async function DELETE(
     const { id, messageId } = await context.params;
     if (!isValidObjectId(messageId)) {
       return NextResponse.json({ error: "Invalid message ID" }, { status: 400 });
+    }
+
+    let scope: "me" | "everyone" =
+      req.nextUrl.searchParams.get("scope") === "me" ? "me" : "everyone";
+    if (req.nextUrl.searchParams.get("scope") === null) {
+      const body = await req.json().catch(() => null);
+      if (body && body.scope === "me") scope = "me";
     }
 
     await dbConnect();
@@ -154,9 +162,19 @@ export async function DELETE(
       return NextResponse.json({ error: "Message not found" }, { status: 404 });
     }
 
-    if (msg.senderId.toString() !== myId) {
+    if (scope === "me") {
+      await ChatMessage.updateOne(
+        { _id: msg._id },
+        { $addToSet: { deletedForUserIds: new mongoose.Types.ObjectId(myId) } }
+      );
+      return NextResponse.json({ success: true, scope: "me" });
+    }
+
+    const myEntry = getParticipantEntry(conv, myId);
+    const isGroupAdmin = conv.type === "group" && myEntry?.role === "admin";
+    if (msg.senderId.toString() !== myId && !isGroupAdmin) {
       return NextResponse.json(
-        { error: "Only the sender can delete this message" },
+        { error: "Only the sender or group admin can delete this message for everyone" },
         { status: 403 }
       );
     }
@@ -185,7 +203,7 @@ export async function DELETE(
       messageId,
     });
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, scope: "everyone" });
   } catch (err) {
     console.error("[Comm Message DELETE] Error:", err);
     return NextResponse.json({ error: "Failed to delete message" }, { status: 500 });

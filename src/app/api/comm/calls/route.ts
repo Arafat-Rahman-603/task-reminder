@@ -8,12 +8,16 @@ import CallSession from "@/models/CallSession";
 import ChatConversation from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
 import User from "@/models/User";
+import UserBlock from "@/models/UserBlock";
 import {
   assertConversationMember,
+  getBlockRelation,
   getParticipantUserIds,
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
+import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import {
   createCallRoom,
   generateRoomCode,
@@ -32,6 +36,8 @@ const CreateCallSchema = z.object({
   title: z.string().trim().max(120).optional(),
   invitedUserIds: z.array(z.string()).max(20).optional().default([]),
   isInstantMeet: z.boolean().optional().default(false),
+  isLocked: z.boolean().optional().default(false),
+  createLinkOnly: z.boolean().optional().default(false),
 });
 
 export async function GET() {
@@ -99,14 +105,35 @@ export async function POST(req: NextRequest) {
 
     await dbConnect();
     const userId = session.user.id;
+    const rate = checkCommRateLimit(`call:${userId}`, 15, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: `Too many call attempts. Try again in ${rate.retryAfterSeconds}s.` },
+        { status: 429 }
+      );
+    }
+
     const userObjId = new mongoose.Types.ObjectId(userId);
     const currentUser = await User.findById(userId)
-      .select("name avatarUrl")
+      .select("name avatarUrl avatarPublicId")
       .lean();
     const hostName = currentUser?.name || session.user.name || "Manageo User";
-    const hostAvatarUrl = currentUser?.avatarUrl || undefined;
+    const hostAvatarUrl = resolveUserAvatarUrl({
+      id: userId,
+      name: hostName,
+      avatarUrl: currentUser?.avatarUrl,
+      avatarPublicId: currentUser?.avatarPublicId,
+    });
 
-    const { conversationId, mode, title, invitedUserIds, isInstantMeet } = parsed.data;
+    const {
+      conversationId,
+      mode,
+      title,
+      invitedUserIds,
+      isInstantMeet,
+      isLocked,
+      createLinkOnly,
+    } = parsed.data;
 
     let conv = null;
     let participantIds: string[] = [];
@@ -117,6 +144,25 @@ export async function POST(req: NextRequest) {
       conv = await assertConversationMember(conversationId, userId);
       if (!conv) {
         return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+      }
+
+      if (conv.type === "direct") {
+        const peerId = getParticipantUserIds(conv).find((id) => id !== userId);
+        if (peerId) {
+          const block = await getBlockRelation(userId, peerId);
+          if (block.anyBlocked) {
+            return NextResponse.json(
+              { error: "Cannot call while a user block is active." },
+              { status: 403 }
+            );
+          }
+        }
+        if (conv.requestStatus && conv.requestStatus !== "accepted") {
+          return NextResponse.json(
+            { error: "Calls are enabled once the message request is accepted." },
+            { status: 403 }
+          );
+        }
       }
 
       // If an active call is already live for this conversation, join it instead of spawning a duplicate
@@ -181,9 +227,24 @@ export async function POST(req: NextRequest) {
       resolvedTitle = title || `${hostName}'s Meet`;
     }
 
-    const otherParticipants = participantIds.filter((id) => id !== userId);
+    const rawOthers = participantIds.filter((id) => id !== userId);
+    const blockRows =
+      rawOthers.length > 0
+        ? await UserBlock.find({
+            $or: [{ blockerId: userObjId }, { blockedId: userObjId }],
+          })
+            .select("blockerId blockedId")
+            .lean()
+        : [];
+    const blockedSet = new Set<string>();
+    for (const b of blockRows) {
+      if (b.blockerId.toString() === userId) blockedSet.add(b.blockedId.toString());
+      if (b.blockedId.toString() === userId) blockedSet.add(b.blockerId.toString());
+    }
+    const otherParticipants = rawOthers.filter((id) => !blockedSet.has(id));
     const roomCode = generateRoomCode();
-    const initialStatus = otherParticipants.length > 0 && conversationId ? "ringing" : "active";
+    const initialStatus =
+      otherParticipants.length > 0 && conversationId && !createLinkOnly ? "ringing" : "active";
 
     const callSession = await CallSession.create({
       roomCode,
@@ -193,8 +254,11 @@ export async function POST(req: NextRequest) {
       isGroup,
       hostId: userObjId,
       invitedUserIds: otherParticipants.map((id) => new mongoose.Types.ObjectId(id)),
-      participantLogs: [{ userId: userObjId, joinedAt: new Date(), leftAt: null }],
+      participantLogs: createLinkOnly
+        ? []
+        : [{ userId: userObjId, joinedAt: new Date(), leftAt: null }],
       status: initialStatus,
+      isLocked: Boolean(isLocked),
       startedAt: new Date(),
     });
 
@@ -210,6 +274,8 @@ export async function POST(req: NextRequest) {
       hostName,
       hostAvatarUrl,
       invitedUserIds: otherParticipants,
+      isLocked: Boolean(isLocked),
+      emptyHost: Boolean(createLinkOnly),
     });
 
     let createdMessageDto = null;
@@ -260,7 +326,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    if (otherParticipants.length > 0) {
+    if (otherParticipants.length > 0 && !createLinkOnly) {
       await publishCommEventToMany(otherParticipants, {
         type: "call:incoming",
         call: activeCall,

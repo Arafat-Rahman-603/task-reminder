@@ -5,6 +5,20 @@ export interface CommAttachment {
   originalFilename?: string;
 }
 
+export type CommRingtonePreset =
+  | "manageo_chime"
+  | "classic_ring"
+  | "crystal_marimba"
+  | "soft_piano"
+  | "digital_pulse"
+  | "silent";
+
+export interface CommSettingsDTO {
+  ringtone: CommRingtonePreset;
+  ringtoneVolume: number;
+  muteMessageChime: boolean;
+}
+
 export interface CommUserSummary {
   id: string;
   name: string;
@@ -12,6 +26,7 @@ export interface CommUserSummary {
   avatarUrl?: string;
   online: boolean;
   isTeammate?: boolean;
+  connectionStatus?: "none" | "pending_sent" | "pending_received" | "accepted" | "blocked";
 }
 
 export interface CommConversationParticipant {
@@ -43,6 +58,11 @@ export interface CommConversationDTO {
   avatarColor?: string;
   workspaceId?: string;
   createdBy: string;
+  requestStatus: "pending" | "accepted" | "declined";
+  requestedBy?: string;
+  requestMessageCount: number;
+  isBlockedByMe?: boolean;
+  isBlockedByPeer?: boolean;
   participants: CommConversationParticipant[];
   lastMessage?: CommLastMessageSummary;
   lastMessageAt: string;
@@ -109,6 +129,7 @@ export interface ActiveCallDTO {
   hostId: string;
   hostName: string;
   status: "ringing" | "active" | "ended";
+  isLocked?: boolean;
   startedAt: number;
   participants: CallParticipantDTO[];
   invitedUserIds: string[];
@@ -135,6 +156,22 @@ export interface CallReactionBurst {
   userName: string;
   emoji: string;
   timestamp: number;
+}
+
+export interface AiIncidentCallDTO {
+  incidentId: string;
+  title: string;
+  severity: "critical" | "high" | "warning";
+  source: "health_check" | "server_error" | "client_error" | "script" | "manual";
+  summary: string;
+  diagnosis: string;
+  suggestedFix: string;
+  route?: string;
+  metrics?: Record<string, unknown>;
+  spokenBriefing: string;
+  voiceLang: "en-US" | "bn-BD";
+  occurrences: number;
+  createdAt: string;
 }
 
 export type CommRealtimeEvent =
@@ -179,6 +216,17 @@ export type CommRealtimeEvent =
       deleted?: boolean;
     }
   | {
+      type: "chat:request_updated";
+      conversationId: string;
+      requestStatus: "pending" | "accepted" | "declined";
+    }
+  | {
+      type: "comm:block_updated";
+      blockerId: string;
+      blockedId: string;
+      blocked: boolean;
+    }
+  | {
       type: "presence:update";
       userId: string;
       online: boolean;
@@ -218,6 +266,16 @@ export type CommRealtimeEvent =
       media: CallParticipantMediaState;
     }
   | {
+      type: "call:room_locked";
+      callId: string;
+      isLocked: boolean;
+    }
+  | {
+      type: "call:kicked";
+      callId: string;
+      reason?: string;
+    }
+  | {
       type: "call:reaction";
       callId: string;
       reaction: CallReactionBurst;
@@ -235,4 +293,13 @@ export type CommRealtimeEvent =
       targetUserId: string;
       signalType: "offer" | "answer" | "ice";
       payload: unknown;
+    }
+  | {
+      type: "ai:incident_call";
+      incident: AiIncidentCallDTO;
+    }
+  | {
+      type: "ai:incident_resolved";
+      incidentId: string;
+      status: "acknowledged" | "resolved";
     };

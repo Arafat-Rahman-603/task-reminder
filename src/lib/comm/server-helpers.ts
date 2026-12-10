@@ -1,8 +1,10 @@
 import mongoose from "mongoose";
 import User from "@/models/User";
+import UserBlock from "@/models/UserBlock";
 import ChatConversation, { IChatConversation } from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
 import { getActiveCallForConversation, isUserOnline } from "@/lib/comm/realtime-hub";
+import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import type {
   CommConversationDTO,
   CommMessageDTO,
@@ -25,6 +27,33 @@ export function getParticipantUserIds(
   return conv.participants.map((p) => p.userId.toString());
 }
 
+export async function getBlockRelation(
+  userIdA: string,
+  userIdB: string
+): Promise<{ blockedByA: boolean; blockedByB: boolean; anyBlocked: boolean }> {
+  if (!isValidObjectId(userIdA) || !isValidObjectId(userIdB) || userIdA === userIdB) {
+    return { blockedByA: false, blockedByB: false, anyBlocked: false };
+  }
+  const objA = new mongoose.Types.ObjectId(userIdA);
+  const objB = new mongoose.Types.ObjectId(userIdB);
+  const blocks = await UserBlock.find({
+    $or: [
+      { blockerId: objA, blockedId: objB },
+      { blockerId: objB, blockedId: objA },
+    ],
+  })
+    .select("blockerId blockedId")
+    .lean();
+
+  let blockedByA = false;
+  let blockedByB = false;
+  for (const b of blocks) {
+    if (b.blockerId.toString() === userIdA) blockedByA = true;
+    if (b.blockerId.toString() === userIdB) blockedByB = true;
+  }
+  return { blockedByA, blockedByB, anyBlocked: blockedByA || blockedByB };
+}
+
 export async function hydrateConversationDTOs(
   convs: Array<Record<string, unknown>>,
   currentUserId: string
@@ -42,15 +71,35 @@ export async function hydrateConversationDTOs(
     }
   }
 
-  const users = await User.find({
-    _id: { $in: Array.from(allUserIds).map((id) => new mongoose.Types.ObjectId(id)) },
-  })
-    .select("name email avatarUrl")
-    .lean();
+  const myObjId = new mongoose.Types.ObjectId(currentUserId);
+  const [users, unreadRows, blockRows] = await Promise.all([
+    User.find({
+      _id: { $in: Array.from(allUserIds).map((id) => new mongoose.Types.ObjectId(id)) },
+    })
+      .select("name email avatarUrl avatarPublicId")
+      .lean(),
+    ChatMessage.aggregate<{ _id: mongoose.Types.ObjectId; count: number }>([
+      {
+        $match: {
+          conversationId: { $in: convIds },
+          isDeleted: { $ne: true },
+          deletedForUserIds: { $ne: myObjId },
+          senderId: { $ne: myObjId },
+          "readBy.userId": { $ne: myObjId },
+        },
+      },
+      { $group: { _id: "$conversationId", count: { $sum: 1 } } },
+    ]),
+    UserBlock.find({
+      $or: [{ blockerId: myObjId }, { blockedId: myObjId }],
+    })
+      .select("blockerId blockedId")
+      .lean(),
+  ]);
 
   const userMap = new Map<
     string,
-    { id: string; name: string; email: string; avatarUrl?: string }
+    { id: string; name: string; email: string; avatarUrl: string }
   >();
   for (const u of users) {
     const id = u._id.toString();
@@ -58,26 +107,27 @@ export async function hydrateConversationDTOs(
       id,
       name: u.name || "User",
       email: u.email || "",
-      avatarUrl: u.avatarUrl || undefined,
+      avatarUrl: resolveUserAvatarUrl({
+        id,
+        name: u.name,
+        avatarUrl: u.avatarUrl,
+        avatarPublicId: u.avatarPublicId,
+      }),
     });
   }
 
-  // Single aggregation pipeline computes unread counts for all listed conversations at once
-  const myObjId = new mongoose.Types.ObjectId(currentUserId);
-  const unreadRows = await ChatMessage.aggregate<{ _id: mongoose.Types.ObjectId; count: number }>([
-    {
-      $match: {
-        conversationId: { $in: convIds },
-        isDeleted: { $ne: true },
-        senderId: { $ne: myObjId },
-        "readBy.userId": { $ne: myObjId },
-      },
-    },
-    { $group: { _id: "$conversationId", count: { $sum: 1 } } },
-  ]);
   const unreadMap = new Map<string, number>();
   for (const row of unreadRows) {
     unreadMap.set(row._id.toString(), row.count);
+  }
+
+  const blockedByMeSet = new Set<string>();
+  const blockedByPeerSet = new Set<string>();
+  for (const b of blockRows) {
+    const blocker = b.blockerId.toString();
+    const blocked = b.blockedId.toString();
+    if (blocker === currentUserId) blockedByMeSet.add(blocked);
+    if (blocked === currentUserId) blockedByPeerSet.add(blocker);
   }
 
   return convs.map((raw) => {
@@ -96,12 +146,13 @@ export async function hydrateConversationDTOs(
     const participants = participantsRaw.map((p) => {
       const uid = p.userId.toString();
       const info = userMap.get(uid);
+      const hiddenOnline = blockedByMeSet.has(uid) || blockedByPeerSet.has(uid);
       return {
         userId: uid,
         name: info?.name || "Manageo User",
         email: info?.email || "",
-        avatarUrl: info?.avatarUrl,
-        online: isUserOnline(uid),
+        avatarUrl: info?.avatarUrl || resolveUserAvatarUrl({ id: uid }),
+        online: hiddenOnline ? false : isUserOnline(uid),
         role: (p.role === "admin" ? "admin" : "member") as "admin" | "member",
         lastReadAt: p.lastReadAt
           ? new Date(p.lastReadAt).toISOString()
@@ -132,6 +183,13 @@ export async function hydrateConversationDTOs(
         }
       | undefined;
 
+    const isBlockedByMe = otherParticipant
+      ? blockedByMeSet.has(otherParticipant.userId)
+      : false;
+    const isBlockedByPeer = otherParticipant
+      ? blockedByPeerSet.has(otherParticipant.userId)
+      : false;
+
     return {
       id,
       type,
@@ -140,6 +198,13 @@ export async function hydrateConversationDTOs(
       avatarColor: raw.avatarColor ? String(raw.avatarColor) : "#6366f1",
       workspaceId: raw.workspaceId ? String(raw.workspaceId) : undefined,
       createdBy: String(raw.createdBy),
+      requestStatus:
+        (raw.requestStatus as "pending" | "accepted" | "declined") || "accepted",
+      requestedBy: raw.requestedBy ? String(raw.requestedBy) : undefined,
+      requestMessageCount:
+        typeof raw.requestMessageCount === "number" ? raw.requestMessageCount : 0,
+      isBlockedByMe,
+      isBlockedByPeer,
       participants,
       lastMessage: lastMsgRaw?.messageId
         ? {
@@ -173,13 +238,19 @@ export async function serializeMessages(
   const users = await User.find({
     _id: { $in: senderIds.map((id) => new mongoose.Types.ObjectId(id)) },
   })
-    .select("name avatarUrl")
+    .select("name avatarUrl avatarPublicId")
     .lean();
-  const userMap = new Map<string, { name: string; avatarUrl?: string }>();
+  const userMap = new Map<string, { name: string; avatarUrl: string }>();
   for (const u of users) {
-    userMap.set(u._id.toString(), {
+    const uid = u._id.toString();
+    userMap.set(uid, {
       name: u.name || "User",
-      avatarUrl: u.avatarUrl || undefined,
+      avatarUrl: resolveUserAvatarUrl({
+        id: uid,
+        name: u.name,
+        avatarUrl: u.avatarUrl,
+        avatarPublicId: u.avatarPublicId,
+      }),
     });
   }
 
@@ -220,7 +291,7 @@ export async function serializeMessages(
       conversationId: String(d.conversationId),
       senderId,
       senderName: sender?.name || "Manageo User",
-      senderAvatarUrl: sender?.avatarUrl,
+      senderAvatarUrl: sender?.avatarUrl || resolveUserAvatarUrl({ id: senderId }),
       type: (d.type as CommMessageDTO["type"]) || "text",
       content: isDeleted ? "" : String(d.content || ""),
       attachments: isDeleted

@@ -98,6 +98,11 @@ export interface IUser extends Document {
       voiceSpeed?: 'slow' | 'normal' | 'fast';
       voiceLang?: 'en-US' | 'bn-BD';
     };
+    commSettings?: {
+      ringtone?: 'manageo_chime' | 'classic_ring' | 'crystal_marimba' | 'soft_piano' | 'digital_pulse' | 'silent';
+      ringtoneVolume?: number;
+      muteMessageChime?: boolean;
+    };
   };
   subscription?: {
     plan: string;
@@ -221,6 +226,15 @@ const UserSchema: Schema = new Schema({
       },
       voiceSpeed: { type: String, enum: ['slow', 'normal', 'fast'], default: 'normal' },
       voiceLang: { type: String, enum: ['en-US', 'bn-BD'], default: 'en-US' },
+    },
+    commSettings: {
+      ringtone: {
+        type: String,
+        enum: ['manageo_chime', 'classic_ring', 'crystal_marimba', 'soft_piano', 'digital_pulse', 'silent'],
+        default: 'manageo_chime',
+      },
+      ringtoneVolume: { type: Number, default: 0.8 },
+      muteMessageChime: { type: Boolean, default: false },
     }
   },
   subscription: {

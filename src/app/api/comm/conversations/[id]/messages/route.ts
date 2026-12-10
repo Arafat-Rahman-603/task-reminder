@@ -7,11 +7,13 @@ import dbConnect from "@/lib/db";
 import ChatMessage from "@/models/ChatMessage";
 import {
   assertConversationMember,
+  getBlockRelation,
   getParticipantEntry,
   getParticipantUserIds,
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import { publishCommEventToMany } from "@/lib/notifications/sse-service";
 
 export const dynamic = "force-dynamic";
@@ -50,7 +52,10 @@ export async function GET(
     const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 80) : 40;
     const cursor = req.nextUrl.searchParams.get("cursor");
 
-    const query: Record<string, unknown> = { conversationId: conv._id };
+    const query: Record<string, unknown> = {
+      conversationId: conv._id,
+      deletedForUserIds: { $ne: new mongoose.Types.ObjectId(session.user.id) },
+    };
     if (cursor) {
       if (isValidObjectId(cursor)) {
         query._id = { $lt: new mongoose.Types.ObjectId(cursor) };
@@ -114,9 +119,56 @@ export async function POST(
 
     await dbConnect();
     const myId = session.user.id;
+    const rate = checkCommRateLimit(`msg:${myId}`, 45, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: `Sending too quickly. Wait ${rate.retryAfterSeconds}s.` },
+        { status: 429 }
+      );
+    }
+
     const conv = await assertConversationMember(id, myId);
     if (!conv) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    if (conv.type === "direct") {
+      const peerId = getParticipantUserIds(conv).find((uid) => uid !== myId);
+      if (peerId) {
+        const block = await getBlockRelation(myId, peerId);
+        if (block.anyBlocked) {
+          return NextResponse.json(
+            { error: "Cannot send messages while a user block is active." },
+            { status: 403 }
+          );
+        }
+      }
+
+      if (conv.requestStatus === "declined") {
+        return NextResponse.json(
+          { error: "This message request was declined." },
+          { status: 403 }
+        );
+      }
+
+      if (conv.requestStatus === "pending") {
+        if (conv.requestedBy?.toString() !== myId) {
+          return NextResponse.json(
+            { error: "Accept the message request first to reply." },
+            { status: 403 }
+          );
+        }
+        if ((conv.requestMessageCount || 0) >= 1) {
+          return NextResponse.json(
+            {
+              error:
+                "Message request already sent. Wait for the recipient to accept before sending more.",
+            },
+            { status: 403 }
+          );
+        }
+        conv.requestMessageCount = (conv.requestMessageCount || 0) + 1;
+      }
     }
 
     let replyTo:

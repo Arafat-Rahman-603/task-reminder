@@ -4,9 +4,14 @@ import mongoose from "mongoose";
 import { NextRequest } from "next/server";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
+import UserBlock from "@/models/UserBlock";
 import ChatConversation from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
 import CallSession from "@/models/CallSession";
+import IncidentAlert from "@/models/IncidentAlert";
+import IncidentWatchConfig from "@/models/IncidentWatchConfig";
+import { clearCommRateLimitsForTests } from "@/lib/comm/rate-limit";
+import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import {
   clearRealtimeHubForTests,
   createCallRoom,
@@ -49,10 +54,32 @@ jest.mock("next/navigation", () => ({
 }));
 
 import { GET as getAsset } from "@/app/api/assets/[...publicId]/route";
+import {
+  GET as getBlocks,
+  POST as blockUser,
+  DELETE as unblockUser,
+} from "@/app/api/comm/blocks/route";
+import {
+  GET as getCommPrefs,
+  PATCH as patchCommPrefs,
+} from "@/app/api/comm/preferences/route";
+import { PATCH as patchUserProfile } from "@/app/api/user/profile/route";
+import { GET as getIncidentsHealth } from "@/app/api/incidents/health/route";
+import {
+  GET as getIncidents,
+  POST as createIncident,
+} from "@/app/api/incidents/route";
+import { PATCH as updateIncidentStatus } from "@/app/api/incidents/[id]/route";
+import {
+  GET as getIncidentConfig,
+  PATCH as patchIncidentConfig,
+} from "@/app/api/incidents/config/route";
 import { CommProvider } from "@/context/CommContext";
+import { CommAvatar } from "@/components/comm/CommAvatar";
 import { GlobalCallLayer } from "@/components/comm/GlobalCallLayer";
 import { MessengerWorkspace } from "@/components/comm/MessengerWorkspace";
 import { MeetLobbyClient } from "@/components/comm/MeetLobbyClient";
+import { AiIncidentWatchdogCard } from "@/components/admin/AiIncidentWatchdogCard";
 
 import { GET as getUsers } from "@/app/api/comm/users/route";
 import {
@@ -105,13 +132,17 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
 
   beforeEach(async () => {
     clearRealtimeHubForTests();
+    clearCommRateLimitsForTests();
     mockDeleteAttachments.mockClear();
 
     await Promise.all([
       User.deleteMany({}),
+      UserBlock.deleteMany({}),
       ChatConversation.deleteMany({}),
       ChatMessage.deleteMany({}),
       CallSession.deleteMany({}),
+      IncidentAlert.deleteMany({}),
+      IncidentWatchConfig.deleteMany({}),
     ]);
 
     const created = await User.create([
@@ -507,6 +538,26 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
       );
       const { conversation } = await dmRes.json();
 
+      // Pending DM cannot initiate audio/video calls before recipient accepts
+      const blockedCallBeforeAccept = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          conversationId: conversation.id,
+          mode: "video",
+        })
+      );
+      expect(blockedCallBeforeAccept.status).toBe(403);
+
+      // Recipient accepts DM request
+      setSessionUser(bob);
+      const acceptRes = await patchConversation(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}`, "PATCH", {
+          requestAction: "accept",
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      expect(acceptRes.status).toBe(200);
+
+      setSessionUser(alice);
       const startCallRes = await createCall(
         makeJsonReq("http://localhost/api/comm/calls", "POST", {
           conversationId: conversation.id,
@@ -702,6 +753,437 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
       );
       expect(lobbyHtml).toContain("SSR Verification Meet");
       expect(lobbyHtml).toContain("Join Meeting Now");
+
+      const avatarHtml = renderToString(
+        React.createElement(CommAvatar, {
+          name: "Alice Rahman",
+          userId: currentUser.id,
+          avatarUrl: "preset:aurora",
+          online: true,
+        })
+      );
+      expect(avatarHtml).toContain("AR");
+
+      const watchdogHtml = renderToString(
+        React.createElement(AiIncidentWatchdogCard, {
+          users: [
+            {
+              _id: alice._id.toString(),
+              name: alice.name,
+              email: alice.email,
+              isPlatformAdmin: true,
+            },
+          ],
+        })
+      );
+      expect(watchdogHtml).toContain("AI System Incident Watchdog");
+    });
+  });
+
+  describe("Requests, Blocking, Delete Scope, Avatars, Ringtones, Room Lock & AI Incident Watchdog", () => {
+    it("enforces first message request flow (1 intro msg limit until accepted) & block/unblock", async () => {
+      setSessionUser(alice);
+      const dmRes = await createConversation(
+        makeJsonReq("http://localhost/api/comm/conversations", "POST", {
+          type: "direct",
+          targetUserId: bob._id.toString(),
+          introMessage: "Hi Bob, can we discuss Q4 tasks?",
+        })
+      );
+      expect(dmRes.status).toBe(201);
+      const { conversation } = await dmRes.json();
+      expect(conversation.requestStatus).toBe("pending");
+      expect(conversation.requestMessageCount).toBe(1);
+
+      // Alice cannot send a 2nd message while Bob hasn't accepted
+      const secondMsg = await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}/messages`, "POST", {
+          content: "Following up!",
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      expect(secondMsg.status).toBe(403);
+
+      // Alice cannot accept her own outgoing request
+      const aliceSelfAccept = await patchConversation(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}`, "PATCH", {
+          requestAction: "accept",
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      expect(aliceSelfAccept.status).toBe(403);
+
+      // Bob accepts the request -> both can message & call freely
+      setSessionUser(bob);
+      const bobAccept = await patchConversation(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}`, "PATCH", {
+          requestAction: "accept",
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      expect(bobAccept.status).toBe(200);
+
+      setSessionUser(alice);
+      const postAcceptMsg = await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}/messages`, "POST", {
+          content: "Thanks for accepting!",
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      expect(postAcceptMsg.status).toBe(201);
+
+      // Bob blocks Alice -> Alice disappears from Bob's block list? Wait: Alice is in Bob's block list, and Alice cannot search/DM Bob!
+      setSessionUser(bob);
+      const blockRes = await blockUser(
+        makeJsonReq("http://localhost/api/comm/blocks", "POST", {
+          targetUserId: alice._id.toString(),
+          reason: "Spam",
+        })
+      );
+      expect(blockRes.status).toBe(201);
+
+      const blocksListRes = await getBlocks();
+      const blocksJson = await blocksListRes.json();
+      expect(blocksJson.blockedUsers).toHaveLength(1);
+      expect(blocksJson.blockedUsers[0].id).toBe(alice._id.toString());
+
+      // Alice is rejected from messaging or calling Bob while blocked
+      setSessionUser(alice);
+      const blockedMsgRes = await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}/messages`, "POST", {
+          content: "Should fail",
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      expect(blockedMsgRes.status).toBe(403);
+
+      const blockedUsersDir = await getUsers(
+        new NextRequest("http://localhost/api/comm/users?q=Bob")
+      );
+      expect((await blockedUsersDir.json()).users).toHaveLength(0);
+
+      // Bob unblocks Alice -> messaging works again
+      setSessionUser(bob);
+      const unblockRes = await unblockUser(
+        new NextRequest(
+          `http://localhost/api/comm/blocks?targetUserId=${alice._id.toString()}`,
+          { method: "DELETE" }
+        )
+      );
+      expect(unblockRes.status).toBe(200);
+
+      setSessionUser(alice);
+      const unblockedMsg = await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}/messages`, "POST", {
+          content: "Back online!",
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      expect(unblockedMsg.status).toBe(201);
+    });
+
+    it("supports Delete for Me (hidden only for deleter, Cloudinary intact) vs Delete for Everyone", async () => {
+      setSessionUser(alice);
+      const grpRes = await createConversation(
+        makeJsonReq("http://localhost/api/comm/conversations", "POST", {
+          type: "group",
+          name: "Media Group",
+          memberIds: [bob._id.toString()],
+        })
+      );
+      const { conversation } = await grpRes.json();
+
+      const msgRes = await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${conversation.id}/messages`, "POST", {
+          content: "Confidential photo",
+          attachments: [
+            {
+              url: "https://res.cloudinary.com/demo/image/upload/v1/secret.png",
+              publicId: "manageo/chat/secret-img-1",
+              resourceType: "image",
+              originalFilename: "secret.png",
+            },
+          ],
+        }),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      const { message } = await msgRes.json();
+
+      // Bob deletes message ONLY for himself (scope=me)
+      setSessionUser(bob);
+      const delMeRes = await deleteMessage(
+        new NextRequest(
+          `http://localhost/api/comm/conversations/${conversation.id}/messages/${message.id}?scope=me`,
+          { method: "DELETE" }
+        ),
+        { params: Promise.resolve({ id: conversation.id, messageId: message.id }) }
+      );
+      expect(delMeRes.status).toBe(200);
+      expect(mockDeleteAttachments).not.toHaveBeenCalled();
+
+      // Bob no longer sees it, but Alice still sees it intact
+      const bobMsgs = await getMessages(
+        new NextRequest(`http://localhost/api/comm/conversations/${conversation.id}/messages`),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      const bobIds = (await bobMsgs.json()).messages.map((m: { id: string }) => m.id);
+      expect(bobIds).not.toContain(message.id);
+
+      setSessionUser(alice);
+      const aliceMsgs = await getMessages(
+        new NextRequest(`http://localhost/api/comm/conversations/${conversation.id}/messages`),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+      const aliceIds = (await aliceMsgs.json()).messages.map((m: { id: string }) => m.id);
+      expect(aliceIds).toContain(message.id);
+
+      // Bob (non-admin member) cannot delete Alice's message for everyone
+      setSessionUser(bob);
+      const bobDelAllFail = await deleteMessage(
+        new NextRequest(
+          `http://localhost/api/comm/conversations/${conversation.id}/messages/${message.id}?scope=everyone`,
+          { method: "DELETE" }
+        ),
+        { params: Promise.resolve({ id: conversation.id, messageId: message.id }) }
+      );
+      expect(bobDelAllFail.status).toBe(403);
+
+      // Alice deletes for everyone -> Cloudinary cleanup runs
+      setSessionUser(alice);
+      const aliceDelAll = await deleteMessage(
+        new NextRequest(
+          `http://localhost/api/comm/conversations/${conversation.id}/messages/${message.id}?scope=everyone`,
+          { method: "DELETE" }
+        ),
+        { params: Promise.resolve({ id: conversation.id, messageId: message.id }) }
+      );
+      expect(aliceDelAll.status).toBe(200);
+      expect(mockDeleteAttachments).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({ publicId: "manageo/chat/secret-img-1" }),
+        ])
+      );
+    });
+
+    it("resolves user profile avatars (presets & uploaded) and persists ringtone settings", async () => {
+      const autoAvatar = resolveUserAvatarUrl({ id: alice._id.toString(), name: alice.name });
+      expect(autoAvatar.startsWith("preset:")).toBe(true);
+
+      const proxyAvatar = resolveUserAvatarUrl({
+        id: alice._id.toString(),
+        avatarPublicId: "manageo/avatars/pic1",
+      });
+      expect(proxyAvatar).toBe("/api/assets/manageo/avatars/pic1?resourceType=image");
+
+      setSessionUser(alice);
+      const presetSaveRes = await patchUserProfile(
+        makeJsonReq("http://localhost/api/user/profile", "PATCH", {
+          avatarUrl: "preset:nebula",
+          avatarPublicId: null,
+        })
+      );
+      expect(presetSaveRes.status).toBe(200);
+      const aliceUpdated = await User.findById(alice._id).lean();
+      expect(aliceUpdated?.avatarUrl).toBe("preset:nebula");
+
+      const patchRing = await patchCommPrefs(
+        makeJsonReq("http://localhost/api/comm/preferences", "PATCH", {
+          ringtone: "crystal_marimba",
+          ringtoneVolume: 0.65,
+          muteMessageChime: true,
+        })
+      );
+      expect(patchRing.status).toBe(200);
+      const getRing = await getCommPrefs();
+      const ringJson = await getRing.json();
+      expect(ringJson.commSettings.ringtone).toBe("crystal_marimba");
+      expect(ringJson.commSettings.ringtoneVolume).toBe(0.65);
+      expect(ringJson.commSettings.muteMessageChime).toBe(true);
+    });
+
+    it("enforces host room locking and participant kick in Meet rooms", async () => {
+      setSessionUser(alice);
+      const meetRes = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          isInstantMeet: true,
+          mode: "video",
+          title: "Private Boardroom",
+          isLocked: true,
+        })
+      );
+      expect(meetRes.status).toBe(201);
+      const { call } = await meetRes.json();
+      expect(call.isLocked).toBe(true);
+
+      // Uninvited Charlie is blocked when locked
+      setSessionUser(charlie);
+      const charlieJoinLocked = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.roomCode}`, "POST", {
+          action: "join",
+        }),
+        { params: Promise.resolve({ callId: call.roomCode }) }
+      );
+      expect(charlieJoinLocked.status).toBe(403);
+
+      // Alice unlocks -> Charlie can join -> Alice kicks Charlie
+      setSessionUser(alice);
+      const unlockRes = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}`, "POST", {
+          action: "lock",
+          locked: false,
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(unlockRes.status).toBe(200);
+
+      setSessionUser(charlie);
+      const charlieJoinUnlocked = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.roomCode}`, "POST", {
+          action: "join",
+        }),
+        { params: Promise.resolve({ callId: call.roomCode }) }
+      );
+      expect(charlieJoinUnlocked.status).toBe(200);
+
+      const charlieCtrl = { close: jest.fn(), enqueue: jest.fn() };
+      const cleanCharlie = registerSSEClient(
+        charlie._id.toString(),
+        charlieCtrl as unknown as ReadableStreamDefaultController
+      );
+      charlieCtrl.enqueue.mockClear();
+
+      setSessionUser(alice);
+      const kickRes = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}`, "POST", {
+          action: "kick",
+          targetUserId: charlie._id.toString(),
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(kickRes.status).toBe(200);
+      const kickFrame = Buffer.from(charlieCtrl.enqueue.mock.calls[0][0]).toString("utf8");
+      expect(kickFrame).toContain('"type":"call:kicked"');
+      cleanCharlie();
+    });
+
+    it("triggers AI System Incident Alert Calls to Admins + added responders and enforces admin ACL", async () => {
+      await User.updateOne({ _id: alice._id }, { $set: { isPlatformAdmin: true } });
+
+      // Non-admin Bob cannot read or mutate Watchdog config
+      setSessionUser(bob);
+      const bobCfgFail = await getIncidentConfig();
+      expect(bobCfgFail.status).toBe(403);
+
+      const bobServerIncidentFail = await createIncident(
+        makeJsonReq("http://localhost/api/incidents", "POST", {
+          title: "Unauthorized fake server error",
+          source: "server_error",
+          summary: "Should fail",
+        })
+      );
+      expect(bobServerIncidentFail.status).toBe(403);
+
+      // Admin Alice adds Charlie as an extra incident responder
+      setSessionUser(alice);
+      const patchCfgRes = await patchIncidentConfig(
+        makeJsonReq("http://localhost/api/incidents/config", "PATCH", {
+          recipientUserIds: [charlie._id.toString()],
+          voiceLang: "bn-BD",
+          cooldownSeconds: 300,
+        })
+      );
+      expect(patchCfgRes.status).toBe(200);
+
+      // Health endpoint reports live status cleanly
+      const healthRes = await getIncidentsHealth(
+        new NextRequest("http://localhost/api/incidents/health")
+      );
+      expect(healthRes.status).toBe(200);
+      const healthJson = await healthRes.json();
+      expect(healthJson.dbConnected).toBe(true);
+
+      // Connect SSE streams for Admin Alice & added responder Charlie
+      const aliceCtrl = { close: jest.fn(), enqueue: jest.fn() };
+      const charlieCtrl = { close: jest.fn(), enqueue: jest.fn() };
+      const cleanAlice = registerSSEClient(
+        alice._id.toString(),
+        aliceCtrl as unknown as ReadableStreamDefaultController
+      );
+      const cleanCharlie = registerSSEClient(
+        charlie._id.toString(),
+        charlieCtrl as unknown as ReadableStreamDefaultController
+      );
+      aliceCtrl.enqueue.mockClear();
+      charlieCtrl.enqueue.mockClear();
+
+      // Script reports critical outage via webhook secret
+      process.env.INCIDENT_WEBHOOK_SECRET = "test-watchdog-secret-123";
+      const scriptPost = await createIncident(
+        new NextRequest("http://localhost/api/incidents", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer test-watchdog-secret-123",
+          },
+          body: JSON.stringify({
+            title: "Production 500 Spike",
+            severity: "critical",
+            source: "script",
+            route: "/dashboard/money",
+            summary: "HTTP 500 returned twice consecutively",
+          }),
+        })
+      );
+      expect(scriptPost.status).toBe(201);
+      const scriptJson = await scriptPost.json();
+      expect(scriptJson.notifiedCount).toBe(2);
+      expect(scriptJson.deduplicated).toBe(false);
+
+      const aliceFrame = Buffer.from(aliceCtrl.enqueue.mock.calls[0][0]).toString("utf8");
+      const charlieFrame = Buffer.from(charlieCtrl.enqueue.mock.calls[0][0]).toString("utf8");
+      expect(aliceFrame).toContain('"type":"ai:incident_call"');
+      expect(charlieFrame).toContain('"type":"ai:incident_call"');
+
+      // Duplicate occurrence within cooldown is deduplicated without ringing again
+      const dupPost = await createIncident(
+        new NextRequest("http://localhost/api/incidents", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer test-watchdog-secret-123",
+          },
+          body: JSON.stringify({
+            title: "Production 500 Spike",
+            severity: "critical",
+            source: "script",
+            route: "/dashboard/money",
+            summary: "HTTP 500 repeated",
+          }),
+        })
+      );
+      const dupJson = await dupPost.json();
+      expect(dupJson.deduplicated).toBe(true);
+      expect(dupJson.incident.occurrences).toBe(2);
+
+      // Responder Charlie can list & resolve the incident, emitting ai:incident_resolved
+      aliceCtrl.enqueue.mockClear();
+      setSessionUser(charlie);
+      const charlieIncList = await getIncidents();
+      expect(charlieIncList.status).toBe(200);
+
+      const resolveRes = await updateIncidentStatus(
+        makeJsonReq(`http://localhost/api/incidents/${scriptJson.incident._id}`, "PATCH", {
+          action: "resolve",
+        }),
+        { params: Promise.resolve({ id: scriptJson.incident._id }) }
+      );
+      expect(resolveRes.status).toBe(200);
+      const resolvedFrame = Buffer.from(aliceCtrl.enqueue.mock.calls[0][0]).toString("utf8");
+      expect(resolvedFrame).toContain('"type":"ai:incident_resolved"');
+
+      cleanAlice();
+      cleanCharlie();
+      delete process.env.INCIDENT_WEBHOOK_SECRET;
     });
   });
 });

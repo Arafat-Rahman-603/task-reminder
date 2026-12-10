@@ -13,6 +13,7 @@ import {
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
+import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import {
   broadcastCallReaction,
   createCallRoom,
@@ -20,16 +21,28 @@ import {
   getRoomAudienceUserIds,
   isUserParticipantInCall,
   joinCallRoom,
+  kickCallParticipant,
   leaveCallRoom,
   removeCallRoom,
+  setCallRoomLocked,
   updateCallParticipantMedia,
 } from "@/lib/comm/realtime-hub";
-import { publishCommEventToMany } from "@/lib/notifications/sse-service";
+import { publishCommEvent, publishCommEventToMany } from "@/lib/notifications/sse-service";
 
 export const dynamic = "force-dynamic";
 
 const CallActionSchema = z.object({
-  action: z.enum(["join", "accept", "decline", "leave", "end", "media", "reaction"]),
+  action: z.enum([
+    "join",
+    "accept",
+    "decline",
+    "leave",
+    "end",
+    "media",
+    "reaction",
+    "lock",
+    "kick",
+  ]),
   media: z
     .object({
       audioEnabled: z.boolean().optional(),
@@ -39,6 +52,8 @@ const CallActionSchema = z.object({
     })
     .optional(),
   emoji: z.string().trim().min(1).max(16).optional(),
+  locked: z.boolean().optional(),
+  targetUserId: z.string().optional(),
 });
 
 async function findCallSessionByIdOrCode(callIdOrCode: string) {
@@ -197,21 +212,41 @@ export async function POST(
     const resolvedCallId = callSession._id.toString();
     let room = getActiveCallRoom(resolvedCallId) || getActiveCallRoom(callSession.roomCode);
 
-    const { action, media, emoji } = parsed.data;
+    const { action, media, emoji, locked, targetUserId } = parsed.data;
 
     if (action === "join" || action === "accept") {
       if (["ended", "missed", "declined"].includes(callSession.status) && callSession.conversationId) {
         return NextResponse.json({ error: "This call has already ended" }, { status: 410 });
       }
 
-      const userDoc = await User.findById(userId).select("name avatarUrl").lean();
+      const isHostOrInvited =
+        callSession.hostId.toString() === userId ||
+        callSession.invitedUserIds.some(
+          (id: mongoose.Types.ObjectId) => id.toString() === userId
+        );
+      const effectiveLocked = Boolean(room ? room.isLocked : callSession.isLocked);
+      if (effectiveLocked && !isHostOrInvited) {
+        return NextResponse.json(
+          { error: "This meeting room is currently locked by the host." },
+          { status: 403 }
+        );
+      }
+
+      const userDoc = await User.findById(userId)
+        .select("name avatarUrl avatarPublicId")
+        .lean();
       const userName = userDoc?.name || session.user.name || "Manageo User";
-      const avatarUrl = userDoc?.avatarUrl || undefined;
+      const avatarUrl = resolveUserAvatarUrl({
+        id: userId,
+        name: userName,
+        avatarUrl: userDoc?.avatarUrl,
+        avatarPublicId: userDoc?.avatarPublicId,
+      });
 
       // Re-open standalone Instant Meet room if previously idle/empty
       if (!room) {
         const hostDoc = await User.findById(callSession.hostId)
-          .select("name avatarUrl")
+          .select("name avatarUrl avatarPublicId")
           .lean();
         room = createCallRoom({
           callId: resolvedCallId,
@@ -222,10 +257,17 @@ export async function POST(
           isGroup: callSession.isGroup,
           hostId: callSession.hostId.toString(),
           hostName: hostDoc?.name || "Host",
-          hostAvatarUrl: hostDoc?.avatarUrl || undefined,
+          hostAvatarUrl: resolveUserAvatarUrl({
+            id: callSession.hostId.toString(),
+            name: hostDoc?.name,
+            avatarUrl: hostDoc?.avatarUrl,
+            avatarPublicId: hostDoc?.avatarPublicId,
+          }),
           invitedUserIds: (callSession.invitedUserIds as mongoose.Types.ObjectId[]).map((id) =>
             id.toString()
           ),
+          isLocked: Boolean(callSession.isLocked),
+          emptyHost: true,
         });
       }
 
@@ -518,6 +560,65 @@ export async function POST(
       });
 
       return NextResponse.json({ reaction: burst });
+    }
+
+    if (action === "lock") {
+      if (callSession.hostId.toString() !== userId) {
+        return NextResponse.json(
+          { error: "Only the meeting host can lock or unlock this room" },
+          { status: 403 }
+        );
+      }
+      const nextLocked = Boolean(locked);
+      callSession.isLocked = nextLocked;
+      await callSession.save();
+
+      const updatedRoom = setCallRoomLocked(resolvedCallId, nextLocked);
+      if (updatedRoom) {
+        await publishCommEventToMany(getRoomAudienceUserIds(updatedRoom), {
+          type: "call:room_locked",
+          callId: resolvedCallId,
+          isLocked: nextLocked,
+        });
+      }
+
+      return NextResponse.json({ isLocked: nextLocked, call: updatedRoom });
+    }
+
+    if (action === "kick") {
+      if (callSession.hostId.toString() !== userId) {
+        return NextResponse.json(
+          { error: "Only the meeting host can remove participants" },
+          { status: 403 }
+        );
+      }
+      if (!targetUserId || !isValidObjectId(targetUserId) || targetUserId === userId) {
+        return NextResponse.json({ error: "Invalid target participant" }, { status: 400 });
+      }
+      const kicked = kickCallParticipant(resolvedCallId, targetUserId);
+      const now = new Date();
+      for (const log of callSession.participantLogs) {
+        if (log.userId.toString() === targetUserId && !log.leftAt) {
+          log.leftAt = now;
+        }
+      }
+      await callSession.save();
+
+      await publishCommEvent(targetUserId, {
+        type: "call:kicked",
+        callId: resolvedCallId,
+        reason: "Removed by the meeting host.",
+      });
+      if (kicked) {
+        await publishCommEventToMany(kicked.recipientIds, {
+          type: "call:participant_left",
+          callId: resolvedCallId,
+          userId: targetUserId,
+          call: kicked.call,
+        });
+      }
+
+      return NextResponse.json({ kicked: true, call: kicked?.call || null });
     }
 
     return NextResponse.json({ error: "Unsupported action" }, { status: 400 });

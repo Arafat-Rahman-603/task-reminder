@@ -4,8 +4,11 @@ import mongoose from "mongoose";
 import { authOptions } from "@/lib/auth";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
+import UserBlock from "@/models/UserBlock";
+import ChatConversation from "@/models/ChatConversation";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
 import { isUserOnline } from "@/lib/comm/realtime-hub";
+import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import type { CommUserSummary } from "@/lib/comm/types";
 
 export const dynamic = "force-dynamic";
@@ -26,13 +29,25 @@ export async function GET(req: NextRequest) {
     const myObjId = new mongoose.Types.ObjectId(myId);
     const q = (req.nextUrl.searchParams.get("q") || "").trim();
 
-    // Discover workspace teammates first so users in a team see teammates right away
-    const myMemberships = await WorkspaceMembership.find({
-      userId: myObjId,
-      status: { $ne: "suspended" },
-    })
-      .select("workspaceId")
-      .lean();
+    const [myMemberships, blockRows, directConvs] = await Promise.all([
+      WorkspaceMembership.find({
+        userId: myObjId,
+        status: { $ne: "suspended" },
+      })
+        .select("workspaceId")
+        .lean(),
+      UserBlock.find({
+        $or: [{ blockerId: myObjId }, { blockedId: myObjId }],
+      })
+        .select("blockerId blockedId")
+        .lean(),
+      ChatConversation.find({
+        type: "direct",
+        "participants.userId": myObjId,
+      })
+        .select("participants requestStatus requestedBy")
+        .lean(),
+    ]);
 
     const workspaceIds = myMemberships.map((m) => m.workspaceId);
     const teammateMemberships =
@@ -47,8 +62,35 @@ export async function GET(req: NextRequest) {
         : [];
     const teammateIdSet = new Set(teammateMemberships.map((m) => m.userId.toString()));
 
+    const blockedByMeSet = new Set<string>();
+    const blockedByOtherIds: mongoose.Types.ObjectId[] = [];
+    for (const b of blockRows) {
+      const blocker = b.blockerId.toString();
+      const blocked = b.blockedId.toString();
+      if (blocker === myId) blockedByMeSet.add(blocked);
+      if (blocked === myId) blockedByOtherIds.push(b.blockerId);
+    }
+
+    const dmStatusByPeer = new Map<string, CommUserSummary["connectionStatus"]>();
+    for (const c of directConvs) {
+      const peer = c.participants.find(
+        (p: { userId: mongoose.Types.ObjectId }) => p.userId.toString() !== myId
+      );
+      if (!peer) continue;
+      const pid = peer.userId.toString();
+      const status = c.requestStatus || "accepted";
+      if (status === "accepted") {
+        dmStatusByPeer.set(pid, "accepted");
+      } else if (status === "pending") {
+        dmStatusByPeer.set(
+          pid,
+          c.requestedBy?.toString() === myId ? "pending_sent" : "pending_received"
+        );
+      }
+    }
+
     const query: Record<string, unknown> = {
-      _id: { $ne: myObjId },
+      _id: { $ne: myObjId, ...(blockedByOtherIds.length > 0 ? { $nin: blockedByOtherIds } : {}) },
       isSuspended: { $ne: true },
       status: { $ne: "suspended" },
     };
@@ -59,7 +101,7 @@ export async function GET(req: NextRequest) {
     }
 
     const users = await User.find(query)
-      .select("name email avatarUrl")
+      .select("name email avatarUrl avatarPublicId")
       .sort({ name: 1 })
       .limit(30)
       .lean();
@@ -67,13 +109,22 @@ export async function GET(req: NextRequest) {
     const list: CommUserSummary[] = users
       .map((u) => {
         const id = u._id.toString();
+        const isBlockedByMe = blockedByMeSet.has(id);
         return {
           id,
           name: u.name || "Manageo User",
           email: u.email || "",
-          avatarUrl: u.avatarUrl || undefined,
-          online: isUserOnline(id),
+          avatarUrl: resolveUserAvatarUrl({
+            id,
+            name: u.name,
+            avatarUrl: u.avatarUrl,
+            avatarPublicId: u.avatarPublicId,
+          }),
+          online: isBlockedByMe ? false : isUserOnline(id),
           isTeammate: teammateIdSet.has(id),
+          connectionStatus: isBlockedByMe
+            ? ("blocked" as const)
+            : dmStatusByPeer.get(id) || ("none" as const),
         };
       })
       .sort((a, b) => {

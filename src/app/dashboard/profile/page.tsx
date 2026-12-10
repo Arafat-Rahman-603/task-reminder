@@ -7,6 +7,8 @@ import { User as UserIcon, Mail, Calendar, ShieldCheck, Edit3, X, Check, Lock, E
 import { motion, AnimatePresence } from "framer-motion";
 import PWAInstallButton from "@/components/pwa/PWAInstallButton";
 import { ImageUpload } from "@/components/ui/ImageUpload";
+import { CommAvatar } from "@/components/comm/CommAvatar";
+import { AVATAR_PRESET_IDS, AVATAR_PRESETS, type AvatarPresetId } from "@/lib/comm/avatars";
 
 const SUPPORTED_CURRENCIES = [
   { code: "BDT", name: "Bangladeshi Taka", symbol: "৳" },
@@ -114,6 +116,7 @@ interface CustomizerConfig {
 
 export default function ProfilePage() {
   const [user, setUser] = useState<{
+    _id?: string;
     name: string;
     email: string;
     createdAt: string;
@@ -331,6 +334,30 @@ export default function ProfilePage() {
     }
   };
 
+  const handleSelectAvatarPreset = async (presetId: AvatarPresetId) => {
+    const presetValue = `preset:${presetId}`;
+    try {
+      const res = await fetch("/api/user/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ avatarUrl: presetValue, avatarPublicId: null }),
+      });
+      if (res.ok) {
+        setUser((u) =>
+          u ? { ...u, avatarUrl: presetValue, avatarPublicId: undefined } : null
+        );
+        if (updateSession) {
+          updateSession({ image: presetValue }).catch(() => {});
+        }
+        showMessage("Default avatar updated");
+      } else {
+        showMessage("Failed to update avatar", "error");
+      }
+    } catch {
+      showMessage("Error updating avatar", "error");
+    }
+  };
+
   const _handleAvatarRemove = async () => {
     try {
       const res = await fetch("/api/user/profile", {
@@ -483,16 +510,16 @@ export default function ProfilePage() {
 
         {/* Avatar */}
         <div className="relative z-10 shrink-0 flex flex-col items-center">
-          <div className="w-24 h-24 rounded-full bg-surface-container-high shadow-inner flex items-center justify-center border-2 border-stitch-primary/30 overflow-hidden relative group">
-            {user.avatarPublicId || user.avatarUrl ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={user.avatarPublicId ? `/api/assets/${user.avatarPublicId}?resourceType=image` : user.avatarUrl} alt="Profile" className="w-full h-full object-cover" />
-            ) : (
-              <span className="text-3xl sm:text-4xl font-bold text-stitch-primary tracking-tight">
-                {user.name?.trim().split(/\s+/).filter(Boolean).map((p: string) => p[0]).slice(0, 2).join("").toUpperCase() || "U"}
-              </span>
-            )}
-          </div>
+          <CommAvatar
+            name={user.name || "User"}
+            userId={user._id}
+            avatarUrl={
+              user.avatarPublicId
+                ? `/api/assets/${user.avatarPublicId}?resourceType=image`
+                : user.avatarUrl
+            }
+            size="xl"
+          />
           <div className="absolute -bottom-1 -right-1 z-20">
             <ImageUpload
               folder="manageo/avatars"
@@ -533,6 +560,32 @@ export default function ProfilePage() {
             <ShieldCheck className="w-3.5 h-3.5 text-success" />
             App Member
           </p>
+          <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+            <span className="text-[11px] font-medium text-on-surface-variant mr-1">
+              Default avatars:
+            </span>
+            {AVATAR_PRESET_IDS.map((pid) => {
+              const cfg = AVATAR_PRESETS[pid];
+              const isSelected = !user.avatarPublicId && user.avatarUrl === `preset:${pid}`;
+              return (
+                <button
+                  key={pid}
+                  type="button"
+                  onClick={() => void handleSelectAvatarPreset(pid)}
+                  title={cfg.label}
+                  className={`h-6 w-6 rounded-full transition-transform hover:scale-110 ${
+                    isSelected
+                      ? "ring-2 ring-stitch-primary ring-offset-2 ring-offset-surface-container-low scale-110"
+                      : "opacity-85 hover:opacity-100"
+                  }`}
+                  style={{
+                    background: `linear-gradient(135deg, ${cfg.from}, ${cfg.to})`,
+                  }}
+                  aria-label={`Select ${cfg.label} avatar`}
+                />
+              );
+            })}
+          </div>
         </div>
       </div>
 

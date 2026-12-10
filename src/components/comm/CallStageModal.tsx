@@ -7,6 +7,7 @@ import {
   Copy,
   Hand,
   LayoutGrid,
+  Lock,
   Maximize2,
   MessageSquare,
   Mic,
@@ -15,15 +16,24 @@ import {
   PhoneOff,
   Send,
   Settings2,
+  Share2,
   Smile,
   Sparkles,
+  Unlock,
+  UserX,
   Users,
   Video,
   VideoOff,
   X,
 } from "lucide-react";
 import { useComm } from "@/context/CommContext";
-import type { CallParticipantDTO, CommMessageDTO, CommRealtimeEvent } from "@/lib/comm/types";
+import { CommAvatar } from "@/components/comm/CommAvatar";
+import type {
+  CallParticipantDTO,
+  CommConversationDTO,
+  CommMessageDTO,
+  CommRealtimeEvent,
+} from "@/lib/comm/types";
 import { subscribeToCommEvents } from "@/lib/notifications/notification-events";
 
 function formatCallDuration(seconds: number): string {
@@ -33,18 +43,6 @@ function formatCallDuration(seconds: number): string {
   const secs = safe % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
-}
-
-function initialsOf(name: string): string {
-  return (
-    name
-      .split(" ")
-      .map((s) => s[0])
-      .filter(Boolean)
-      .slice(0, 2)
-      .join("")
-      .toUpperCase() || "U"
-  );
 }
 
 interface VideoTileProps {
@@ -93,7 +91,6 @@ function VideoTile({
             : "aspect-video h-full min-h-[180px] w-full"
       }`}
     >
-      {/* Keep video element mounted whenever stream exists so remote audio always plays cleanly */}
       <video
         ref={videoRef}
         autoPlay
@@ -110,13 +107,13 @@ function VideoTile({
 
       {!hasLiveVideo && (
         <div className="flex flex-col items-center justify-center gap-2 p-4 text-center">
-          <div
-            className={`flex items-center justify-center rounded-full bg-stitch-primary/15 font-semibold text-stitch-primary ring-2 ring-stitch-primary/30 ${
-              compact ? "h-11 w-11 text-sm" : "h-16 w-16 text-lg"
-            }`}
-          >
-            {initialsOf(participant.name)}
-          </div>
+          <CommAvatar
+            name={participant.name}
+            userId={participant.userId}
+            avatarUrl={participant.avatarUrl}
+            size={compact ? "md" : "lg"}
+            shape="squircle"
+          />
           {!compact && (
             <span className="text-xs text-on-surface-variant">Camera off</span>
           )}
@@ -187,6 +184,8 @@ export function CallStageModal() {
     sendCallReaction,
     switchAudioDevice,
     switchVideoDevice,
+    toggleRoomLock,
+    kickParticipant,
   } = useComm();
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -194,7 +193,9 @@ export function CallStageModal() {
   const [drawerTab, setDrawerTab] = useState<"closed" | "participants" | "chat">("closed");
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showDeviceMenu, setShowDeviceMenu] = useState(false);
+  const [showShareSheet, setShowShareSheet] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
@@ -205,6 +206,10 @@ export function CallStageModal() {
   const [inCallMessages, setInCallMessages] = useState<CommMessageDTO[]>([]);
   const [chatDraft, setChatDraft] = useState("");
   const [sendingChat, setSendingChat] = useState(false);
+
+  // Share to chat picker state
+  const [shareConversations, setShareConversations] = useState<CommConversationDTO[]>([]);
+  const [sharedToIds, setSharedToIds] = useState<Record<string, boolean>>({});
 
   // Elapsed timer
   useEffect(() => {
@@ -235,6 +240,25 @@ export function CallStageModal() {
       cancelled = true;
     };
   }, [showDeviceMenu]);
+
+  // Load accepted conversations when Share Sheet opens
+  useEffect(() => {
+    if (!showShareSheet) return;
+    let cancelled = false;
+    void fetch("/api/comm/conversations", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { conversations?: CommConversationDTO[] } | null) => {
+        if (!cancelled && data?.conversations) {
+          setShareConversations(
+            data.conversations.filter((c) => c.requestStatus === "accepted" && !c.isBlockedByMe && !c.isBlockedByPeer)
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showShareSheet]);
 
   // Load recent conversation messages if user opens In-Call Chat tab
   useEffect(() => {
@@ -300,6 +324,46 @@ export function CallStageModal() {
     });
   };
 
+  const handleCopyCode = () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(activeCall.roomCode).then(() => {
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2000);
+    });
+  };
+
+  const handleNativeShare = async () => {
+    if (typeof navigator === "undefined" || typeof navigator.share !== "function") {
+      handleCopyMeetLink();
+      return;
+    }
+    try {
+      await navigator.share({
+        title: activeCall.title,
+        text: `Join my Manageo Meet (${activeCall.roomCode})`,
+        url: meetUrl,
+      });
+    } catch {
+      // cancelled
+    }
+  };
+
+  const handleShareToConversation = async (convId: string) => {
+    const res = await fetch(
+      `/api/comm/conversations/${encodeURIComponent(convId)}/messages`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: `Join Meet "${activeCall.title}" (Code: ${activeCall.roomCode})\n${meetUrl}`,
+        }),
+      }
+    );
+    if (res.ok) {
+      setSharedToIds((prev) => ({ ...prev, [convId]: true }));
+    }
+  };
+
   const handleSendInCallChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const convId = activeCall.conversationId;
@@ -329,7 +393,6 @@ export function CallStageModal() {
     }
   };
 
-  // Spotlight target: anyone sharing screen (local screen share first, else remote)
   const remotePresenter = participantsList.find(
     (p) => p.userId !== currentUser.id && p.media.screenSharing
   );
@@ -345,7 +408,9 @@ export function CallStageModal() {
           ? "grid-cols-1 sm:grid-cols-2 max-w-5xl mx-auto"
           : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3";
 
-  // Minimized Floating PiP Pill (positioned on bottom-left so it never overlaps AiAssistantWidget on bottom-right)
+  const isHost = activeCall.hostId === currentUser.id;
+
+  // Minimized Floating PiP Pill (bottom-left so it never overlaps bottom-right AiAssistantWidget)
   if (isMinimized) {
     return (
       <div className="fixed bottom-20 left-4 z-40 flex items-center gap-3 rounded-2xl border border-outline-variant/60 bg-surface-container-high/95 px-3.5 py-2.5 text-on-surface shadow-2xl backdrop-blur-md md:bottom-6 md:left-72">
@@ -403,14 +468,12 @@ export function CallStageModal() {
     );
   }
 
-  const isHost = activeCall.hostId === currentUser.id;
-
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-stitch-background text-on-surface">
       {/* Header Bar */}
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant/40 bg-surface-container-low/90 px-4 py-3 backdrop-blur-md">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-stitch-primary/15 text-stitch-primary">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-sky-400/25 bg-[#1b2940] text-sky-300 shadow-inner">
             {activeCall.mode === "video" ? (
               <Video className="h-4 w-4" />
             ) : (
@@ -426,9 +489,15 @@ export function CallStageModal() {
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
                 {formatCallDuration(elapsedSeconds)}
               </span>
+              {activeCall.isLocked && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-500">
+                  <Lock className="h-3 w-3" />
+                  <span>Locked</span>
+                </span>
+              )}
             </div>
             <p className="truncate text-xs text-on-surface-variant">
-              Room: <span className="font-mono">{activeCall.roomCode}</span> · Free P2P Encrypted WebRTC
+              Room: <span className="font-mono">{activeCall.roomCode}</span> · Free P2P WebRTC
             </p>
           </div>
         </div>
@@ -436,21 +505,32 @@ export function CallStageModal() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={handleCopyMeetLink}
-            className="hidden items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high sm:inline-flex"
+            onClick={() => {
+              setShowShareSheet((s) => !s);
+              setShowDeviceMenu(false);
+              setShowEmojiPicker(false);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-primary-container/70 px-3 py-1.5 text-xs font-semibold text-on-primary-container transition hover:opacity-90"
           >
-            {copiedLink ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-500" />
-                <span>Copied</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" />
-                <span>Copy Link</span>
-              </>
-            )}
+            <Share2 className="h-3.5 w-3.5" />
+            <span>Share / Invite</span>
           </button>
+
+          {isHost && (
+            <button
+              type="button"
+              onClick={() => void toggleRoomLock()}
+              className="hidden items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high sm:inline-flex"
+              title={activeCall.isLocked ? "Unlock room" : "Lock room"}
+            >
+              {activeCall.isLocked ? (
+                <Lock className="h-3.5 w-3.5 text-amber-500" />
+              ) : (
+                <Unlock className="h-3.5 w-3.5" />
+              )}
+              <span>{activeCall.isLocked ? "Unlock" : "Lock"}</span>
+            </button>
+          )}
 
           {(localScreenStream || remotePresenter) && (
             <button
@@ -493,11 +573,101 @@ export function CallStageModal() {
         </div>
       )}
 
+      {/* Share & Invite Popover Sheet */}
+      {showShareSheet && (
+        <div className="absolute right-4 top-16 z-40 w-[min(92vw,360px)] rounded-3xl border border-outline-variant/60 bg-surface-container-high p-4 shadow-2xl">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-on-surface">
+              Share Meeting Invite
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowShareSheet(false)}
+              className="rounded-lg p-1 text-on-surface-variant hover:bg-surface-container-highest"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="space-y-2 text-xs">
+            <div className="flex items-center gap-2 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2">
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-on-surface">
+                {meetUrl}
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyMeetLink}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-stitch-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary"
+              >
+                {copiedLink ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                <span>{copiedLink ? "Copied" : "Copy Link"}</span>
+              </button>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleCopyCode}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container py-2 text-xs font-semibold text-on-surface hover:bg-surface-container-highest"
+              >
+                {copiedCode ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>Code: {activeCall.roomCode}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleNativeShare()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-3 py-2 text-xs font-semibold text-on-surface hover:bg-surface-container-highest"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+                <span>Share</span>
+              </button>
+            </div>
+
+            {isHost && (
+              <label className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2">
+                <span className="font-medium text-on-surface">Lock room (invited only)</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(activeCall.isLocked)}
+                  onChange={() => void toggleRoomLock()}
+                  className="h-4 w-4 accent-stitch-primary"
+                />
+              </label>
+            )}
+
+            {shareConversations.length > 0 && (
+              <div className="pt-1">
+                <p className="mb-1.5 text-[11px] font-semibold text-on-surface-variant">
+                  Send Invite Directly to a Chat or Group
+                </p>
+                <div className="max-h-40 space-y-1 overflow-y-auto">
+                  {shareConversations.slice(0, 8).map((c) => (
+                    <div
+                      key={c.id}
+                      className="flex items-center justify-between gap-2 rounded-xl bg-surface-container px-2.5 py-1.5"
+                    >
+                      <span className="truncate font-medium text-on-surface">{c.name}</span>
+                      <button
+                        type="button"
+                        disabled={Boolean(sharedToIds[c.id])}
+                        onClick={() => void handleShareToConversation(c.id)}
+                        className="rounded-lg bg-stitch-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary disabled:bg-emerald-600"
+                      >
+                        {sharedToIds[c.id] ? "Sent" : "Send"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area + Side Drawer */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {/* Video Stage */}
         <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto p-3 md:p-5">
-          {/* Live Emoji Reaction Overlay */}
           {reactions.length > 0 && (
             <div className="pointer-events-none absolute bottom-6 left-6 z-20 flex flex-wrap gap-2">
               {reactions.map((r) => (
@@ -520,7 +690,8 @@ export function CallStageModal() {
                     participant={{
                       userId: currentUser.id,
                       name: `${currentUser.name} (Screen)`,
-                      joinedAt: 0,
+                      avatarUrl: currentUser.avatarUrl,
+                      joinedAt: activeCall.startedAt,
                       media: { ...localMedia, screenSharing: true, videoEnabled: true },
                     }}
                     stream={localScreenStream}
@@ -617,9 +788,12 @@ export function CallStageModal() {
                     className="flex items-center justify-between rounded-xl border border-outline-variant/40 bg-surface-container px-3 py-2"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-stitch-primary/15 text-xs font-semibold text-stitch-primary">
-                        {initialsOf(p.name)}
-                      </div>
+                      <CommAvatar
+                        name={p.name}
+                        userId={p.userId}
+                        avatarUrl={p.avatarUrl}
+                        size="sm"
+                      />
                       <div className="min-w-0">
                         <p className="truncate text-xs font-medium text-on-surface">
                           {p.userId === currentUser.id ? `${p.name} (You)` : p.name}
@@ -640,6 +814,16 @@ export function CallStageModal() {
                         <Video className="h-3.5 w-3.5 text-emerald-500" />
                       ) : (
                         <VideoOff className="h-3.5 w-3.5" />
+                      )}
+                      {isHost && p.userId !== currentUser.id && (
+                        <button
+                          type="button"
+                          onClick={() => void kickParticipant(p.userId)}
+                          className="ml-1 rounded-lg p-1 text-error hover:bg-surface-container-highest"
+                          title={`Remove ${p.name}`}
+                        >
+                          <UserX className="h-3.5 w-3.5" />
+                        </button>
                       )}
                     </div>
                   </div>
