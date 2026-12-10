@@ -1,3 +1,5 @@
+import React from "react";
+import { renderToString } from "react-dom/server";
 import mongoose from "mongoose";
 import { NextRequest } from "next/server";
 import dbConnect from "@/lib/db";
@@ -41,7 +43,16 @@ jest.mock("@/actions/cloudinary.actions", () => ({
   getSignedUrl: (...args: unknown[]) => mockGetSignedUrl(...args),
 }));
 
+jest.mock("next/navigation", () => ({
+  useSearchParams: () => new URLSearchParams(),
+  useRouter: () => ({ push: jest.fn(), replace: jest.fn(), refresh: jest.fn() }),
+}));
+
 import { GET as getAsset } from "@/app/api/assets/[...publicId]/route";
+import { CommProvider } from "@/context/CommContext";
+import { GlobalCallLayer } from "@/components/comm/GlobalCallLayer";
+import { MessengerWorkspace } from "@/components/comm/MessengerWorkspace";
+import { MeetLobbyClient } from "@/components/comm/MeetLobbyClient";
 
 import { GET as getUsers } from "@/app/api/comm/users/route";
 import {
@@ -647,6 +658,50 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
         { params: Promise.resolve({ publicId: ["manageo", "chat", "private-contract-99"] }) }
       );
       expect(charlieAssetRes.status).toBe(403);
+    });
+  });
+
+  describe("SSR & Provider Export Verification", () => {
+    it("verifies next-auth/react SessionProvider export and renders CommProvider, GlobalCallLayer, MessengerWorkspace & MeetLobbyClient via SSR", () => {
+      const nextAuthReact = jest.requireActual("next-auth/react") as {
+        SessionProvider?: unknown;
+      };
+      expect(typeof nextAuthReact.SessionProvider).toBe("function");
+
+      const currentUser = {
+        id: alice._id.toString(),
+        name: alice.name,
+        email: alice.email,
+      };
+
+      const workspaceHtml = renderToString(
+        React.createElement(CommProvider, {
+          currentUser,
+          children: React.createElement(
+            React.Fragment,
+            null,
+            React.createElement(MessengerWorkspace, { initialConversations: [] }),
+            React.createElement(GlobalCallLayer)
+          ),
+        })
+      );
+      expect(workspaceHtml).toContain("Messages &amp; Meet");
+
+      const lobbyHtml = renderToString(
+        React.createElement(CommProvider, {
+          currentUser,
+          children: React.createElement(MeetLobbyClient, {
+            roomCode: "abc-defg-hij",
+            callId: "call-ssr-1",
+            title: "SSR Verification Meet",
+            defaultMode: "video",
+            status: "active",
+            activeParticipantCount: 1,
+          }),
+        })
+      );
+      expect(lobbyHtml).toContain("SSR Verification Meet");
+      expect(lobbyHtml).toContain("Join Meeting Now");
     });
   });
 });

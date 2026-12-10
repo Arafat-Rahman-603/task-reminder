@@ -1,7 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 
-const targetFile = path.join(__dirname, '..', 'node_modules', 'next-auth', 'react', 'index.js');
+const projectRoot = path.join(__dirname, '..');
+const targetFile = path.join(projectRoot, 'node_modules', 'next-auth', 'react', 'index.js');
 
 if (!fs.existsSync(targetFile)) {
   console.log('[patch-next-auth] target file not found, skipping:', targetFile);
@@ -9,6 +10,11 @@ if (!fs.existsSync(targetFile)) {
 }
 
 let content = fs.readFileSync(targetFile, 'utf8');
+
+if (content.trim().length < 1000) {
+  console.error('[patch-next-auth] refusing to patch truncated or empty file:', targetFile);
+  process.exit(1);
+}
 
 if (content.includes('var _nextauth_env =')) {
   console.log('[patch-next-auth] already patched.');
@@ -39,11 +45,27 @@ var __NEXTAUTH = {
 if (content.includes(targetBlock)) {
   content = content.replace(targetBlock, replacementBlock);
 } else {
-  // Fallback regex replacement if formatting slightly differs
   content = content.replace(/var __NEXTAUTH = \{[\s\S]*?_getSession: function _getSession\(\) \{\}\s*\};/, replacementBlock);
 }
 
 content = content.replace('if (!value && process.env.NODE_ENV !== "production")', 'if (!value && _nextauth_env.NODE_ENV !== "production")');
 
-fs.writeFileSync(targetFile, content, 'utf8');
+const tmpFile = `${targetFile}.tmp`;
+fs.writeFileSync(tmpFile, content, 'utf8');
+fs.renameSync(tmpFile, targetFile);
 console.log('[patch-next-auth] Successfully patched next-auth/react/index.js');
+
+// Clear Next.js dev webpack & vendor-chunks caches so modified node_modules isn't served stale
+for (const cacheDir of [
+  path.join(projectRoot, '.next', 'dev', 'cache', 'webpack'),
+  path.join(projectRoot, '.next', 'dev', 'server', 'vendor-chunks'),
+]) {
+  try {
+    if (fs.existsSync(cacheDir)) {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+      console.log('[patch-next-auth] Cleared stale dev cache:', cacheDir);
+    }
+  } catch {
+    // Ignore if locked by active dev server
+  }
+}
