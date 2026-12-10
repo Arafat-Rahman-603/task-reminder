@@ -1060,7 +1060,10 @@ export function MessengerWorkspace({
                             <p className="truncate text-xs font-semibold text-on-surface">
                               {item.title}
                             </p>
-                            <p className="text-[11px] text-on-surface-variant">
+                            <p
+                              suppressHydrationWarning
+                              className="text-[11px] text-on-surface-variant"
+                            >
                               {item.status === "active"
                                 ? "Live now"
                                 : item.durationSeconds > 0
@@ -1163,7 +1166,10 @@ export function MessengerWorkspace({
                         <span className="truncate text-sm font-semibold text-on-surface">
                           {conv.name}
                         </span>
-                        <span className="shrink-0 text-[11px] text-on-surface-variant">
+                        <span
+                          suppressHydrationWarning
+                          className="shrink-0 text-[11px] text-on-surface-variant"
+                        >
                           {formatMessageTime(conv.lastMessageAt)}
                         </span>
                       </div>
@@ -1469,7 +1475,10 @@ export function MessengerWorkspace({
                     <React.Fragment key={msg.id}>
                       {showDay && (
                         <div className="my-2 flex justify-center">
-                          <span className="rounded-full bg-surface-container px-3 py-1 text-[11px] font-medium text-on-surface-variant">
+                          <span
+                            suppressHydrationWarning
+                            className="rounded-full bg-surface-container px-3 py-1 text-[11px] font-medium text-on-surface-variant"
+                          >
                             {formatDayLabel(msg.createdAt)}
                           </span>
                         </div>
@@ -1626,7 +1635,7 @@ export function MessengerWorkspace({
                               }`}
                             >
                               {msg.editedAt && !msg.isDeleted && <span>edited</span>}
-                              <span>{formatMessageTime(msg.createdAt)}</span>
+                              <span suppressHydrationWarning>{formatMessageTime(msg.createdAt)}</span>
                               {isMine && !msg.isDeleted && (
                                 readCountByOthers >= otherParticipantsCount ? (
                                   <CheckCheck className="h-3.5 w-3.5" />
