@@ -19,7 +19,6 @@ import {
   MonitorUp,
   Phone,
   PhoneOff,
-  RefreshCw,
   Search,
   Send,
   Settings2,
@@ -30,7 +29,6 @@ import {
   Users,
   Video,
   VideoOff,
-  Volume2,
   X,
 } from "lucide-react";
 import { useComm } from "@/context/CommContext";
@@ -265,25 +263,9 @@ function SelfPreviewPip({
   );
 }
 
-function RemoteAudioSink({
-  stream,
-  unlockNonce,
-  onAutoplayBlocked,
-  onPlaying,
-}: {
-  stream: MediaStream;
-  unlockNonce: number;
-  onAutoplayBlocked: () => void;
-  onPlaying: () => void;
-}) {
+function RemoteAudioSink({ stream }: { stream: MediaStream }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const onBlockedRef = useRef(onAutoplayBlocked);
-  const onPlayingRef = useRef(onPlaying);
-
-  useEffect(() => {
-    onBlockedRef.current = onAutoplayBlocked;
-    onPlayingRef.current = onPlaying;
-  }, [onAutoplayBlocked, onPlaying]);
+  const unlockCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -291,17 +273,32 @@ function RemoteAudioSink({
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
-    const playPromise = el.play();
-    if (playPromise && typeof playPromise.then === "function") {
-      playPromise
-        .then(() => {
-          onPlayingRef.current();
-        })
-        .catch(() => {
-          onBlockedRef.current();
+
+    const attemptPlay = () => {
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          if (unlockCleanupRef.current || typeof window === "undefined") return;
+          const handlePointer = () => {
+            unlockCleanupRef.current?.();
+            unlockCleanupRef.current = null;
+            void el.play().catch(() => {});
+          };
+          window.addEventListener("pointerdown", handlePointer, { once: true, passive: true });
+          unlockCleanupRef.current = () => {
+            window.removeEventListener("pointerdown", handlePointer);
+          };
         });
-    }
-  }, [stream, unlockNonce]);
+      }
+    };
+
+    attemptPlay();
+
+    return () => {
+      unlockCleanupRef.current?.();
+      unlockCleanupRef.current = null;
+    };
+  }, [stream]);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -361,13 +358,9 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
     toggleRoomLock,
     kickParticipant,
     muteAllParticipants,
-    reconnectCallPeers,
   } = useComm();
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
-  const [audioUnlockNonce, setAudioUnlockNonce] = useState(0);
-  const [slowConnectElapsed, setSlowConnectElapsed] = useState(false);
   const [upgradedToPro, setUpgradedToPro] = useState(false);
   const [headPos, setHeadPos] = useState<{ x: number; y: number } | null>(null);
   const [snappedSide, setSnappedSide] = useState<"left" | "right">("right");
@@ -441,24 +434,6 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
       window.clearInterval(timer);
     };
   }, [callStatus.showTimer, callStatus.connectedAt]);
-
-  // Show manual Reconnect action if WebRTC stays in "connecting" > 5s
-  useEffect(() => {
-    if (callStatus.phase !== "connecting") {
-      const resetTimer = window.setTimeout(() => setSlowConnectElapsed(false), 0);
-      return () => window.clearTimeout(resetTimer);
-    }
-    const timer = window.setTimeout(() => {
-      setSlowConnectElapsed(true);
-    }, 5000);
-    return () => window.clearTimeout(timer);
-  }, [callStatus.phase]);
-
-  const hasUnhealthyPeer = Object.values(peerConnectionStates).some(
-    (s) => s === "failed" || s === "disconnected"
-  );
-  const showReconnectButton =
-    callStatus.phase === "connecting" && (slowConnectElapsed || hasUnhealthyPeer);
 
   const displayElapsed =
     callStatus.showTimer && callStatus.connectedAt !== null ? elapsedSeconds : 0;
@@ -724,13 +699,7 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
 
   const remoteAudioEntries = Object.entries(remoteStreams);
   const remoteAudioSinks = remoteAudioEntries.map(([uid, stream]) => (
-    <RemoteAudioSink
-      key={uid}
-      stream={stream}
-      unlockNonce={audioUnlockNonce}
-      onAutoplayBlocked={() => setAudioAutoplayBlocked(true)}
-      onPlaying={() => setAudioAutoplayBlocked(false)}
-    />
+    <RemoteAudioSink key={uid} stream={stream} />
   ));
 
   const gridColsClass =
@@ -977,18 +946,6 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              {showReconnectButton && (
-                <button
-                  type="button"
-                  onClick={reconnectCallPeers}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-stitch-primary px-2.5 py-1.5 text-xs font-semibold text-on-primary transition hover:opacity-90"
-                  title="Reconnect WebRTC media connection"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>Reconnect</span>
-                </button>
-              )}
-
               <button
                 type="button"
                 onClick={() => setUpgradedToPro(true)}
@@ -1069,18 +1026,6 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {showReconnectButton && (
-              <button
-                type="button"
-                onClick={reconnectCallPeers}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-stitch-primary px-2.5 py-1.5 text-xs font-semibold text-on-primary transition hover:opacity-90"
-                title="Reconnect WebRTC media connection"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Reconnect</span>
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() => {
@@ -1233,26 +1178,6 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
                 .join(", ")}
             </span>
           </div>
-        </div>
-      )}
-
-      {/* Browser Autoplay Unlock Prompt */}
-      {audioAutoplayBlocked && (
-        <div className="flex items-center justify-between gap-3 border-b border-outline-variant/40 bg-primary-container px-4 py-2 text-xs text-on-primary-container">
-          <div className="flex items-center gap-2 font-medium">
-            <Volume2 className="h-4 w-4 shrink-0 text-stitch-primary" />
-            <span>Audio blocked by browser — Tap to hear call</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setAudioUnlockNonce((n) => n + 1);
-              setAudioAutoplayBlocked(false);
-            }}
-            className="shrink-0 rounded-xl bg-stitch-primary px-3 py-1 text-xs font-semibold text-on-primary transition hover:opacity-90"
-          >
-            Enable Audio
-          </button>
         </div>
       )}
 

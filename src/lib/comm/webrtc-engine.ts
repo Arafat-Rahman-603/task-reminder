@@ -15,6 +15,7 @@ export interface PeerRTCState {
   connectWatchdogTimer: ReturnType<typeof setTimeout> | null;
   disconnectGraceTimer: ReturnType<typeof setTimeout> | null;
   iceRestartCount: number;
+  lastIceRestartAt: number;
   lastReportedState: RTCPeerConnectionState | null;
 }
 
@@ -65,8 +66,9 @@ export function getFreeIceServers(): RTCIceServer[] {
 
 const MAX_AUTO_ICE_RESTARTS = 2;
 const POLITE_OFFER_FALLBACK_MS = 2000;
-const CONNECT_WATCHDOG_MS = 8000;
+const CONNECT_WATCHDOG_MS = 12000;
 const DISCONNECT_GRACE_MS = 4000;
+const ICE_RESTART_COOLDOWN_MS = 4000;
 const MAX_PENDING_ICE_CANDIDATES = 100;
 
 export class WebRTCMeshManager {
@@ -521,6 +523,7 @@ export class WebRTCMeshManager {
 
     if (next === "connected") {
       state.iceRestartCount = 0;
+      state.lastIceRestartAt = 0;
       if (state.connectWatchdogTimer !== null) {
         clearTimeout(state.connectWatchdogTimer);
         state.connectWatchdogTimer = null;
@@ -537,6 +540,9 @@ export class WebRTCMeshManager {
   }
 
   private startConnectWatchdog(remoteUserId: string, state: PeerRTCState): void {
+    if (state.polite && !state.hasRemoteDescription) {
+      return;
+    }
     if (state.connectWatchdogTimer !== null) {
       clearTimeout(state.connectWatchdogTimer);
     }
@@ -562,13 +568,16 @@ export class WebRTCMeshManager {
     let localDesc: RTCSessionDescriptionInit | null = null;
     try {
       state.makingOffer = true;
-      if (iceRestart) {
-        const offer = await pc.createOffer({ iceRestart: true });
-        await pc.setLocalDescription(offer);
-      } else {
-        await pc.setLocalDescription();
-      }
-      localDesc = pc.localDescription ? pc.localDescription.toJSON() : null;
+      const offer = await pc.createOffer(
+        iceRestart ? { iceRestart: true } : undefined
+      );
+      await pc.setLocalDescription(offer);
+      localDesc = pc.localDescription
+        ? {
+            type: pc.localDescription.type,
+            sdp: pc.localDescription.sdp,
+          }
+        : null;
     } catch (err) {
       console.error("WebRTC offer creation error:", err);
       return;
@@ -588,18 +597,25 @@ export class WebRTCMeshManager {
 
     if (manual) {
       state.iceRestartCount = 0;
+      state.lastIceRestartAt = 0;
+    } else if (
+      state.lastIceRestartAt > 0 &&
+      Date.now() - state.lastIceRestartAt < ICE_RESTART_COOLDOWN_MS
+    ) {
+      return;
     }
 
     if (!manual && state.iceRestartCount >= MAX_AUTO_ICE_RESTARTS) {
       const effective = this.computeEffectivePeerState(state.pc);
       if (effective === "failed" || effective === "disconnected") {
         this.callbacks.onError?.(
-          "Media connection failed on this network. Click Reconnect or switch network."
+          "Media connection failed on this network. Please hang up and try again or switch network."
         );
       }
       return;
     }
 
+    state.lastIceRestartAt = Date.now();
     state.iceRestartCount += 1;
     this.startConnectWatchdog(remoteUserId, state);
 
@@ -647,37 +663,24 @@ export class WebRTCMeshManager {
       connectWatchdogTimer: null,
       disconnectGraceTimer: null,
       iceRestartCount: 0,
+      lastIceRestartAt: 0,
       lastReportedState: null,
     };
 
     this.peers.set(remoteUserId, state);
 
-    // Attach current local audio & active video (screen share takes priority over camera)
-    const audioTrack = this.localStream?.getAudioTracks()[0] || null;
-    const activeVideoTrack =
-      this.localScreenStream?.getVideoTracks()[0] ||
-      (this.videoEnabled ? this.localStream?.getVideoTracks()[0] || null : null);
-
-    if (audioTrack && this.localStream) {
-      pc.addTrack(audioTrack, this.localStream);
-    } else {
-      pc.addTransceiver("audio", { direction: "sendrecv" });
-    }
-
-    if (activeVideoTrack) {
-      const ownerStream = this.localScreenStream || this.localStream!;
-      pc.addTrack(activeVideoTrack, ownerStream);
-    } else {
-      pc.addTransceiver("video", { direction: "sendrecv" });
-    }
-
+    // Attach all RTCPeerConnection event handlers BEFORE adding tracks/transceivers
     pc.onicecandidate = (event) => {
       if (this.destroyed || !event.candidate) return;
-      void this.callbacks.onSendSignal(
-        remoteUserId,
-        "ice",
-        event.candidate.toJSON()
-      );
+      const candPayload =
+        typeof event.candidate.toJSON === "function"
+          ? event.candidate.toJSON()
+          : {
+              candidate: event.candidate.candidate,
+              sdpMid: event.candidate.sdpMid,
+              sdpMLineIndex: event.candidate.sdpMLineIndex,
+            };
+      void this.callbacks.onSendSignal(remoteUserId, "ice", candPayload);
     };
 
     pc.ontrack = (event) => {
@@ -726,21 +729,6 @@ export class WebRTCMeshManager {
       });
     };
 
-    if (state.polite) {
-      state.politeFallbackTimer = setTimeout(() => {
-        state.politeFallbackTimer = null;
-        if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
-        if (!state.hasRemoteDescription && pc.signalingState === "stable") {
-          state.politeFallbackTriggered = true;
-          void this.enqueuePeerTask(state, async () => {
-            await this.createAndSendOffer(remoteUserId, state, false);
-          });
-        }
-      }, POLITE_OFFER_FALLBACK_MS);
-    }
-
-    this.startConnectWatchdog(remoteUserId, state);
-
     pc.oniceconnectionstatechange = () => {
       if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
       this.reportPeerState(remoteUserId, state);
@@ -773,6 +761,40 @@ export class WebRTCMeshManager {
         this.triggerIceRestart(remoteUserId, false);
       }
     };
+
+    // Attach current local audio & active video (screen share takes priority over camera)
+    const audioTrack = this.localStream?.getAudioTracks()[0] || null;
+    const activeVideoTrack =
+      this.localScreenStream?.getVideoTracks()[0] ||
+      (this.videoEnabled ? this.localStream?.getVideoTracks()[0] || null : null);
+
+    if (audioTrack && this.localStream) {
+      pc.addTrack(audioTrack, this.localStream);
+    } else {
+      pc.addTransceiver("audio", { direction: "sendrecv" });
+    }
+
+    if (activeVideoTrack) {
+      const ownerStream = this.localScreenStream || this.localStream!;
+      pc.addTrack(activeVideoTrack, ownerStream);
+    } else {
+      pc.addTransceiver("video", { direction: "sendrecv" });
+    }
+
+    if (state.polite) {
+      state.politeFallbackTimer = setTimeout(() => {
+        state.politeFallbackTimer = null;
+        if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+        if (!state.hasRemoteDescription && pc.signalingState === "stable") {
+          state.politeFallbackTriggered = true;
+          void this.enqueuePeerTask(state, async () => {
+            await this.createAndSendOffer(remoteUserId, state, false);
+          });
+        }
+      }, POLITE_OFFER_FALLBACK_MS);
+    }
+
+    this.startConnectWatchdog(remoteUserId, state);
 
     return state;
   }
@@ -855,9 +877,16 @@ export class WebRTCMeshManager {
           }
 
           if (description.type === "offer") {
-            await pc.setLocalDescription();
+            const answer =
+              typeof pc.createAnswer === "function"
+                ? await pc.createAnswer()
+                : undefined;
+            await pc.setLocalDescription(answer);
             const answerDesc = pc.localDescription
-              ? pc.localDescription.toJSON()
+              ? {
+                  type: pc.localDescription.type,
+                  sdp: pc.localDescription.sdp,
+                }
               : null;
             if (answerDesc) {
               await this.callbacks.onSendSignal(fromUserId, "answer", answerDesc);

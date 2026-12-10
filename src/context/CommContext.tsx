@@ -439,7 +439,7 @@ export function CommProvider({
         currentUser.id,
         {
           onSendSignal: async (targetUserId, signalType, payload) => {
-            const maxAttempts = signalType === "ice" ? 1 : 3;
+            const maxAttempts = signalType === "ice" ? 2 : 3;
             const retryDelaysMs = [250, 650];
 
             for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -534,6 +534,18 @@ export function CommProvider({
             void syncServerMedia(callId, updated);
           },
           onError: (msg) => {
+            if (msg.includes("Media connection failed")) {
+              if (!hasTurnRef.current) {
+                setCallError(
+                  "Direct P2P connection failed on this network (symmetric NAT/firewall). Configure a TURN relay server or switch network."
+                );
+              } else {
+                setCallError(
+                  "Media connection failed on this network. Please hang up and try again or switch network."
+                );
+              }
+              return;
+            }
             setCallError(msg);
           },
         },
