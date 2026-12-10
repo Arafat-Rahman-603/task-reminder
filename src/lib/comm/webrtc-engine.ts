@@ -8,7 +8,14 @@ export interface PeerRTCState {
   isSettingRemoteAnswerPending: boolean;
   pendingCandidates: RTCIceCandidateInit[];
   remoteStream: MediaStream;
-  iceRestartAttempted: boolean;
+  signalQueue: Promise<void>;
+  hasRemoteDescription: boolean;
+  politeFallbackTriggered: boolean;
+  politeFallbackTimer: ReturnType<typeof setTimeout> | null;
+  connectWatchdogTimer: ReturnType<typeof setTimeout> | null;
+  disconnectGraceTimer: ReturnType<typeof setTimeout> | null;
+  iceRestartCount: number;
+  lastReportedState: RTCPeerConnectionState | null;
 }
 
 export interface WebRTCMeshCallbacks {
@@ -36,24 +43,37 @@ export function getFreeIceServers(): RTCIceServer[] {
   ];
 
   // Optional free self-hosted COTURN configuration if configured by deployment
-  const turnUrl = process.env.NEXT_PUBLIC_TURN_URL;
+  const rawTurnUrl = process.env.NEXT_PUBLIC_TURN_URL;
   const turnUsername = process.env.NEXT_PUBLIC_TURN_USERNAME;
   const turnCredential = process.env.NEXT_PUBLIC_TURN_CREDENTIAL;
-  if (turnUrl) {
-    servers.push({
-      urls: turnUrl,
-      ...(turnUsername ? { username: turnUsername } : {}),
-      ...(turnCredential ? { credential: turnCredential } : {}),
-    });
+  if (rawTurnUrl) {
+    const parsedUrls = rawTurnUrl
+      .split(",")
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (parsedUrls.length > 0) {
+      servers.push({
+        urls: parsedUrls.length === 1 ? parsedUrls[0] : parsedUrls,
+        ...(turnUsername ? { username: turnUsername } : {}),
+        ...(turnCredential ? { credential: turnCredential } : {}),
+      });
+    }
   }
 
   return servers;
 }
 
+const MAX_AUTO_ICE_RESTARTS = 2;
+const POLITE_OFFER_FALLBACK_MS = 2000;
+const CONNECT_WATCHDOG_MS = 8000;
+const DISCONNECT_GRACE_MS = 4000;
+const MAX_PENDING_ICE_CANDIDATES = 100;
+
 export class WebRTCMeshManager {
   private readonly myUserId: string;
   private readonly callbacks: WebRTCMeshCallbacks;
   private readonly peers = new Map<string, PeerRTCState>();
+  private iceServers: RTCIceServer[];
 
   private localStream: MediaStream | null = null;
   private localScreenStream: MediaStream | null = null;
@@ -63,9 +83,32 @@ export class WebRTCMeshManager {
   private videoEnabled = false;
   private destroyed = false;
 
-  constructor(myUserId: string, callbacks: WebRTCMeshCallbacks) {
+  constructor(
+    myUserId: string,
+    callbacks: WebRTCMeshCallbacks,
+    iceServers?: RTCIceServer[]
+  ) {
     this.myUserId = myUserId;
     this.callbacks = callbacks;
+    this.iceServers =
+      iceServers && iceServers.length > 0 ? iceServers : getFreeIceServers();
+  }
+
+  setIceServers(servers: RTCIceServer[]): void {
+    if (!servers || servers.length === 0) return;
+    this.iceServers = servers;
+    for (const state of this.peers.values()) {
+      try {
+        if (
+          state.pc.connectionState !== "closed" &&
+          typeof state.pc.setConfiguration === "function"
+        ) {
+          state.pc.setConfiguration({ iceServers: servers });
+        }
+      } catch {
+        // Ignore if browser rejects live setConfiguration
+      }
+    }
   }
 
   private getAdaptiveVideoConstraints(deviceId?: string): MediaTrackConstraints {
@@ -119,10 +162,31 @@ export class WebRTCMeshManager {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraint,
-        video: videoConstraint,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraint,
+          video: videoConstraint,
+        });
+      } catch (primaryErr) {
+        // If a specific deviceId failed (e.g. stale/unplugged device), retry with default devices
+        if (options.audioDeviceId || options.videoDeviceId) {
+          this.selectedAudioDeviceId = undefined;
+          this.selectedVideoDeviceId = undefined;
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: options.audio
+              ? {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true,
+                }
+              : false,
+            video: options.video ? this.getAdaptiveVideoConstraints() : false,
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
       if (this.destroyed) {
         stream.getTracks().forEach((t) => t.stop());
         return { audioEnabled: false, videoEnabled: false };
@@ -138,8 +202,16 @@ export class WebRTCMeshManager {
       // Fallback: if video camera fails or is busy, try audio-only so call can still connect
       if (options.video && options.audio) {
         try {
+          const fallbackAudioConstraint: boolean | MediaTrackConstraints = {
+            ...(this.selectedAudioDeviceId
+              ? { deviceId: { exact: this.selectedAudioDeviceId } }
+              : {}),
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          };
           const audioOnly = await navigator.mediaDevices.getUserMedia({
-            audio: audioConstraint,
+            audio: fallbackAudioConstraint,
             video: false,
           });
           if (this.destroyed) {
@@ -394,14 +466,166 @@ export class WebRTCMeshManager {
     }
   }
 
+  private enqueuePeerTask(
+    state: PeerRTCState,
+    task: () => Promise<void>
+  ): Promise<void> {
+    const run = state.signalQueue.then(task, task);
+    state.signalQueue = run.catch(() => {});
+    return run;
+  }
+
+  private clearPeerTimers(state: PeerRTCState): void {
+    if (state.politeFallbackTimer !== null) {
+      clearTimeout(state.politeFallbackTimer);
+      state.politeFallbackTimer = null;
+    }
+    if (state.connectWatchdogTimer !== null) {
+      clearTimeout(state.connectWatchdogTimer);
+      state.connectWatchdogTimer = null;
+    }
+    if (state.disconnectGraceTimer !== null) {
+      clearTimeout(state.disconnectGraceTimer);
+      state.disconnectGraceTimer = null;
+    }
+  }
+
+  private computeEffectivePeerState(
+    pc: RTCPeerConnection
+  ): RTCPeerConnectionState {
+    if (pc.connectionState === "closed" || pc.iceConnectionState === "closed") {
+      return "closed";
+    }
+    if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") {
+      return "failed";
+    }
+    if (
+      pc.connectionState === "disconnected" ||
+      pc.iceConnectionState === "disconnected"
+    ) {
+      return "disconnected";
+    }
+    if (
+      pc.connectionState === "connected" ||
+      pc.iceConnectionState === "connected" ||
+      pc.iceConnectionState === "completed"
+    ) {
+      return "connected";
+    }
+    return pc.connectionState || "connecting";
+  }
+
+  private reportPeerState(remoteUserId: string, state: PeerRTCState): void {
+    if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+    const next = this.computeEffectivePeerState(state.pc);
+
+    if (next === "connected") {
+      state.iceRestartCount = 0;
+      if (state.connectWatchdogTimer !== null) {
+        clearTimeout(state.connectWatchdogTimer);
+        state.connectWatchdogTimer = null;
+      }
+      if (state.disconnectGraceTimer !== null) {
+        clearTimeout(state.disconnectGraceTimer);
+        state.disconnectGraceTimer = null;
+      }
+    }
+
+    if (state.lastReportedState === next) return;
+    state.lastReportedState = next;
+    this.callbacks.onPeerConnectionStateChange?.(remoteUserId, next);
+  }
+
+  private startConnectWatchdog(remoteUserId: string, state: PeerRTCState): void {
+    if (state.connectWatchdogTimer !== null) {
+      clearTimeout(state.connectWatchdogTimer);
+    }
+    state.connectWatchdogTimer = setTimeout(() => {
+      state.connectWatchdogTimer = null;
+      if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+      const effective = this.computeEffectivePeerState(state.pc);
+      if (effective !== "connected" && effective !== "closed") {
+        this.triggerIceRestart(remoteUserId, false);
+      }
+    }, CONNECT_WATCHDOG_MS);
+  }
+
+  private async createAndSendOffer(
+    remoteUserId: string,
+    state: PeerRTCState,
+    iceRestart: boolean
+  ): Promise<void> {
+    if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+    const { pc } = state;
+    if (pc.signalingState !== "stable") return;
+
+    let localDesc: RTCSessionDescriptionInit | null = null;
+    try {
+      state.makingOffer = true;
+      if (iceRestart) {
+        const offer = await pc.createOffer({ iceRestart: true });
+        await pc.setLocalDescription(offer);
+      } else {
+        await pc.setLocalDescription();
+      }
+      localDesc = pc.localDescription ? pc.localDescription.toJSON() : null;
+    } catch (err) {
+      console.error("WebRTC offer creation error:", err);
+      return;
+    } finally {
+      state.makingOffer = false;
+    }
+
+    if (localDesc && !this.destroyed && this.peers.get(remoteUserId) === state) {
+      await this.callbacks.onSendSignal(remoteUserId, "offer", localDesc);
+    }
+  }
+
+  triggerIceRestart(remoteUserId: string, manual = false): void {
+    if (this.destroyed) return;
+    const state = this.peers.get(remoteUserId);
+    if (!state || state.pc.connectionState === "closed") return;
+
+    if (manual) {
+      state.iceRestartCount = 0;
+    }
+
+    if (!manual && state.iceRestartCount >= MAX_AUTO_ICE_RESTARTS) {
+      const effective = this.computeEffectivePeerState(state.pc);
+      if (effective === "failed" || effective === "disconnected") {
+        this.callbacks.onError?.(
+          "Media connection failed on this network. Click Reconnect or switch network."
+        );
+      }
+      return;
+    }
+
+    state.iceRestartCount += 1;
+    this.startConnectWatchdog(remoteUserId, state);
+
+    void this.enqueuePeerTask(state, async () => {
+      if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+      if (state.pc.signalingState !== "stable") return;
+      const shouldIceRestart = state.hasRemoteDescription;
+      await this.createAndSendOffer(remoteUserId, state, shouldIceRestart);
+    });
+  }
+
+  reconnectAllPeers(): void {
+    if (this.destroyed) return;
+    for (const remoteUserId of this.peers.keys()) {
+      this.triggerIceRestart(remoteUserId, true);
+    }
+  }
+
   ensurePeer(remoteUserId: string): PeerRTCState | null {
     if (this.destroyed || remoteUserId === this.myUserId) return null;
     const existing = this.peers.get(remoteUserId);
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({
-      iceServers: getFreeIceServers(),
-      iceCandidatePoolSize: 4,
+      iceServers: this.iceServers,
+      iceCandidatePoolSize: 2,
       bundlePolicy: "max-bundle",
       rtcpMuxPolicy: "require",
     });
@@ -416,7 +640,14 @@ export class WebRTCMeshManager {
       isSettingRemoteAnswerPending: false,
       pendingCandidates: [],
       remoteStream,
-      iceRestartAttempted: false,
+      signalQueue: Promise.resolve(),
+      hasRemoteDescription: false,
+      politeFallbackTriggered: false,
+      politeFallbackTimer: null,
+      connectWatchdogTimer: null,
+      disconnectGraceTimer: null,
+      iceRestartCount: 0,
+      lastReportedState: null,
     };
 
     this.peers.set(remoteUserId, state);
@@ -478,54 +709,69 @@ export class WebRTCMeshManager {
         remoteUserId,
         this.cloneStreamRef(state.remoteStream)
       );
-      if (
-        pc.iceConnectionState === "connected" ||
-        pc.iceConnectionState === "completed"
-      ) {
-        this.callbacks.onPeerConnectionStateChange?.(remoteUserId, "connected");
-      }
+      this.reportPeerState(remoteUserId, state);
     };
 
-    pc.onnegotiationneeded = async () => {
-      if (this.destroyed) return;
-      try {
-        state.makingOffer = true;
-        await pc.setLocalDescription();
-        if (pc.localDescription) {
-          await this.callbacks.onSendSignal(
-            remoteUserId,
-            "offer",
-            pc.localDescription.toJSON()
-          );
-        }
-      } catch (err) {
-        console.error("WebRTC negotiationneeded error:", err);
-      } finally {
-        state.makingOffer = false;
+    pc.onnegotiationneeded = () => {
+      if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+      if (
+        state.polite &&
+        !state.hasRemoteDescription &&
+        !state.politeFallbackTriggered
+      ) {
+        return;
       }
+      void this.enqueuePeerTask(state, async () => {
+        await this.createAndSendOffer(remoteUserId, state, false);
+      });
     };
+
+    if (state.polite) {
+      state.politeFallbackTimer = setTimeout(() => {
+        state.politeFallbackTimer = null;
+        if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+        if (!state.hasRemoteDescription && pc.signalingState === "stable") {
+          state.politeFallbackTriggered = true;
+          void this.enqueuePeerTask(state, async () => {
+            await this.createAndSendOffer(remoteUserId, state, false);
+          });
+        }
+      }, POLITE_OFFER_FALLBACK_MS);
+    }
+
+    this.startConnectWatchdog(remoteUserId, state);
 
     pc.oniceconnectionstatechange = () => {
-      if (this.destroyed) return;
-      if (pc.iceConnectionState === "failed" && !state.iceRestartAttempted) {
-        state.iceRestartAttempted = true;
-        try {
-          pc.restartIce();
-        } catch {
-          // Ignore if connection closing
+      if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+      this.reportPeerState(remoteUserId, state);
+      const effective = this.computeEffectivePeerState(pc);
+
+      if (effective === "disconnected") {
+        if (state.disconnectGraceTimer === null) {
+          state.disconnectGraceTimer = setTimeout(() => {
+            state.disconnectGraceTimer = null;
+            if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+            if (this.computeEffectivePeerState(state.pc) === "disconnected") {
+              this.triggerIceRestart(remoteUserId, false);
+            }
+          }, DISCONNECT_GRACE_MS);
         }
-      } else if (
-        pc.iceConnectionState === "connected" ||
-        pc.iceConnectionState === "completed"
-      ) {
-        state.iceRestartAttempted = false;
-        this.callbacks.onPeerConnectionStateChange?.(remoteUserId, "connected");
+      } else if (state.disconnectGraceTimer !== null) {
+        clearTimeout(state.disconnectGraceTimer);
+        state.disconnectGraceTimer = null;
+      }
+
+      if (effective === "failed") {
+        this.triggerIceRestart(remoteUserId, false);
       }
     };
 
     pc.onconnectionstatechange = () => {
-      if (this.destroyed) return;
-      this.callbacks.onPeerConnectionStateChange?.(remoteUserId, pc.connectionState);
+      if (this.destroyed || this.peers.get(remoteUserId) !== state) return;
+      this.reportPeerState(remoteUserId, state);
+      if (this.computeEffectivePeerState(pc) === "failed") {
+        this.triggerIceRestart(remoteUserId, false);
+      }
     };
 
     return state;
@@ -559,59 +805,91 @@ export class WebRTCMeshManager {
     const state = this.ensurePeer(fromUserId);
     if (!state) return;
 
-    const { pc } = state;
+    await this.enqueuePeerTask(state, async () => {
+      if (this.destroyed || this.peers.get(fromUserId) !== state) return;
+      const { pc } = state;
 
-    try {
-      if (signalType === "offer" || signalType === "answer") {
-        const description = payload as RTCSessionDescriptionInit;
-        const readyForOffer =
-          !state.makingOffer &&
-          (pc.signalingState === "stable" || state.isSettingRemoteAnswerPending);
-        const offerCollision = description.type === "offer" && !readyForOffer;
+      try {
+        if (signalType === "offer" || signalType === "answer") {
+          const description = payload as RTCSessionDescriptionInit;
+          if (!description || !description.type) return;
 
-        state.ignoreOffer = !state.polite && offerCollision;
-        if (state.ignoreOffer) return;
+          if (
+            description.type === "answer" &&
+            pc.signalingState !== "have-local-offer"
+          ) {
+            return;
+          }
 
-        state.isSettingRemoteAnswerPending = description.type === "answer";
-        await pc.setRemoteDescription(description);
+          const readyForOffer =
+            !state.makingOffer &&
+            (pc.signalingState === "stable" || state.isSettingRemoteAnswerPending);
+          const offerCollision = description.type === "offer" && !readyForOffer;
+
+          state.ignoreOffer = !state.polite && offerCollision;
+          if (state.ignoreOffer) return;
+
+          if (
+            offerCollision &&
+            state.polite &&
+            pc.signalingState === "have-local-offer"
+          ) {
+            await pc.setLocalDescription({ type: "rollback" });
+          }
+
+          state.isSettingRemoteAnswerPending = description.type === "answer";
+          await pc.setRemoteDescription(description);
+          state.isSettingRemoteAnswerPending = false;
+          state.hasRemoteDescription = true;
+          if (state.politeFallbackTimer !== null) {
+            clearTimeout(state.politeFallbackTimer);
+            state.politeFallbackTimer = null;
+          }
+
+          // Drain queued ICE candidates now that remoteDescription exists
+          if (state.pendingCandidates.length > 0) {
+            const queued = state.pendingCandidates.splice(0);
+            for (const candidate of queued) {
+              await pc.addIceCandidate(candidate).catch(() => {});
+            }
+          }
+
+          if (description.type === "offer") {
+            await pc.setLocalDescription();
+            const answerDesc = pc.localDescription
+              ? pc.localDescription.toJSON()
+              : null;
+            if (answerDesc) {
+              await this.callbacks.onSendSignal(fromUserId, "answer", answerDesc);
+            }
+          }
+        } else if (signalType === "ice") {
+          const candidate = payload as RTCIceCandidateInit | null;
+          if (
+            !candidate ||
+            (candidate.candidate === undefined && candidate.sdpMid === undefined)
+          ) {
+            return;
+          }
+          if (!pc.remoteDescription) {
+            if (state.pendingCandidates.length < MAX_PENDING_ICE_CANDIDATES) {
+              state.pendingCandidates.push(candidate);
+            }
+            return;
+          }
+          try {
+            await pc.addIceCandidate(candidate);
+          } catch (err) {
+            if (!state.ignoreOffer) {
+              console.warn("ICE candidate add failed:", err);
+            }
+          }
+        }
+      } catch (err) {
         state.isSettingRemoteAnswerPending = false;
-
-        // Drain queued ICE candidates now that remoteDescription exists
-        if (state.pendingCandidates.length > 0) {
-          const queued = state.pendingCandidates.splice(0);
-          for (const candidate of queued) {
-            await pc.addIceCandidate(candidate).catch(() => {});
-          }
-        }
-
-        if (description.type === "offer") {
-          await pc.setLocalDescription();
-          if (pc.localDescription) {
-            await this.callbacks.onSendSignal(
-              fromUserId,
-              "answer",
-              pc.localDescription.toJSON()
-            );
-          }
-        }
-      } else if (signalType === "ice") {
-        const candidate = payload as RTCIceCandidateInit;
-        if (!pc.remoteDescription) {
-          state.pendingCandidates.push(candidate);
-          return;
-        }
-        try {
-          await pc.addIceCandidate(candidate);
-        } catch (err) {
-          if (!state.ignoreOffer) {
-            console.warn("ICE candidate add failed:", err);
-          }
-        }
+        console.error("handleIncomingSignal error:", err);
       }
-    } catch (err) {
-      state.isSettingRemoteAnswerPending = false;
-      console.error("handleIncomingSignal error:", err);
-    }
+    });
   }
 
   removePeer(remoteUserId: string): void {
@@ -619,6 +897,7 @@ export class WebRTCMeshManager {
     if (!state) return;
     this.peers.delete(remoteUserId);
 
+    this.clearPeerTimers(state);
     state.pendingCandidates.length = 0;
     state.remoteStream.getTracks().forEach((t) => t.stop());
 

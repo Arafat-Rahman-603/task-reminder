@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import type {
   ActiveCallDTO,
+  BufferedRtcSignal,
   CallParticipantDTO,
   CallParticipantMediaState,
   CallReactionBurst,
@@ -14,6 +15,8 @@ export const MAX_MESH_PARTICIPANTS = 8;
 export const PRESENCE_TTL_MS = 180_000; // 3 minutes without SSE ping/activity
 export const RING_TIMEOUT_MS = 45_000; // Unanswered ringing call auto-closes after 45s
 export const EMPTY_ROOM_TTL_MS = 15_000; // Empty active room auto-closes after 15s
+export const RTC_SIGNAL_BUFFER_TTL_MS = 25_000;
+export const MAX_BUFFERED_SIGNALS_PER_PEER = 60;
 
 interface InternalCallRoom {
   callId: string;
@@ -42,16 +45,25 @@ const globalHub = globalThis as unknown as {
   commPresence?: Map<string, number>;
   commActiveCalls?: Map<string, InternalCallRoom>;
   commRoomCodeIndex?: Map<string, string>;
+  commPendingSignals?: Map<string, BufferedRtcSignal[]>;
+  commSignalSeq?: number;
   commGcTimer?: NodeJS.Timeout | null;
 };
 
 if (!globalHub.commPresence) globalHub.commPresence = new Map<string, number>();
 if (!globalHub.commActiveCalls) globalHub.commActiveCalls = new Map<string, InternalCallRoom>();
 if (!globalHub.commRoomCodeIndex) globalHub.commRoomCodeIndex = new Map<string, string>();
+if (!globalHub.commPendingSignals) {
+  globalHub.commPendingSignals = new Map<string, BufferedRtcSignal[]>();
+}
+if (typeof globalHub.commSignalSeq !== "number") {
+  globalHub.commSignalSeq = 0;
+}
 
 const presenceMap = globalHub.commPresence;
 const activeCalls = globalHub.commActiveCalls;
 const roomCodeIndex = globalHub.commRoomCodeIndex;
+const pendingSignals = globalHub.commPendingSignals;
 
 function toPublicCall(room: InternalCallRoom): ActiveCallDTO {
   const invitedOnlineUserIds = room.invitedUserIds.filter(
@@ -383,7 +395,82 @@ export function removeCallRoom(callId: string): {
   const snapshot = toPublicCall(room);
   activeCalls.delete(callId);
   roomCodeIndex.delete(room.roomCode);
+  const signalPrefix = `${callId}:`;
+  for (const key of Array.from(pendingSignals.keys())) {
+    if (key.startsWith(signalPrefix)) {
+      pendingSignals.delete(key);
+    }
+  }
   return { room: snapshot, recipientIds: recipients };
+}
+
+function getSignalBucketKey(callId: string, targetUserId: string): string {
+  return `${callId}:${targetUserId}`;
+}
+
+export function bufferRtcSignal(params: {
+  callId: string;
+  fromUserId: string;
+  targetUserId: string;
+  signalType: "offer" | "answer" | "ice";
+  payload: unknown;
+}): BufferedRtcSignal {
+  ensureGcLoop();
+  const now = Date.now();
+  globalHub.commSignalSeq = (globalHub.commSignalSeq ?? 0) + 1;
+  const entry: BufferedRtcSignal = {
+    signalId: `${now}-${globalHub.commSignalSeq}`,
+    callId: params.callId,
+    fromUserId: params.fromUserId,
+    targetUserId: params.targetUserId,
+    signalType: params.signalType,
+    payload: params.payload,
+    createdAt: now,
+  };
+
+  const key = getSignalBucketKey(params.callId, params.targetUserId);
+  const existing = (pendingSignals.get(key) || []).filter(
+    (s) => now - s.createdAt <= RTC_SIGNAL_BUFFER_TTL_MS
+  );
+  existing.push(entry);
+  if (existing.length > MAX_BUFFERED_SIGNALS_PER_PEER) {
+    existing.splice(0, existing.length - MAX_BUFFERED_SIGNALS_PER_PEER);
+  }
+  pendingSignals.set(key, existing);
+  return entry;
+}
+
+export function getBufferedRtcSignals(
+  callId: string,
+  targetUserId: string
+): BufferedRtcSignal[] {
+  const now = Date.now();
+  const key = getSignalBucketKey(callId, targetUserId);
+  const existing = pendingSignals.get(key);
+  if (!existing || existing.length === 0) return [];
+
+  const fresh = existing.filter((s) => now - s.createdAt <= RTC_SIGNAL_BUFFER_TTL_MS);
+  if (fresh.length === 0) {
+    pendingSignals.delete(key);
+    return [];
+  }
+  if (fresh.length !== existing.length) {
+    pendingSignals.set(key, fresh);
+  }
+  return [...fresh];
+}
+
+export function getBufferedRtcSignalsForUser(userId: string): BufferedRtcSignal[] {
+  const out: BufferedRtcSignal[] = [];
+  for (const room of activeCalls.values()) {
+    if (room.status === "ended") continue;
+    if (!room.participants.has(userId)) continue;
+    const signals = getBufferedRtcSignals(room.callId, userId);
+    if (signals.length > 0) {
+      out.push(...signals);
+    }
+  }
+  return out;
 }
 
 export function getRoomAudienceUserIds(call: ActiveCallDTO): string[] {
@@ -471,6 +558,15 @@ export function runRealtimeHubGC(now = Date.now()): {
     }
   }
 
+  for (const [key, list] of Array.from(pendingSignals.entries())) {
+    const fresh = list.filter((s) => now - s.createdAt <= RTC_SIGNAL_BUFFER_TTL_MS);
+    if (fresh.length === 0) {
+      pendingSignals.delete(key);
+    } else if (fresh.length !== list.length) {
+      pendingSignals.set(key, fresh);
+    }
+  }
+
   return { expiredPresence, expiredCalls };
 }
 
@@ -490,6 +586,8 @@ export function clearRealtimeHubForTests() {
   presenceMap.clear();
   activeCalls.clear();
   roomCodeIndex.clear();
+  pendingSignals.clear();
+  globalHub.commSignalSeq = 0;
   if (globalHub.commGcTimer) {
     clearInterval(globalHub.commGcTimer);
     globalHub.commGcTimer = null;

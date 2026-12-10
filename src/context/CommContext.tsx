@@ -11,6 +11,7 @@ import React, {
 import type {
   ActiveCallDTO,
   AiIncidentCallDTO,
+  BufferedRtcSignal,
   CallParticipantMediaState,
   CallReactionBurst,
   CommRealtimeEvent,
@@ -21,6 +22,7 @@ import { commRingtone } from "@/lib/comm/ringtone";
 import {
   broadcastCrossTabCallControl,
   subscribeToCommEvents,
+  subscribeToSseOpen,
 } from "@/lib/notifications/notification-events";
 
 export interface CommCurrentUser {
@@ -41,6 +43,7 @@ export interface IncomingMessageToastItem {
 }
 
 interface QueuedRtcSignal {
+  signalId?: string;
   fromUserId: string;
   signalType: "offer" | "answer" | "ice";
   payload: unknown;
@@ -59,6 +62,7 @@ interface CommContextValue {
   remoteStreams: Record<string, MediaStream>;
   peerConnectionStates: Record<string, RTCPeerConnectionState>;
   callConnectedAt: number | null;
+  hasTurnConfigured: boolean;
   localMedia: CallParticipantMediaState;
   callError: string | null;
   clearCallError: () => void;
@@ -130,6 +134,7 @@ interface CommContextValue {
   sendCallReaction: (emoji: string) => Promise<void>;
   switchAudioDevice: (deviceId: string) => Promise<void>;
   switchVideoDevice: (deviceId: string) => Promise<void>;
+  reconnectCallPeers: () => void;
 }
 
 const CommContext = createContext<CommContextValue | null>(null);
@@ -159,6 +164,7 @@ export function CommProvider({
     Record<string, RTCPeerConnectionState>
   >({});
   const [callConnectedAt, setCallConnectedAt] = useState<number | null>(null);
+  const [hasTurnConfigured, setHasTurnConfigured] = useState(false);
   const [localMedia, setLocalMedia] = useState<CallParticipantMediaState>(DEFAULT_MEDIA);
   const [callError, setCallError] = useState<string | null>(null);
   const [reactions, setReactions] = useState<CallReactionBurst[]>([]);
@@ -181,6 +187,7 @@ export function CommProvider({
     useState<AiIncidentCallDTO | null>(null);
 
   const rtcRef = useRef<WebRTCMeshManager | null>(null);
+  const pendingRtcRef = useRef<WebRTCMeshManager | null>(null);
   const activeCallRef = useRef<ActiveCallDTO | null>(null);
   const incomingCallRef = useRef<ActiveCallDTO | null>(null);
   const activeIncidentRef = useRef<AiIncidentCallDTO | null>(null);
@@ -189,6 +196,9 @@ export function CommProvider({
   const reportedConnectedCallIdRef = useRef<string | null>(null);
   const activeConversationIdRef = useRef<string | null>(null);
   const pendingSignalsRef = useRef<Map<string, QueuedRtcSignal[]>>(new Map());
+  const seenSignalIdsRef = useRef<Set<string>>(new Set());
+  const iceServersRef = useRef<RTCIceServer[] | undefined>(undefined);
+  const hasTurnRef = useRef<boolean>(false);
   const activeOsCallNotificationsRef = useRef<Map<string, Notification>>(new Map());
 
   const setActiveConversationId = useCallback((id: string | null) => {
@@ -287,6 +297,18 @@ export function CommProvider({
     [closeOsCallNotification]
   );
 
+  const markSignalSeen = useCallback((signalId?: string) => {
+    if (!signalId) return true;
+    const seen = seenSignalIdsRef.current;
+    if (seen.has(signalId)) return false;
+    if (seen.size >= 500) {
+      const first = seen.values().next().value;
+      if (first) seen.delete(first);
+    }
+    seen.add(signalId);
+    return true;
+  }, []);
+
   const flushPendingSignals = useCallback(
     (callId: string, manager: WebRTCMeshManager) => {
       const queued = pendingSignalsRef.current.get(callId);
@@ -294,18 +316,48 @@ export function CommProvider({
       pendingSignalsRef.current.delete(callId);
 
       const now = Date.now();
-      const fresh = queued.filter((s) => now - s.receivedAt <= 20_000);
-      // Apply SDP offers/answers before buffered ICE candidates
-      fresh.sort((a, b) => {
-        const aIsIce = a.signalType === "ice" ? 1 : 0;
-        const bIsIce = b.signalType === "ice" ? 1 : 0;
-        return aIsIce - bIsIce;
-      });
-      for (const sig of fresh) {
+      const fresh = queued.filter((s) => now - s.receivedAt <= 25_000);
+      // Apply SDP offers/answers before buffered ICE candidates while preserving relative order
+      const sdpSignals = fresh.filter((s) => s.signalType !== "ice");
+      const iceSignals = fresh.filter((s) => s.signalType === "ice");
+      for (const sig of [...sdpSignals, ...iceSignals]) {
+        if (sig.signalId && !markSignalSeen(sig.signalId)) continue;
         void manager.handleIncomingSignal(sig.fromUserId, sig.signalType, sig.payload);
       }
     },
-    []
+    [markSignalSeen]
+  );
+
+  const drainServerSignals = useCallback(
+    async (callId: string, manager: WebRTCMeshManager) => {
+      try {
+        const res = await fetch(
+          `/api/comm/calls/${encodeURIComponent(callId)}/signal`,
+          { cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { signals?: BufferedRtcSignal[] };
+        const signals = data.signals || [];
+        if (signals.length === 0) return;
+        if (activeCallRef.current?.callId !== callId) return;
+
+        const unseen = signals.filter((s) => markSignalSeen(s.signalId));
+        if (unseen.length === 0) return;
+
+        const sdpSignals = unseen.filter((s) => s.signalType !== "ice");
+        const iceSignals = unseen.filter((s) => s.signalType === "ice");
+        for (const sig of [...sdpSignals, ...iceSignals]) {
+          void manager.handleIncomingSignal(
+            sig.fromUserId,
+            sig.signalType,
+            sig.payload
+          );
+        }
+      } catch {
+        // Ignore transient signal replay failure
+      }
+    },
+    [markSignalSeen]
   );
 
   useEffect(() => {
@@ -351,6 +403,10 @@ export function CommProvider({
 
   const cleanupRtcResources = useCallback(() => {
     commRingtone.stopAllTones();
+    if (pendingRtcRef.current) {
+      pendingRtcRef.current.destroy();
+      pendingRtcRef.current = null;
+    }
     if (rtcRef.current) {
       rtcRef.current.destroy();
       rtcRef.current = null;
@@ -362,101 +418,139 @@ export function CommProvider({
     setCallConnectedAt(null);
     reportedConnectedCallIdRef.current = null;
     pendingSignalsRef.current.clear();
+    seenSignalIdsRef.current.clear();
     setLocalMedia(DEFAULT_MEDIA);
     setIsMinimized(false);
     setReactions([]);
   }, []);
 
   const createRtcManager = useCallback(
-    (callId: string) => {
+    (callId: string, options?: { attachImmediately?: boolean }) => {
+      if (pendingRtcRef.current) {
+        pendingRtcRef.current.destroy();
+        pendingRtcRef.current = null;
+      }
       if (rtcRef.current) {
         rtcRef.current.destroy();
         rtcRef.current = null;
       }
 
-      const manager = new WebRTCMeshManager(currentUser.id, {
-        onSendSignal: async (targetUserId, signalType, payload) => {
-          try {
-            await fetch(`/api/comm/calls/${encodeURIComponent(callId)}/signal`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ targetUserId, signalType, payload }),
-            });
-          } catch (err) {
-            console.warn("Signal send failed:", err);
-          }
-        },
-        onLocalStreamChange: (stream) => {
-          setLocalStream(stream);
-        },
-        onLocalScreenStreamChange: (stream) => {
-          setLocalScreenStream(stream);
-        },
-        onRemoteStreamChange: (remoteUserId, stream) => {
-          setRemoteStreams((prev) => {
-            if (!stream) {
-              if (!(remoteUserId in prev)) return prev;
-              const copy = { ...prev };
-              delete copy[remoteUserId];
-              return copy;
-            }
-            return { ...prev, [remoteUserId]: stream };
-          });
-        },
-        onPeerConnectionStateChange: (remoteUserId, state) => {
-          setPeerConnectionStates((prev) => {
-            if (state === "closed") {
-              if (!(remoteUserId in prev)) return prev;
-              const copy = { ...prev };
-              delete copy[remoteUserId];
-              return copy;
-            }
-            if (prev[remoteUserId] === state) return prev;
-            return { ...prev, [remoteUserId]: state };
-          });
+      const manager = new WebRTCMeshManager(
+        currentUser.id,
+        {
+          onSendSignal: async (targetUserId, signalType, payload) => {
+            const maxAttempts = signalType === "ice" ? 1 : 3;
+            const retryDelaysMs = [250, 650];
 
-          if (state === "connected" && activeCallRef.current?.callId === callId) {
-            setCallConnectedAt((prev) => prev ?? Date.now());
-            if (reportedConnectedCallIdRef.current !== callId) {
-              reportedConnectedCallIdRef.current = callId;
-              void fetch(`/api/comm/calls/${encodeURIComponent(callId)}`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ action: "connected" }),
-              })
-                .then((res) => (res.ok ? res.json() : null))
-                .then((data: { call?: ActiveCallDTO; connectedAt?: number } | null) => {
-                  if (data?.call && activeCallRef.current?.callId === callId) {
-                    setActiveCall(data.call);
-                    if (typeof data.call.connectedAt === "number") {
-                      setCallConnectedAt(data.call.connectedAt);
-                    }
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              try {
+                const res = await fetch(
+                  `/api/comm/calls/${encodeURIComponent(callId)}/signal`,
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ targetUserId, signalType, payload }),
                   }
-                })
-                .catch(() => {});
-            }
-          }
-        },
-        onScreenShareStoppedByBrowser: () => {
-          const updated: CallParticipantMediaState = {
-            ...localMediaRef.current,
-            screenSharing: false,
-          };
-          setLocalMedia(updated);
-          void syncServerMedia(callId, updated);
-        },
-        onError: (msg) => {
-          setCallError(msg);
-        },
-      });
+                );
+                if (res.ok) {
+                  return;
+                }
+                const shouldRetry =
+                  attempt < maxAttempts - 1 &&
+                  (res.status >= 500 || res.status === 403 || res.status === 429);
+                if (!shouldRetry) {
+                  return;
+                }
+              } catch (err) {
+                if (attempt >= maxAttempts - 1) {
+                  console.warn("Signal send failed:", err);
+                  return;
+                }
+              }
 
-      rtcRef.current = manager;
+              await new Promise<void>((resolve) =>
+                setTimeout(resolve, retryDelaysMs[attempt] ?? 650)
+              );
+            }
+          },
+          onLocalStreamChange: (stream) => {
+            setLocalStream(stream);
+          },
+          onLocalScreenStreamChange: (stream) => {
+            setLocalScreenStream(stream);
+          },
+          onRemoteStreamChange: (remoteUserId, stream) => {
+            setRemoteStreams((prev) => {
+              if (!stream) {
+                if (!(remoteUserId in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[remoteUserId];
+                return copy;
+              }
+              return { ...prev, [remoteUserId]: stream };
+            });
+          },
+          onPeerConnectionStateChange: (remoteUserId, state) => {
+            setPeerConnectionStates((prev) => {
+              if (state === "closed") {
+                if (!(remoteUserId in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[remoteUserId];
+                return copy;
+              }
+              if (prev[remoteUserId] === state) return prev;
+              return { ...prev, [remoteUserId]: state };
+            });
+
+            if (state === "connected" && activeCallRef.current?.callId === callId) {
+              setCallConnectedAt((prev) => prev ?? Date.now());
+              if (reportedConnectedCallIdRef.current !== callId) {
+                reportedConnectedCallIdRef.current = callId;
+                void fetch(`/api/comm/calls/${encodeURIComponent(callId)}`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "connected" }),
+                })
+                  .then((res) => (res.ok ? res.json() : null))
+                  .then((data: { call?: ActiveCallDTO; connectedAt?: number } | null) => {
+                    if (data?.call && activeCallRef.current?.callId === callId) {
+                      activeCallRef.current = data.call;
+                      setActiveCall(data.call);
+                      if (typeof data.call.connectedAt === "number") {
+                        setCallConnectedAt(data.call.connectedAt);
+                      }
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
+          },
+          onScreenShareStoppedByBrowser: () => {
+            const updated: CallParticipantMediaState = {
+              ...localMediaRef.current,
+              screenSharing: false,
+            };
+            setLocalMedia(updated);
+            void syncServerMedia(callId, updated);
+          },
+          onError: (msg) => {
+            setCallError(msg);
+          },
+        },
+        iceServersRef.current
+      );
+
+      if (options?.attachImmediately === false) {
+        pendingRtcRef.current = manager;
+      } else {
+        rtcRef.current = manager;
+      }
       return manager;
     },
     [currentUser.id, syncServerMedia]
   );
 
-  // Initial unread count & comm preferences sync
+  // Initial unread count, comm preferences & ICE/TURN config prefetch
   useEffect(() => {
     let cancelled = false;
     void fetch("/api/comm/conversations", { cache: "no-store" })
@@ -477,6 +571,19 @@ export function CommProvider({
         if (cancelled || !data?.commSettings) return;
         const synced = commRingtone.setConfig(data.commSettings);
         setCommSettings(synced);
+      })
+      .catch(() => {});
+
+    void fetch("/api/comm/ice-config", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { iceServers?: RTCIceServer[]; hasTurn?: boolean } | null) => {
+        if (cancelled || !data?.iceServers?.length) return;
+        iceServersRef.current = data.iceServers;
+        const turnEnabled = Boolean(data.hasTurn);
+        hasTurnRef.current = turnEnabled;
+        setHasTurnConfigured(turnEnabled);
+        rtcRef.current?.setIceServers(data.iceServers);
+        pendingRtcRef.current?.setIceServers(data.iceServers);
       })
       .catch(() => {});
 
@@ -585,13 +692,16 @@ export function CommProvider({
           closeOsCallNotification(ev.callId);
           if (incomingCallRef.current?.callId === ev.callId) {
             // Accepted from another tab or accepted by host's view
+            incomingCallRef.current = null;
             setIncomingCall(null);
             if (!activeCallRef.current || activeCallRef.current.callId !== ev.callId) {
               commRingtone.stopAllTones();
             }
           }
+          if (!ev.call) break;
           if (activeCallRef.current?.callId === ev.callId) {
             commRingtone.stopAllTones();
+            activeCallRef.current = ev.call;
             setActiveCall(ev.call);
             if (typeof ev.call.connectedAt === "number") {
               setCallConnectedAt((prev) => prev ?? ev.call.connectedAt!);
@@ -603,6 +713,7 @@ export function CommProvider({
         case "call:connected": {
           if (activeCallRef.current?.callId === ev.callId) {
             commRingtone.stopAllTones();
+            activeCallRef.current = ev.call;
             setActiveCall(ev.call);
             setCallConnectedAt((prev) => prev ?? ev.connectedAt);
           }
@@ -611,11 +722,13 @@ export function CommProvider({
         case "call:declined": {
           closeOsCallNotification(ev.callId);
           if (incomingCallRef.current?.callId === ev.callId) {
+            incomingCallRef.current = null;
             setIncomingCall(null);
             commRingtone.stopAllTones();
           }
           if (activeCallRef.current?.callId === ev.callId && ev.ended) {
             setCallError("Call was declined.");
+            activeCallRef.current = null;
             setActiveCall(null);
             cleanupRtcResources();
           }
@@ -624,6 +737,7 @@ export function CommProvider({
         case "call:participant_joined": {
           if (activeCallRef.current?.callId === ev.callId) {
             commRingtone.stopAllTones();
+            activeCallRef.current = ev.call;
             setActiveCall(ev.call);
             if (typeof ev.call.connectedAt === "number") {
               setCallConnectedAt((prev) => prev ?? ev.call.connectedAt!);
@@ -634,6 +748,7 @@ export function CommProvider({
         }
         case "call:participant_left": {
           if (activeCallRef.current?.callId === ev.callId) {
+            activeCallRef.current = ev.call;
             setActiveCall(ev.call);
             rtcRef.current?.syncPeers(ev.call.participants.map((p) => p.userId));
           }
@@ -732,23 +847,32 @@ export function CommProvider({
               activeCallRef.current?.callId === ev.callId &&
               rtcRef.current
             ) {
+              if (ev.signalId && !markSignalSeen(ev.signalId)) break;
               void rtcRef.current.handleIncomingSignal(
                 ev.fromUserId,
                 ev.signalType,
                 ev.payload
               );
             } else {
+              if (ev.signalId && seenSignalIdsRef.current.has(ev.signalId)) break;
               const now = Date.now();
               const existing = (pendingSignalsRef.current.get(ev.callId) || []).filter(
-                (s) => now - s.receivedAt <= 20_000
+                (s) => now - s.receivedAt <= 25_000
               );
+              if (
+                ev.signalId &&
+                existing.some((s) => s.signalId === ev.signalId)
+              ) {
+                break;
+              }
               existing.push({
+                signalId: ev.signalId,
                 fromUserId: ev.fromUserId,
                 signalType: ev.signalType,
                 payload: ev.payload,
                 receivedAt: now,
               });
-              pendingSignalsRef.current.set(ev.callId, existing.slice(-40));
+              pendingSignalsRef.current.set(ev.callId, existing.slice(-60));
             }
           }
           break;
@@ -756,13 +880,53 @@ export function CommProvider({
       }
     });
 
+    const unsubscribeSseOpen = subscribeToSseOpen(() => {
+      const call = activeCallRef.current;
+      const manager = rtcRef.current;
+      if (!call || !manager) return;
+
+      void drainServerSignals(call.callId, manager);
+      void fetch(`/api/comm/calls/${encodeURIComponent(call.callId)}`, {
+        cache: "no-store",
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then(
+          (
+            data: {
+              call?: ActiveCallDTO | null;
+              session?: { status?: string } | null;
+            } | null
+          ) => {
+            if (!data || activeCallRef.current?.callId !== call.callId) return;
+            if (
+              data.session?.status &&
+              ["ended", "missed", "declined"].includes(data.session.status)
+            ) {
+              activeCallRef.current = null;
+              setActiveCall(null);
+              cleanupRtcResources();
+              return;
+            }
+            if (data.call) {
+              activeCallRef.current = data.call;
+              setActiveCall(data.call);
+              rtcRef.current?.syncPeers(data.call.participants.map((p) => p.userId));
+            }
+          }
+        )
+        .catch(() => {});
+    });
+
     return () => {
       unsubscribe();
+      unsubscribeSseOpen();
     };
   }, [
     cleanupRtcResources,
     closeOsCallNotification,
     currentUser.id,
+    drainServerSignals,
+    markSignalSeen,
     refreshUnreadCount,
     showOsNotification,
     syncServerMedia,
@@ -818,7 +982,7 @@ export function CommProvider({
       activeCallRef.current = call;
       setActiveCall(call);
 
-      const manager = createRtcManager(call.callId);
+      const manager = createRtcManager(call.callId, { attachImmediately: false });
       const wantAudio = options?.audioEnabled ?? true;
       const wantVideo = options?.videoEnabled ?? call.mode === "video";
 
@@ -846,9 +1010,15 @@ export function CommProvider({
 
       // Bail out cleanly if user hung up while permission dialog was open
       if (!activeCallRef.current || activeCallRef.current.callId !== call.callId) {
+        if (pendingRtcRef.current === manager) {
+          pendingRtcRef.current = null;
+        }
         manager.destroy();
         return;
       }
+
+      pendingRtcRef.current = null;
+      rtcRef.current = manager;
 
       const nextMedia: CallParticipantMediaState = {
         audioEnabled: actual.audioEnabled,
@@ -862,9 +1032,10 @@ export function CommProvider({
       const latestParticipants = activeCallRef.current.participants || call.participants;
       manager.syncPeers(latestParticipants.map((p) => p.userId));
       flushPendingSignals(call.callId, manager);
+      void drainServerSignals(call.callId, manager);
       void syncServerMedia(call.callId, nextMedia);
     },
-    [createRtcManager, flushPendingSignals, syncServerMedia]
+    [createRtcManager, drainServerSignals, flushPendingSignals, syncServerMedia]
   );
 
   const startConversationCall = useCallback(
@@ -1234,7 +1405,7 @@ export function CommProvider({
       setActiveCall(incoming);
       localMediaRef.current = initialMedia;
       setLocalMedia(initialMedia);
-      const manager = createRtcManager(incoming.callId);
+      const manager = createRtcManager(incoming.callId, { attachImmediately: false });
 
       try {
         const [acceptOutcome, actualMedia] = await Promise.all([
@@ -1258,6 +1429,9 @@ export function CommProvider({
         ]);
 
         if (!activeCallRef.current || activeCallRef.current.callId !== incoming.callId) {
+          if (pendingRtcRef.current === manager) {
+            pendingRtcRef.current = null;
+          }
           manager.destroy();
           return;
         }
@@ -1269,6 +1443,9 @@ export function CommProvider({
           setCallError(acceptOutcome.data.error || "Call is no longer available.");
           return;
         }
+
+        pendingRtcRef.current = null;
+        rtcRef.current = manager;
 
         const confirmedCall = acceptOutcome.data.call;
         activeCallRef.current = confirmedCall;
@@ -1288,6 +1465,7 @@ export function CommProvider({
 
         manager.syncPeers(confirmedCall.participants.map((p) => p.userId));
         flushPendingSignals(confirmedCall.callId, manager);
+        void drainServerSignals(confirmedCall.callId, manager);
         void syncServerMedia(confirmedCall.callId, nextMedia);
       } catch {
         activeCallRef.current = null;
@@ -1303,6 +1481,7 @@ export function CommProvider({
       cleanupRtcResources,
       closeOsCallNotification,
       createRtcManager,
+      drainServerSignals,
       flushPendingSignals,
       syncServerMedia,
     ]
@@ -1462,6 +1641,16 @@ export function CommProvider({
     await rtcRef.current?.switchVideoDevice(deviceId);
   }, []);
 
+  const reconnectCallPeers = useCallback(() => {
+    setCallError(null);
+    const call = activeCallRef.current;
+    const manager = rtcRef.current;
+    if (call && manager) {
+      void drainServerSignals(call.callId, manager);
+      manager.reconnectAllPeers();
+    }
+  }, [drainServerSignals]);
+
   return (
     <CommContext.Provider
       value={{
@@ -1476,6 +1665,7 @@ export function CommProvider({
         remoteStreams,
         peerConnectionStates,
         callConnectedAt,
+        hasTurnConfigured,
         localMedia,
         callError,
         clearCallError,
@@ -1514,6 +1704,7 @@ export function CommProvider({
         sendCallReaction,
         switchAudioDevice,
         switchVideoDevice,
+        reconnectCallPeers,
       }}
     >
       {children}

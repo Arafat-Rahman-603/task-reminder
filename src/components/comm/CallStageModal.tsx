@@ -19,6 +19,7 @@ import {
   MonitorUp,
   Phone,
   PhoneOff,
+  RefreshCw,
   Search,
   Send,
   Settings2,
@@ -29,6 +30,7 @@ import {
   Users,
   Video,
   VideoOff,
+  Volume2,
   X,
 } from "lucide-react";
 import { useComm } from "@/context/CommContext";
@@ -89,12 +91,19 @@ function VideoTile({
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
+    if (stream) {
+      void el.play().catch(() => {});
+    }
+  }, [stream]);
+
+  useEffect(() => {
+    const el = videoRef.current;
     return () => {
-      if (el.srcObject) {
+      if (el?.srcObject) {
         el.srcObject = null;
       }
     };
-  }, [stream]);
+  }, []);
 
   const hasLiveVideo = Boolean(
     stream &&
@@ -118,7 +127,7 @@ function VideoTile({
         ref={videoRef}
         autoPlay
         playsInline
-        muted={isLocal}
+        muted={true}
         className={
           hasLiveVideo
             ? `h-full w-full ${
@@ -198,12 +207,19 @@ function SelfPreviewPip({
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
+    if (stream) {
+      void el.play().catch(() => {});
+    }
+  }, [stream]);
+
+  useEffect(() => {
+    const el = videoRef.current;
     return () => {
-      if (el.srcObject) {
+      if (el?.srcObject) {
         el.srcObject = null;
       }
     };
-  }, [stream]);
+  }, []);
 
   const hasLiveVideo = Boolean(
     stream &&
@@ -249,16 +265,53 @@ function SelfPreviewPip({
   );
 }
 
-function RemoteAudioSink({ stream }: { stream: MediaStream }) {
+function RemoteAudioSink({
+  stream,
+  unlockNonce,
+  onAutoplayBlocked,
+  onPlaying,
+}: {
+  stream: MediaStream;
+  unlockNonce: number;
+  onAutoplayBlocked: () => void;
+  onPlaying: () => void;
+}) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const onBlockedRef = useRef(onAutoplayBlocked);
+  const onPlayingRef = useRef(onPlaying);
+
+  useEffect(() => {
+    onBlockedRef.current = onAutoplayBlocked;
+    onPlayingRef.current = onPlaying;
+  }, [onAutoplayBlocked, onPlaying]);
+
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    if (el.srcObject !== stream) el.srcObject = stream;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.then === "function") {
+      playPromise
+        .then(() => {
+          onPlayingRef.current();
+        })
+        .catch(() => {
+          onBlockedRef.current();
+        });
+    }
+  }, [stream, unlockNonce]);
+
+  useEffect(() => {
+    const el = audioRef.current;
     return () => {
-      if (el.srcObject) el.srcObject = null;
+      if (el?.srcObject) {
+        el.srcObject = null;
+      }
     };
-  }, [stream]);
+  }, []);
+
   return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
 }
 
@@ -268,10 +321,14 @@ function FloatingHeadVideo({ stream }: { stream: MediaStream }) {
     const el = videoRef.current;
     if (!el) return;
     if (el.srcObject !== stream) el.srcObject = stream;
-    return () => {
-      if (el.srcObject) el.srcObject = null;
-    };
+    void el.play().catch(() => {});
   }, [stream]);
+  useEffect(() => {
+    const el = videoRef.current;
+    return () => {
+      if (el?.srcObject) el.srcObject = null;
+    };
+  }, []);
   return <video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-cover" />;
 }
 
@@ -304,9 +361,13 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
     toggleRoomLock,
     kickParticipant,
     muteAllParticipants,
+    reconnectCallPeers,
   } = useComm();
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
+  const [audioUnlockNonce, setAudioUnlockNonce] = useState(0);
+  const [slowConnectElapsed, setSlowConnectElapsed] = useState(false);
   const [upgradedToPro, setUpgradedToPro] = useState(false);
   const [headPos, setHeadPos] = useState<{ x: number; y: number } | null>(null);
   const [snappedSide, setSnappedSide] = useState<"left" | "right">("right");
@@ -380,6 +441,24 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
       window.clearInterval(timer);
     };
   }, [callStatus.showTimer, callStatus.connectedAt]);
+
+  // Show manual Reconnect action if WebRTC stays in "connecting" > 5s
+  useEffect(() => {
+    if (callStatus.phase !== "connecting") {
+      const resetTimer = window.setTimeout(() => setSlowConnectElapsed(false), 0);
+      return () => window.clearTimeout(resetTimer);
+    }
+    const timer = window.setTimeout(() => {
+      setSlowConnectElapsed(true);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [callStatus.phase]);
+
+  const hasUnhealthyPeer = Object.values(peerConnectionStates).some(
+    (s) => s === "failed" || s === "disconnected"
+  );
+  const showReconnectButton =
+    callStatus.phase === "connecting" && (slowConnectElapsed || hasUnhealthyPeer);
 
   const displayElapsed =
     callStatus.showTimer && callStatus.connectedAt !== null ? elapsedSeconds : 0;
@@ -640,8 +719,19 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
     participantsList.some((p) => p.media.videoEnabled || p.media.screenSharing) ||
     Boolean(localStream?.getVideoTracks().some((t) => t.readyState === "live" && t.enabled)) ||
     Object.values(remoteStreams).some((s) =>
-      s.getVideoTracks().some((t) => t.readyState === "live" && t.enabled)
+      s.getVideoTracks().some((t) => t.readyState === "live" && t.enabled && !t.muted)
     );
+
+  const remoteAudioEntries = Object.entries(remoteStreams);
+  const remoteAudioSinks = remoteAudioEntries.map(([uid, stream]) => (
+    <RemoteAudioSink
+      key={uid}
+      stream={stream}
+      unlockNonce={audioUnlockNonce}
+      onAutoplayBlocked={() => setAudioAutoplayBlocked(true)}
+      onPlaying={() => setAudioAutoplayBlocked(false)}
+    />
+  ));
 
   const gridColsClass =
     participantsList.length <= 1
@@ -656,7 +746,6 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
 
   // Minimized Messenger-Style Floating Draggable Circular Call Head
   if (isMinimized) {
-    const remoteAudioEntries = Object.entries(remoteStreams);
     const remoteHeadStream = remotePeer ? remoteStreams[remotePeer.userId] || null : null;
     const remoteHeadHasVideo = Boolean(
       remoteHeadStream &&
@@ -735,9 +824,7 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
 
     return (
       <>
-        {remoteAudioEntries.map(([uid, stream]) => (
-          <RemoteAudioSink key={uid} stream={stream} />
-        ))}
+        {remoteAudioSinks}
         <div
           style={{
             left: resolvedPos.x,
@@ -861,55 +948,69 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-stitch-surface text-on-surface">
-      {/* HEADER BAR: Direct Personal Call vs Professional Meeting Studio */}
-      {!isProfessionalMode ? (
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant/40 bg-surface-container-low/90 px-4 py-3 backdrop-blur-md">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-primary-container/60 px-3 py-1 text-xs font-semibold text-on-primary-container">
-              {activeCall.mode === "video" ? (
-                <Video className="h-3.5 w-3.5" />
-              ) : (
-                <Phone className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {activeCall.mode === "video" ? "Direct Video Call" : "Direct Audio Call"}
+    <>
+      {remoteAudioSinks}
+      <div className="fixed inset-0 z-50 flex flex-col bg-stitch-surface text-on-surface">
+        {/* HEADER BAR: Direct Personal Call vs Professional Meeting Studio */}
+        {!isProfessionalMode ? (
+          <header className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant/40 bg-surface-container-low/90 px-4 py-3 backdrop-blur-md">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-primary-container/60 px-3 py-1 text-xs font-semibold text-on-primary-container">
+                {activeCall.mode === "video" ? (
+                  <Video className="h-3.5 w-3.5" />
+                ) : (
+                  <Phone className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {activeCall.mode === "video" ? "Direct Video Call" : "Direct Audio Call"}
+                </span>
               </span>
-            </span>
 
-            <h2 className="truncate text-sm font-semibold text-on-surface md:text-base">
-              {directPeerName}
-            </h2>
+              <h2 className="truncate text-sm font-semibold text-on-surface md:text-base">
+                {directPeerName}
+              </h2>
 
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-              {statusBadgeText}
-            </span>
-          </div>
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                {statusBadgeText}
+              </span>
+            </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setUpgradedToPro(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface-variant transition hover:bg-surface-container-high hover:text-on-surface"
-              title="Upgrade call to Professional Meeting layout with Notes, Agenda & Invite Search"
-            >
-              <Briefcase className="h-3.5 w-3.5 text-stitch-primary" />
-              <span className="hidden sm:inline">Upgrade to Meet</span>
-            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              {showReconnectButton && (
+                <button
+                  type="button"
+                  onClick={reconnectCallPeers}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-stitch-primary px-2.5 py-1.5 text-xs font-semibold text-on-primary transition hover:opacity-90"
+                  title="Reconnect WebRTC media connection"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Reconnect</span>
+                </button>
+              )}
 
-            <button
-              type="button"
-              onClick={() => setIsMinimized(true)}
-              className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high"
-              title="Minimize call to floating PiP"
-            >
-              <ChevronDown className="h-4 w-4" />
-              <span className="hidden md:inline">Minimize</span>
-            </button>
-          </div>
-        </header>
-      ) : (
+              <button
+                type="button"
+                onClick={() => setUpgradedToPro(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface-variant transition hover:bg-surface-container-high hover:text-on-surface"
+                title="Upgrade call to Professional Meeting layout with Notes, Agenda & Invite Search"
+              >
+                <Briefcase className="h-3.5 w-3.5 text-stitch-primary" />
+                <span className="hidden sm:inline">Upgrade to Meet</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsMinimized(true)}
+                className="inline-flex items-center gap-1 rounded-xl border border-outline-variant/60 bg-surface-container px-2.5 py-1.5 text-xs font-medium text-on-surface transition hover:bg-surface-container-high"
+                title="Minimize call to floating PiP"
+              >
+                <ChevronDown className="h-4 w-4" />
+                <span className="hidden md:inline">Minimize</span>
+              </button>
+            </div>
+          </header>
+        ) : (
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-outline-variant/40 bg-surface-container-low/95 px-4 py-2.5 backdrop-blur-md">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-stitch-primary px-2.5 py-1 text-[11px] font-bold tracking-wider text-on-primary shadow-xs">
@@ -968,6 +1069,18 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {showReconnectButton && (
+              <button
+                type="button"
+                onClick={reconnectCallPeers}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-stitch-primary px-2.5 py-1.5 text-xs font-semibold text-on-primary transition hover:opacity-90"
+                title="Reconnect WebRTC media connection"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Reconnect</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -1120,6 +1233,26 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
                 .join(", ")}
             </span>
           </div>
+        </div>
+      )}
+
+      {/* Browser Autoplay Unlock Prompt */}
+      {audioAutoplayBlocked && (
+        <div className="flex items-center justify-between gap-3 border-b border-outline-variant/40 bg-primary-container px-4 py-2 text-xs text-on-primary-container">
+          <div className="flex items-center gap-2 font-medium">
+            <Volume2 className="h-4 w-4 shrink-0 text-stitch-primary" />
+            <span>Audio blocked by browser — Tap to hear call</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setAudioUnlockNonce((n) => n + 1);
+              setAudioAutoplayBlocked(false);
+            }}
+            className="shrink-0 rounded-xl bg-stitch-primary px-3 py-1 text-xs font-semibold text-on-primary transition hover:opacity-90"
+          >
+            Enable Audio
+          </button>
         </div>
       )}
 
@@ -1958,7 +2091,8 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
           </button>
         )}
       </footer>
-    </div>
+      </div>
+    </>
   );
 }
 

@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getCommAuthSession } from "@/lib/comm/auth-helper";
-import { getActiveCallRoom, isUserParticipantInCall } from "@/lib/comm/realtime-hub";
+import {
+  bufferRtcSignal,
+  getActiveCallRoom,
+  getBufferedRtcSignals,
+  isUserParticipantInCall,
+} from "@/lib/comm/realtime-hub";
 import { publishCommEvent } from "@/lib/notifications/sse-service";
 
 export const dynamic = "force-dynamic";
@@ -11,6 +16,38 @@ const SignalSchema = z.object({
   signalType: z.enum(["offer", "answer", "ice"]),
   payload: z.unknown(),
 });
+
+export async function GET(
+  req: NextRequest,
+  context: { params: Promise<{ callId: string }> }
+) {
+  try {
+    const session = await getCommAuthSession(req);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { callId } = await context.params;
+    const room = getActiveCallRoom(callId);
+    if (!room) {
+      return NextResponse.json({ error: "Active call not found" }, { status: 404 });
+    }
+
+    const userId = session.user.id;
+    if (!isUserParticipantInCall(room.callId, userId)) {
+      return NextResponse.json(
+        { error: "Must be an active call participant" },
+        { status: 403 }
+      );
+    }
+
+    const signals = getBufferedRtcSignals(room.callId, userId);
+    return NextResponse.json({ signals });
+  } catch (error) {
+    console.error("GET /api/comm/calls/[callId]/signal error:", error);
+    return NextResponse.json({ error: "Failed to fetch buffered signals" }, { status: 500 });
+  }
+}
 
 export async function POST(
   req: NextRequest,
@@ -54,8 +91,7 @@ export async function POST(
       );
     }
 
-    await publishCommEvent(targetUserId, {
-      type: "rtc:signal",
+    const buffered = bufferRtcSignal({
       callId: room.callId,
       fromUserId: senderId,
       targetUserId,
@@ -63,7 +99,21 @@ export async function POST(
       payload,
     });
 
-    return NextResponse.json({ ok: true });
+    const delivered = publishCommEvent(targetUserId, {
+      type: "rtc:signal",
+      signalId: buffered.signalId,
+      callId: room.callId,
+      fromUserId: senderId,
+      targetUserId,
+      signalType,
+      payload,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      signalId: buffered.signalId,
+      delivered,
+    });
   } catch (error) {
     console.error("POST /api/comm/calls/[callId]/signal error:", error);
     return NextResponse.json({ error: "Signaling relay failed" }, { status: 500 });

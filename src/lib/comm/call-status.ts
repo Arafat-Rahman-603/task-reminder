@@ -129,11 +129,26 @@ export function deriveCallStatusInfo(params: {
     const hasWebRtcPeerConnected = otherParticipants.some(
       (p) => peerConnectionStates?.[p.userId] === "connected"
     );
+    const knownPeerStates = otherParticipants
+      .map((p) => peerConnectionStates?.[p.userId])
+      .filter((s): s is string => Boolean(s));
+    const hasFailedOrDisconnected = knownPeerStates.some(
+      (s) => s === "failed" || s === "disconnected"
+    );
     const effectiveConnectedAt = call.connectedAt ?? localConnectedAt ?? null;
-    if (
-      (hasWebRtcPeerConnected || call.connectedAt != null || localConnectedAt != null) &&
-      effectiveConnectedAt !== null
-    ) {
+
+    if (hasWebRtcPeerConnected) {
+      return {
+        phase: "connected",
+        label: "Connected",
+        compactLabel: "Connected",
+        showTimer: true,
+        connectedAt: effectiveConnectedAt ?? Date.now(),
+        calleeOnline,
+      };
+    }
+
+    if (peerConnectionStates === undefined && effectiveConnectedAt !== null) {
       return {
         phase: "connected",
         label: "Connected",
@@ -144,10 +159,11 @@ export function deriveCallStatusInfo(params: {
       };
     }
 
+    const isReconnecting = hasFailedOrDisconnected || effectiveConnectedAt !== null;
     return {
       phase: "connecting",
-      label: "Connecting...",
-      compactLabel: "Connecting",
+      label: isReconnecting ? "Reconnecting..." : "Connecting...",
+      compactLabel: isReconnecting ? "Reconnecting" : "Connecting",
       showTimer: false,
       connectedAt: null,
       calleeOnline,

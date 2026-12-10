@@ -11,6 +11,7 @@ import {
 } from "@/lib/notifications/sse-service";
 import {
   getActiveCallsForUser,
+  getBufferedRtcSignalsForUser,
   markUserOffline,
   touchUserPresence,
 } from "@/lib/comm/realtime-hub";
@@ -82,6 +83,19 @@ export async function GET(req: Request) {
         ) {
           publishCommEvent(userId, { type: "call:incoming", call });
         }
+      }
+
+      // Replay any recently buffered WebRTC signals if the user reconnected mid-handshake
+      for (const sig of getBufferedRtcSignalsForUser(userId)) {
+        publishCommEvent(userId, {
+          type: "rtc:signal",
+          signalId: sig.signalId,
+          callId: sig.callId,
+          fromUserId: sig.fromUserId,
+          targetUserId: sig.targetUserId,
+          signalType: sig.signalType,
+          payload: sig.payload,
+        });
       }
 
       heartbeatTimer = setInterval(() => {

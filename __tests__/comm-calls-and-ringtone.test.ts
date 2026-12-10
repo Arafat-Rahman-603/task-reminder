@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import { NextRequest } from "next/server";
@@ -22,7 +23,7 @@ import {
 } from "@/lib/comm/call-status";
 import { registerSSEClient } from "@/lib/notifications/sse-service";
 import { getCommAuthSession } from "@/lib/comm/auth-helper";
-import { getFreeIceServers } from "@/lib/comm/webrtc-engine";
+import { getFreeIceServers, WebRTCMeshManager } from "@/lib/comm/webrtc-engine";
 import { serializeMessages } from "@/lib/comm/server-helpers";
 
 const mockSendPushNotification = jest.fn().mockResolvedValue(null);
@@ -72,6 +73,11 @@ import {
   GET as getCallDetails,
   POST as callAction,
 } from "@/app/api/comm/calls/[callId]/route";
+import {
+  GET as getCallSignals,
+  POST as sendCallSignal,
+} from "@/app/api/comm/calls/[callId]/signal/route";
+import { GET as getIceConfig } from "@/app/api/comm/ice-config/route";
 import { PATCH as patchCommPrefs } from "@/app/api/comm/preferences/route";
 import {
   POST as uploadRingtone,
@@ -1338,6 +1344,348 @@ describe("Comm Calls, Hangup, 1-Click Join, Direct vs Professional Meet, Custom 
       ]);
       expect(dtos[0].callMetadata?.status).toBe("missed");
       expect(dtos[1].callMetadata?.status).toBe("ended");
+    });
+
+    it("buffers WebRTC signals on POST and replays missed signals on GET while enforcing participant ACL", async () => {
+      const convId = await createAcceptedDirectConversation(alice, bob);
+
+      setSessionUser(alice);
+      const startRes = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          conversationId: convId,
+          mode: "audio",
+        })
+      );
+      expect(startRes.status).toBe(201);
+      const { call } = await startRes.json();
+
+      // Bob accepts so both Alice and Bob are active call participants
+      setSessionUser(bob);
+      const acceptRes = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}`, "POST", {
+          action: "accept",
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(acceptRes.status).toBe(200);
+
+      // Bob has no SSE connected yet -> delivered: false, but signal is buffered with signalId
+      setSessionUser(alice);
+      const offerRes = await sendCallSignal(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}/signal`, "POST", {
+          targetUserId: bob._id.toString(),
+          signalType: "offer",
+          payload: { type: "offer", sdp: "v=0-offer" },
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(offerRes.status).toBe(200);
+      const offerJson = await offerRes.json();
+      expect(offerJson.ok).toBe(true);
+      expect(typeof offerJson.signalId).toBe("string");
+      expect(offerJson.delivered).toBe(false);
+
+      const iceRes = await sendCallSignal(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}/signal`, "POST", {
+          targetUserId: bob._id.toString(),
+          signalType: "ice",
+          payload: { candidate: "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host" },
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(iceRes.status).toBe(200);
+
+      // Charlie (non-participant) receives 403 on GET /signal
+      setSessionUser(charlie);
+      const charlieSignals = await getCallSignals(
+        new NextRequest(`http://localhost/api/comm/calls/${call.callId}/signal`),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(charlieSignals.status).toBe(403);
+
+      // Bob fetches missed signals via GET /signal
+      setSessionUser(bob);
+      const bobSignalsRes = await getCallSignals(
+        new NextRequest(`http://localhost/api/comm/calls/${call.callId}/signal`),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(bobSignalsRes.status).toBe(200);
+      const bobSignalsJson = await bobSignalsRes.json();
+      expect(bobSignalsJson.signals).toHaveLength(2);
+      expect(bobSignalsJson.signals[0].signalId).toBe(offerJson.signalId);
+      expect(bobSignalsJson.signals[0].signalType).toBe("offer");
+      expect(bobSignalsJson.signals[1].signalType).toBe("ice");
+
+      // Clean up call
+      setSessionUser(alice);
+      await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}`, "POST", {
+          action: "end",
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+    });
+
+    it("GET /api/comm/ice-config requires auth, returns STUN defaults, and mints Coturn HMAC credentials", async () => {
+      setSessionUser(null);
+      const unauthRes = await getIceConfig(
+        new NextRequest("http://localhost/api/comm/ice-config")
+      );
+      expect(unauthRes.status).toBe(401);
+
+      const prevCoturnUrls = process.env.COTURN_URLS;
+      const prevCoturnSecret = process.env.COTURN_SECRET;
+      try {
+        delete process.env.COTURN_URLS;
+        delete process.env.COTURN_SECRET;
+
+        setSessionUser(alice);
+        const stunOnlyRes = await getIceConfig(
+          new NextRequest("http://localhost/api/comm/ice-config")
+        );
+        expect(stunOnlyRes.status).toBe(200);
+        const stunOnlyJson = await stunOnlyRes.json();
+        expect(stunOnlyJson.iceServers[0].urls).toEqual([
+          "stun:stun.l.google.com:19302",
+          "stun:stun.cloudflare.com:3478",
+        ]);
+
+        process.env.COTURN_URLS = "turn:turn.example.com:3478,turns:turn.example.com:5349";
+        process.env.COTURN_SECRET = "super-secret-coturn-key";
+
+        const turnRes = await getIceConfig(
+          new NextRequest("http://localhost/api/comm/ice-config")
+        );
+        expect(turnRes.status).toBe(200);
+        const turnJson = await turnRes.json();
+        expect(turnJson.hasTurn).toBe(true);
+        const coturnEntry = turnJson.iceServers.find(
+          (s: { username?: string }) =>
+            typeof s.username === "string" && s.username.endsWith(`:${alice._id.toString()}`)
+        );
+        expect(coturnEntry).toBeDefined();
+        expect(coturnEntry.urls).toEqual([
+          "turn:turn.example.com:3478",
+          "turns:turn.example.com:5349",
+        ]);
+        const expectedCred = crypto
+          .createHmac("sha1", "super-secret-coturn-key")
+          .update(coturnEntry.username)
+          .digest("base64");
+        expect(coturnEntry.credential).toBe(expectedCred);
+      } finally {
+        if (prevCoturnUrls === undefined) delete process.env.COTURN_URLS;
+        else process.env.COTURN_URLS = prevCoturnUrls;
+        if (prevCoturnSecret === undefined) delete process.env.COTURN_SECRET;
+        else process.env.COTURN_SECRET = prevCoturnSecret;
+      }
+    });
+
+    it("deriveCallStatusInfo never shows Connected when local peerConnectionStates is connecting, disconnected, or failed", () => {
+      const activeCallWithConnectedAt = {
+        status: "active" as const,
+        hostId: "host-1",
+        isGroup: false,
+        invitedUserIds: ["peer-1"],
+        invitedOnlineUserIds: ["peer-1"],
+        calleeOnline: true,
+        answeredAt: 2000,
+        connectedAt: 3000,
+        participants: [
+          {
+            userId: "host-1",
+            name: "Alice",
+            joinedAt: 1000,
+            media: {
+              audioEnabled: true,
+              videoEnabled: false,
+              screenSharing: false,
+              handRaised: false,
+            },
+          },
+          {
+            userId: "peer-1",
+            name: "Bob",
+            joinedAt: 2000,
+            media: {
+              audioEnabled: true,
+              videoEnabled: false,
+              screenSharing: false,
+              handRaised: false,
+            },
+          },
+        ],
+      };
+
+      const connectingEvenWithTimestamp = deriveCallStatusInfo({
+        call: activeCallWithConnectedAt,
+        currentUserId: "host-1",
+        peerConnectionStates: { "peer-1": "connecting" },
+        localConnectedAt: 3000,
+        requireWebRtc: true,
+      });
+      expect(connectingEvenWithTimestamp.phase).toBe("connecting");
+      expect(connectingEvenWithTimestamp.showTimer).toBe(false);
+
+      const disconnectedState = deriveCallStatusInfo({
+        call: activeCallWithConnectedAt,
+        currentUserId: "host-1",
+        peerConnectionStates: { "peer-1": "disconnected" },
+        localConnectedAt: 3000,
+        requireWebRtc: true,
+      });
+      expect(disconnectedState.phase).toBe("connecting");
+      expect(disconnectedState.label).toBe("Reconnecting...");
+      expect(disconnectedState.showTimer).toBe(false);
+
+      const failedState = deriveCallStatusInfo({
+        call: activeCallWithConnectedAt,
+        currentUserId: "host-1",
+        peerConnectionStates: { "peer-1": "failed" },
+        localConnectedAt: 3000,
+        requireWebRtc: true,
+      });
+      expect(failedState.phase).toBe("connecting");
+      expect(failedState.label).toBe("Reconnecting...");
+      expect(failedState.showTimer).toBe(false);
+    });
+
+    it("WebRTCMeshManager uses deterministic offerer, serializes signals, and rolls back polite offer glare", async () => {
+      const globalAny = globalThis as unknown as {
+        RTCPeerConnection?: unknown;
+        MediaStream?: unknown;
+      };
+      const origRtc = globalAny.RTCPeerConnection;
+      const origStream = globalAny.MediaStream;
+
+      const opsLog: string[] = [];
+
+      class MockMediaStream {
+        private tracks: unknown[] = [];
+        constructor(tracks: unknown[] = []) {
+          this.tracks = [...tracks];
+        }
+        getTracks() {
+          return this.tracks;
+        }
+        getAudioTracks() {
+          return [];
+        }
+        getVideoTracks() {
+          return [];
+        }
+        addTrack(t: unknown) {
+          this.tracks.push(t);
+        }
+        removeTrack(t: unknown) {
+          this.tracks = this.tracks.filter((x) => x !== t);
+        }
+      }
+
+      class MockRTCPeerConnection {
+        signalingState: RTCSignalingState = "stable";
+        connectionState: RTCPeerConnectionState = "new";
+        iceConnectionState: RTCIceConnectionState = "new";
+        localDescription: { type: string; sdp: string; toJSON: () => unknown } | null = null;
+        remoteDescription: RTCSessionDescriptionInit | null = null;
+        onicecandidate: ((ev: unknown) => void) | null = null;
+        ontrack: ((ev: unknown) => void) | null = null;
+        onnegotiationneeded: (() => void) | null = null;
+        oniceconnectionstatechange: (() => void) | null = null;
+        onconnectionstatechange: (() => void) | null = null;
+
+        addTrack() {}
+        addTransceiver() {}
+        getTransceivers() {
+          return [];
+        }
+        setConfiguration() {}
+        close() {
+          this.connectionState = "closed";
+          this.iceConnectionState = "closed";
+        }
+        async createOffer() {
+          return { type: "offer", sdp: "v=0-ice-restart" };
+        }
+        async setLocalDescription(desc?: { type?: string; sdp?: string }) {
+          if (desc?.type === "rollback") {
+            opsLog.push("rollback");
+            this.signalingState = "stable";
+            this.localDescription = null;
+            return;
+          }
+          if (this.signalingState === "have-remote-offer") {
+            opsLog.push("setLocal(answer)");
+            this.signalingState = "stable";
+            const d = { type: "answer", sdp: "v=0-answer" };
+            this.localDescription = { ...d, toJSON: () => d };
+            return;
+          }
+          opsLog.push("setLocal(offer)");
+          this.signalingState = "have-local-offer";
+          const d = { type: desc?.type || "offer", sdp: desc?.sdp || "v=0-offer" };
+          this.localDescription = { ...d, toJSON: () => d };
+        }
+        async setRemoteDescription(desc: RTCSessionDescriptionInit) {
+          opsLog.push(`setRemote(${desc.type})`);
+          await new Promise((r) => setTimeout(r, 10));
+          this.remoteDescription = desc;
+          this.signalingState = desc.type === "offer" ? "have-remote-offer" : "stable";
+        }
+        async addIceCandidate(c: RTCIceCandidateInit) {
+          opsLog.push(`addIce(${c.candidate})`);
+        }
+      }
+
+      globalAny.MediaStream = MockMediaStream;
+      globalAny.RTCPeerConnection = MockRTCPeerConnection;
+
+      try {
+        const sentSignals: Array<{ targetUserId: string; signalType: string }> = [];
+        // "user-a" < "user-z" -> polite = true
+        const politeManager = new WebRTCMeshManager("user-a", {
+          onSendSignal: (targetUserId, signalType) => {
+            sentSignals.push({ targetUserId, signalType });
+          },
+          onLocalStreamChange: () => {},
+          onLocalScreenStreamChange: () => {},
+          onRemoteStreamChange: () => {},
+        });
+
+        const peerState = politeManager.ensurePeer("user-z")!;
+        expect(peerState.polite).toBe(true);
+
+        // Polite peer skips initial onnegotiationneeded so it won't glare with impolite peer
+        peerState.pc.onnegotiationneeded?.(new Event("negotiationneeded"));
+        await new Promise((r) => setTimeout(r, 20));
+        expect(sentSignals).toHaveLength(0);
+
+        // Simulate rare collision where polite peer already created a local offer, then receives remote offer + ICE concurrently
+        await peerState.pc.setLocalDescription();
+        expect(peerState.pc.signalingState).toBe("have-local-offer");
+
+        await Promise.all([
+          politeManager.handleIncomingSignal("user-z", "offer", {
+            type: "offer",
+            sdp: "v=0-remote-offer",
+          }),
+          politeManager.handleIncomingSignal("user-z", "ice", {
+            candidate: "candidate:queued-1",
+            sdpMid: "0",
+          }),
+        ]);
+
+        expect(opsLog).toContain("rollback");
+        expect(opsLog).toContain("setRemote(offer)");
+        expect(opsLog).toContain("setLocal(answer)");
+        expect(opsLog).toContain("addIce(candidate:queued-1)");
+        expect(sentSignals.some((s) => s.signalType === "answer")).toBe(true);
+
+        politeManager.destroy();
+      } finally {
+        globalAny.RTCPeerConnection = origRtc;
+        globalAny.MediaStream = origStream;
+      }
     });
   });
 });

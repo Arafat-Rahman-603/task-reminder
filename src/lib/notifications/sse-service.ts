@@ -90,20 +90,26 @@ export interface SSEEventPayload {
   [key: string]: unknown;
 }
 
-function enqueueToUser(userId: string, eventName: string, payloadObj: Record<string, unknown>) {
+function enqueueToUser(
+  userId: string,
+  eventName: string,
+  payloadObj: Record<string, unknown>
+): boolean {
   const key = userId.toString();
   const userControllers = clients.get(key);
   if (!userControllers || userControllers.size === 0) {
-    return;
+    return false;
   }
 
   const raw = `event: ${eventName}\ndata: ${JSON.stringify(payloadObj)}\n\n`;
   const bytes = TEXT_ENCODER.encode(raw);
   const staleControllers: ReadableStreamDefaultController[] = [];
+  let delivered = 0;
 
   for (const controller of userControllers) {
     try {
       controller.enqueue(bytes);
+      delivered += 1;
     } catch {
       staleControllers.push(controller);
     }
@@ -115,6 +121,7 @@ function enqueueToUser(userId: string, eventName: string, payloadObj: Record<str
   if (userControllers.size === 0) {
     clients.delete(key);
   }
+  return delivered > 0;
 }
 
 /**
@@ -130,8 +137,8 @@ export function notifyUserViaSSE(userId: string, event: SSEEventPayload) {
 /**
  * Publish a real-time Messaging / Call / WebRTC signaling event to a single user.
  */
-export function publishCommEvent(userId: string, event: Record<string, unknown>) {
-  enqueueToUser(userId, "comm", event);
+export function publishCommEvent(userId: string, event: Record<string, unknown>): boolean {
+  return enqueueToUser(userId, "comm", event);
 }
 
 /**

@@ -206,6 +206,16 @@ export interface AiIncidentCallDTO {
   createdAt: string;
 }
 
+export interface BufferedRtcSignal {
+  signalId: string;
+  callId: string;
+  fromUserId: string;
+  targetUserId: string;
+  signalType: "offer" | "answer" | "ice";
+  payload: unknown;
+  createdAt: number;
+}
+
 export type CommRealtimeEvent =
   | {
       type: "chat:message";
@@ -337,6 +347,7 @@ export type CommRealtimeEvent =
     }
   | {
       type: "rtc:signal";
+      signalId?: string;
       callId: string;
       fromUserId: string;
       targetUserId: string;

@@ -9,12 +9,38 @@ import type { CommRealtimeEvent } from "@/lib/comm/types";
 
 export const NOTIFICATION_EVENT_NAME = "manageo:notification-update";
 export const COMM_EVENT_NAME = "manageo:comm-event";
+export const SSE_OPEN_EVENT_NAME = "manageo:sse-open";
 export const BROADCAST_CHANNEL_NAME = "manageo-notifications";
 
 let broadcastChannelInstance: BroadcastChannel | null = null;
 let eventSourceInstance: EventSource | null = null;
 let sseReconnectTimer: NodeJS.Timeout | null = null;
 let sseReconnectAttempts = 0;
+let sseLifecycleListenersRegistered = false;
+
+function ensureSseLifecycleListeners() {
+  if (sseLifecycleListenersRegistered || typeof window === "undefined") return;
+  sseLifecycleListenersRegistered = true;
+
+  const reconnectIfClosed = () => {
+    if (
+      !eventSourceInstance ||
+      eventSourceInstance.readyState === EventSource.CLOSED
+    ) {
+      sseReconnectAttempts = 0;
+      initNotificationSSE();
+    }
+  };
+
+  window.addEventListener("online", reconnectIfClosed);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        reconnectIfClosed();
+      }
+    });
+  }
+}
 
 /**
  * Initialize or reuse the singleton SSE connection for real-time notifications, chat, and calls.
@@ -22,6 +48,7 @@ let sseReconnectAttempts = 0;
  */
 export function initNotificationSSE() {
   if (typeof window === "undefined" || !("EventSource" in window)) return;
+  ensureSseLifecycleListeners();
 
   if (
     eventSourceInstance &&
@@ -42,6 +69,11 @@ export function initNotificationSSE() {
 
     es.onopen = () => {
       sseReconnectAttempts = 0;
+      try {
+        window.dispatchEvent(new CustomEvent(SSE_OPEN_EVENT_NAME));
+      } catch {
+        // ignore
+      }
     };
 
     es.addEventListener("notification", () => {
@@ -65,8 +97,8 @@ export function initNotificationSSE() {
       es.close();
       eventSourceInstance = null;
 
-      // Reconnect with exponential backoff (2s up to 30s)
-      const delay = Math.min(2000 * Math.pow(1.5, sseReconnectAttempts), 30000);
+      // Reconnect quickly with exponential backoff (800ms up to 15s)
+      const delay = Math.min(800 * Math.pow(1.5, sseReconnectAttempts), 15000);
       sseReconnectAttempts++;
       sseReconnectTimer = setTimeout(() => {
         initNotificationSSE();
@@ -125,6 +157,17 @@ export function broadcastCrossTabCallControl(
   } catch {
     // ignore
   }
+}
+
+export function subscribeToSseOpen(listener: () => void): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+  const handler = () => listener();
+  window.addEventListener(SSE_OPEN_EVENT_NAME, handler);
+  return () => {
+    window.removeEventListener(SSE_OPEN_EVENT_NAME, handler);
+  };
 }
 
 /**
