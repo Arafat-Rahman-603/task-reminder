@@ -2,7 +2,7 @@ import type { LucideIcon } from "lucide-react";
 import { 
   LayoutDashboard, Sun, CheckSquare, Calendar, Target,
   Wallet, Lightbulb, FolderOpen, PieChart,
-  BookOpen, Book, RotateCw, PlaySquare, FileText, Users, Receipt, Lock
+  BookOpen, Book, RotateCw, PlaySquare, FileText, Users, Receipt, Lock, MessageSquare
 } from "lucide-react";
 
 export type ModuleCategory = "System" | "Productivity" | "Money" | "Personal";
@@ -222,6 +222,18 @@ export const SYSTEM_MODULES: Record<string, SystemModule> = {
     description: "Secure, encrypted storage for secrets",
     defaultEnabled: true,
     supportsQuickAdd: true,
+    supportsDashboardWidget: false,
+    implemented: true,
+  },
+  messages: {
+    id: "messages",
+    label: "Messages & Meet",
+    icon: MessageSquare,
+    route: "/dashboard/messages",
+    category: "Productivity",
+    description: "Real-time direct & group messaging, audio/video calls, and screen sharing",
+    defaultEnabled: true,
+    supportsQuickAdd: false,
     supportsDashboardWidget: false,
     implemented: true,
   }

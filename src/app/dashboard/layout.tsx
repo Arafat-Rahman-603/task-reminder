@@ -19,6 +19,8 @@ import { AppLockGuard } from "@/components/security/AppLockGuard";
 import { UploadProvider } from "@/context/UploadContext";
 import { BackgroundUploadWidget } from "@/components/ui/BackgroundUploadWidget";
 import { AiAssistantWidget } from "@/components/ai/AiAssistantWidget";
+import { CommProvider } from "@/context/CommContext";
+import { GlobalCallLayer } from "@/components/comm/GlobalCallLayer";
 import { getNoIndexMetadata } from "@/lib/seo/metadata";
 
 function maskEmailAddress(email?: string | null): string | undefined {
@@ -156,9 +158,17 @@ export default async function DashboardLayout({
           skipInitialFetch
         >
           <UploadProvider>
-            {/* Use 100dvh so mobile browser chrome collapse/expand doesn't break layout */}
-            {/* overflow-hidden on container + overflow-y-auto on main = one predictable scroll surface */}
-            <div className="flex w-full overflow-hidden bg-stitch-background text-on-surface font-sans selection:bg-stitch-primary/20 selection:text-stitch-primary" style={{ height: "100dvh" }}>
+            <CommProvider
+              currentUser={{
+                id: userId || "",
+                name: (user as { name?: string }).name || "User",
+                email: (user as { email?: string }).email || "",
+                avatarUrl: (user as { avatarUrl?: string }).avatarUrl,
+              }}
+            >
+              {/* Use 100dvh so mobile browser chrome collapse/expand doesn't break layout */}
+              {/* overflow-hidden on container + overflow-y-auto on main = one predictable scroll surface */}
+              <div className="flex w-full overflow-hidden bg-stitch-background text-on-surface font-sans selection:bg-stitch-primary/20 selection:text-stitch-primary" style={{ height: "100dvh" }}>
               <CommandMenu userModules={userModulesMap} />
               {/* Desktop sidebar */}
               <Sidebar
@@ -218,7 +228,10 @@ export default async function DashboardLayout({
                 initialAiSettings={initialAiSettings}
                 hasServerEnvKey={hasServerEnvKey}
               />
+              {/* Global Incoming Call Dialog + Floating/Fullscreen Call Stage */}
+              <GlobalCallLayer />
             </div>
+            </CommProvider>
           </UploadProvider>
         </SectionSecurityProvider>
       </AppLockGuard>

@@ -1,8 +1,16 @@
-export const dynamic = 'force-dynamic';
+export const dynamic = "force-dynamic";
 
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
-import { registerSSEClient } from "@/lib/notifications/sse-service";
+import {
+  getConnectedSSEUserIds,
+  isUserConnectedSSE,
+  publishCommEventToMany,
+  registerSSEClient,
+} from "@/lib/notifications/sse-service";
+import { markUserOffline, touchUserPresence } from "@/lib/comm/realtime-hub";
+
+const KEEPALIVE_BYTES = new TextEncoder().encode(": keepalive\n\n");
 
 export async function GET(req: Request) {
   const session = await getServerSession(authOptions);
@@ -23,37 +31,64 @@ export async function GET(req: Request) {
 
   let unregister: (() => void) | null = null;
   let heartbeatTimer: NodeJS.Timeout | null = null;
+  let cleanedUp = false;
+
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (unregister) {
+      unregister();
+      unregister = null;
+    }
+    if (!isUserConnectedSSE(userId)) {
+      markUserOffline(userId);
+      publishCommEventToMany(
+        getConnectedSSEUserIds(),
+        { type: "presence:update", userId, online: false },
+        userId
+      );
+    }
+  };
 
   const stream = new ReadableStream({
     start(controller) {
+      const wasOnline = isUserConnectedSSE(userId);
       unregister = registerSSEClient(userId, controller);
+      touchUserPresence(userId);
 
-      // Keep-alive heartbeat every 25 seconds
+      if (!wasOnline) {
+        publishCommEventToMany(
+          getConnectedSSEUserIds(),
+          { type: "presence:update", userId, online: true },
+          userId
+        );
+      }
+
       heartbeatTimer = setInterval(() => {
         try {
-          controller.enqueue(new TextEncoder().encode(": keepalive\n\n"));
+          controller.enqueue(KEEPALIVE_BYTES);
+          touchUserPresence(userId);
         } catch {
-          if (heartbeatTimer) clearInterval(heartbeatTimer);
+          cleanup();
         }
-      }, 25000);
+      }, 25_000);
     },
     cancel() {
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
-      if (unregister) unregister();
+      cleanup();
     },
   });
 
-  // Handle client abort / disconnect
-  req.signal.addEventListener("abort", () => {
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
-    if (unregister) unregister();
-  });
+  req.signal.addEventListener("abort", cleanup);
 
   return new Response(stream, {
     headers: {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
-      "Connection": "keep-alive",
+      Connection: "keep-alive",
       "X-Accel-Buffering": "no",
     },
   });

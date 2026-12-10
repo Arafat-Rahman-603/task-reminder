@@ -1,0 +1,238 @@
+export interface CommAttachment {
+  url: string;
+  publicId: string;
+  resourceType?: string;
+  originalFilename?: string;
+}
+
+export interface CommUserSummary {
+  id: string;
+  name: string;
+  email: string;
+  avatarUrl?: string;
+  online: boolean;
+  isTeammate?: boolean;
+}
+
+export interface CommConversationParticipant {
+  userId: string;
+  name: string;
+  email: string;
+  avatarUrl?: string;
+  online: boolean;
+  role: "admin" | "member";
+  lastReadAt: string;
+  muted: boolean;
+  pinned: boolean;
+}
+
+export interface CommLastMessageSummary {
+  messageId: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  type: "text" | "attachment" | "call" | "system";
+  createdAt: string;
+}
+
+export interface CommConversationDTO {
+  id: string;
+  type: "direct" | "group";
+  name: string;
+  description?: string;
+  avatarColor?: string;
+  workspaceId?: string;
+  createdBy: string;
+  participants: CommConversationParticipant[];
+  lastMessage?: CommLastMessageSummary;
+  lastMessageAt: string;
+  unreadCount: number;
+  activeCall?: ActiveCallDTO | null;
+}
+
+export interface CommReactionDTO {
+  emoji: string;
+  userIds: string[];
+}
+
+export interface CommMessageDTO {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatarUrl?: string;
+  type: "text" | "attachment" | "call" | "system";
+  content: string;
+  attachments: CommAttachment[];
+  replyTo?: {
+    messageId: string;
+    senderName: string;
+    preview: string;
+  };
+  reactions: CommReactionDTO[];
+  readBy: Array<{ userId: string; readAt: string }>;
+  callMetadata?: {
+    callId: string;
+    roomCode?: string;
+    mode: "audio" | "video";
+    status: "ringing" | "active" | "ended" | "missed" | "declined";
+    durationSeconds?: number;
+    participantCount?: number;
+  };
+  editedAt?: string | null;
+  isDeleted: boolean;
+  createdAt: string;
+}
+
+export interface CallParticipantMediaState {
+  audioEnabled: boolean;
+  videoEnabled: boolean;
+  screenSharing: boolean;
+  handRaised: boolean;
+}
+
+export interface CallParticipantDTO {
+  userId: string;
+  name: string;
+  avatarUrl?: string;
+  joinedAt: number;
+  media: CallParticipantMediaState;
+}
+
+export interface ActiveCallDTO {
+  callId: string;
+  roomCode: string;
+  conversationId?: string;
+  title: string;
+  mode: "audio" | "video";
+  isGroup: boolean;
+  hostId: string;
+  hostName: string;
+  status: "ringing" | "active" | "ended";
+  startedAt: number;
+  participants: CallParticipantDTO[];
+  invitedUserIds: string[];
+}
+
+export interface CallHistoryDTO {
+  id: string;
+  roomCode: string;
+  conversationId?: string;
+  title: string;
+  mode: "audio" | "video";
+  isGroup: boolean;
+  hostId: string;
+  status: "ringing" | "active" | "ended" | "missed" | "declined";
+  startedAt: string;
+  endedAt?: string | null;
+  durationSeconds: number;
+  participantCount: number;
+}
+
+export interface CallReactionBurst {
+  id: string;
+  userId: string;
+  userName: string;
+  emoji: string;
+  timestamp: number;
+}
+
+export type CommRealtimeEvent =
+  | {
+      type: "chat:message";
+      conversationId: string;
+      message: CommMessageDTO;
+    }
+  | {
+      type: "chat:message_updated";
+      conversationId: string;
+      message: CommMessageDTO;
+    }
+  | {
+      type: "chat:message_deleted";
+      conversationId: string;
+      messageId: string;
+    }
+  | {
+      type: "chat:reaction";
+      conversationId: string;
+      messageId: string;
+      reactions: CommReactionDTO[];
+    }
+  | {
+      type: "chat:read";
+      conversationId: string;
+      userId: string;
+      readAt: string;
+    }
+  | {
+      type: "chat:typing";
+      conversationId: string;
+      userId: string;
+      userName: string;
+      isTyping: boolean;
+    }
+  | {
+      type: "chat:conversation_updated";
+      conversationId: string;
+      removedUserId?: string;
+      deleted?: boolean;
+    }
+  | {
+      type: "presence:update";
+      userId: string;
+      online: boolean;
+    }
+  | {
+      type: "call:incoming";
+      call: ActiveCallDTO;
+    }
+  | {
+      type: "call:accepted";
+      callId: string;
+      userId: string;
+      call: ActiveCallDTO;
+    }
+  | {
+      type: "call:declined";
+      callId: string;
+      userId: string;
+      ended?: boolean;
+    }
+  | {
+      type: "call:participant_joined";
+      callId: string;
+      participant: CallParticipantDTO;
+      call: ActiveCallDTO;
+    }
+  | {
+      type: "call:participant_left";
+      callId: string;
+      userId: string;
+      call: ActiveCallDTO;
+    }
+  | {
+      type: "call:media_updated";
+      callId: string;
+      userId: string;
+      media: CallParticipantMediaState;
+    }
+  | {
+      type: "call:reaction";
+      callId: string;
+      reaction: CallReactionBurst;
+    }
+  | {
+      type: "call:ended";
+      callId: string;
+      conversationId?: string;
+      reason?: "ended" | "missed" | "declined" | "timeout";
+    }
+  | {
+      type: "rtc:signal";
+      callId: string;
+      fromUserId: string;
+      targetUserId: string;
+      signalType: "offer" | "answer" | "ice";
+      payload: unknown;
+    };

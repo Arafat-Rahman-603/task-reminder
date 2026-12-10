@@ -1,9 +1,12 @@
 /**
  * Manageo SSE (Server-Sent Events) Service
- * 
- * Manages active SSE connections for real-time notification push to clients.
- * Replaces high-frequency client polling with event-driven updates.
+ *
+ * Manages active SSE connections for real-time notifications, chat messages,
+ * presence updates, and WebRTC call signaling over ONE multiplexed stream per tab.
  */
+
+const TEXT_ENCODER = new TextEncoder();
+const MAX_TABS_PER_USER = 8;
 
 // Global registry of SSE clients keyed by userId (string)
 // Using globalThis ensures persistence across HMR during Next.js development
@@ -19,7 +22,7 @@ const clients = globalSSE.sseClients;
 
 /**
  * Register an active SSE stream controller for a user.
- * Returns an unregister cleanup function.
+ * Enforces a per-user connection cap (evicting the oldest stream) and returns a cleanup function.
  */
 export function registerSSEClient(
   userId: string,
@@ -29,18 +32,30 @@ export function registerSSEClient(
     clients.set(userId, new Set());
   }
   const userControllers = clients.get(userId)!;
-  userControllers.add(controller);
 
-  console.log(`[SSE] User ${userId} connected. Total active tabs for user: ${userControllers.size}`);
+  // Prevent unbounded controller accumulation across ghost/stale tabs
+  while (userControllers.size >= MAX_TABS_PER_USER) {
+    const oldest = userControllers.values().next().value;
+    if (!oldest) break;
+    userControllers.delete(oldest);
+    try {
+      oldest.close();
+    } catch {
+      // already closed
+    }
+  }
+
+  userControllers.add(controller);
 
   // Send initial connection event
   try {
-    const encoder = new TextEncoder();
     controller.enqueue(
-      encoder.encode(`event: connected\ndata: ${JSON.stringify({ connected: true, timestamp: Date.now() })}\n\n`)
+      TEXT_ENCODER.encode(
+        `event: connected\ndata: ${JSON.stringify({ connected: true, timestamp: Date.now() })}\n\n`
+      )
     );
-  } catch (err) {
-    console.error(`[SSE] Error sending welcome to user ${userId}:`, err);
+  } catch {
+    userControllers.delete(controller);
   }
 
   return () => {
@@ -48,8 +63,19 @@ export function registerSSEClient(
     if (userControllers.size === 0) {
       clients.delete(userId);
     }
-    console.log(`[SSE] User ${userId} disconnected. Remaining active tabs: ${userControllers.size}`);
   };
+}
+
+export function getActiveSSEConnectionCount(userId: string): number {
+  return clients.get(userId.toString())?.size ?? 0;
+}
+
+export function isUserConnectedSSE(userId: string): boolean {
+  return getActiveSSEConnectionCount(userId) > 0;
+}
+
+export function getConnectedSSEUserIds(): string[] {
+  return Array.from(clients.keys());
 }
 
 export interface SSEEventPayload {
@@ -64,29 +90,21 @@ export interface SSEEventPayload {
   [key: string]: unknown;
 }
 
-/**
- * Send a real-time SSE notification event to all active connections of a specific user.
- */
-export function notifyUserViaSSE(userId: string, event: SSEEventPayload) {
-  const userControllers = clients.get(userId.toString());
+function enqueueToUser(userId: string, eventName: string, payloadObj: Record<string, unknown>) {
+  const key = userId.toString();
+  const userControllers = clients.get(key);
   if (!userControllers || userControllers.size === 0) {
     return;
   }
 
-  const payload = `event: notification\ndata: ${JSON.stringify({
-    ...event,
-    timestamp: Date.now(),
-  })}\n\n`;
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(payload);
-
+  const raw = `event: ${eventName}\ndata: ${JSON.stringify(payloadObj)}\n\n`;
+  const bytes = TEXT_ENCODER.encode(raw);
   const staleControllers: ReadableStreamDefaultController[] = [];
 
   for (const controller of userControllers) {
     try {
       controller.enqueue(bytes);
-    } catch (err) {
-      console.warn(`[SSE] Stale connection for user ${userId}, marking for removal:`, err);
+    } catch {
       staleControllers.push(controller);
     }
   }
@@ -95,7 +113,40 @@ export function notifyUserViaSSE(userId: string, event: SSEEventPayload) {
     userControllers.delete(stale);
   }
   if (userControllers.size === 0) {
-    clients.delete(userId.toString());
+    clients.delete(key);
+  }
+}
+
+/**
+ * Send a real-time SSE notification event to all active connections of a specific user.
+ */
+export function notifyUserViaSSE(userId: string, event: SSEEventPayload) {
+  enqueueToUser(userId, "notification", {
+    ...event,
+    timestamp: Date.now(),
+  });
+}
+
+/**
+ * Publish a real-time Messaging / Call / WebRTC signaling event to a single user.
+ */
+export function publishCommEvent(userId: string, event: Record<string, unknown>) {
+  enqueueToUser(userId, "comm", event);
+}
+
+/**
+ * Publish a real-time Messaging / Call / WebRTC signaling event to multiple users,
+ * deduplicating userIds and optionally excluding the sender.
+ */
+export function publishCommEventToMany(
+  userIds: string[],
+  event: Record<string, unknown>,
+  excludeUserId?: string
+) {
+  const unique = new Set(userIds.map((id) => id.toString()));
+  for (const uid of unique) {
+    if (excludeUserId && uid === excludeUserId.toString()) continue;
+    enqueueToUser(uid, "comm", event);
   }
 }
 
@@ -103,17 +154,25 @@ export function notifyUserViaSSE(userId: string, event: SSEEventPayload) {
  * Send heartbeat ping to keep connections alive through proxies and browsers.
  */
 export function pingSSEUser(userId: string) {
-  const userControllers = clients.get(userId.toString());
-  if (!userControllers) return;
+  const key = userId.toString();
+  const userControllers = clients.get(key);
+  if (!userControllers || userControllers.size === 0) return;
 
-  const ping = `event: ping\ndata: {}\n\n`;
-  const bytes = new TextEncoder().encode(ping);
+  const bytes = TEXT_ENCODER.encode(`event: ping\ndata: {}\n\n`);
+  const stale: ReadableStreamDefaultController[] = [];
 
   for (const controller of userControllers) {
     try {
       controller.enqueue(bytes);
     } catch {
-      // Ignored, handled on next notification or abort
+      stale.push(controller);
     }
+  }
+
+  for (const ctrl of stale) {
+    userControllers.delete(ctrl);
+  }
+  if (userControllers.size === 0) {
+    clients.delete(key);
   }
 }

@@ -1,16 +1,15 @@
 /**
- * Manageo Client Notification Events & Real-time Synchronization
+ * Manageo Client Notification, Messaging & Call Events Hub
  *
- * Provides a unified real-time event bus connecting:
- * - Local React components (Sidebar NotificationsButton, MobileNav NotificationsButton, NotificationsPageClient)
- * - BroadcastChannel (cross-tab synchronization)
- * - Firebase foreground messaging (FCM onMessage)
- * - Service Worker messages (background push deliveries)
- * - Tab focus and document visibility revalidation
+ * Unifies notifications AND real-time messaging/WebRTC call events over ONE
+ * singleton SSE EventSource per browser tab (zero duplicate connections).
  */
 
-export const NOTIFICATION_EVENT_NAME = 'manageo:notification-update';
-export const BROADCAST_CHANNEL_NAME = 'manageo-notifications';
+import type { CommRealtimeEvent } from "@/lib/comm/types";
+
+export const NOTIFICATION_EVENT_NAME = "manageo:notification-update";
+export const COMM_EVENT_NAME = "manageo:comm-event";
+export const BROADCAST_CHANNEL_NAME = "manageo-notifications";
 
 let broadcastChannelInstance: BroadcastChannel | null = null;
 let eventSourceInstance: EventSource | null = null;
@@ -18,13 +17,12 @@ let sseReconnectTimer: NodeJS.Timeout | null = null;
 let sseReconnectAttempts = 0;
 
 /**
- * Initialize or reuse the singleton SSE connection for real-time notification updates.
- * Guarantees exactly ONE SSE connection across components and handles React StrictMode cleanly.
+ * Initialize or reuse the singleton SSE connection for real-time notifications, chat, and calls.
+ * Guarantees exactly ONE SSE connection per browser tab.
  */
 export function initNotificationSSE() {
-  if (typeof window === 'undefined' || !('EventSource' in window)) return;
+  if (typeof window === "undefined" || !("EventSource" in window)) return;
 
-  // If already connecting or open, don't create duplicate
   if (
     eventSourceInstance &&
     (eventSourceInstance.readyState === EventSource.OPEN ||
@@ -39,31 +37,35 @@ export function initNotificationSSE() {
   }
 
   try {
-    console.log('[SSE Client] Connecting to /api/notifications/sse');
-    const es = new EventSource('/api/notifications/sse');
+    const es = new EventSource("/api/notifications/sse");
     eventSourceInstance = es;
 
     es.onopen = () => {
-      console.log('[SSE Client] Connection established');
       sseReconnectAttempts = 0;
     };
 
-    es.addEventListener('notification', (event) => {
-      console.log('[SSE Client] Real-time notification received via SSE:', event.data);
+    es.addEventListener("notification", () => {
       notifyNotificationsChanged();
     });
 
-    es.addEventListener('message', (event) => {
-      console.log('[SSE Client] Message received via SSE:', event.data);
+    es.addEventListener("comm", (event) => {
+      try {
+        const parsed = JSON.parse((event as MessageEvent).data) as CommRealtimeEvent;
+        dispatchCommEventLocally(parsed);
+      } catch (err) {
+        console.warn("[SSE Client] Failed to parse comm event:", err);
+      }
+    });
+
+    es.addEventListener("message", () => {
       notifyNotificationsChanged();
     });
 
-    es.onerror = (err) => {
-      console.warn('[SSE Client] Connection lost or error:', err);
+    es.onerror = () => {
       es.close();
       eventSourceInstance = null;
 
-      // Reconnect with exponential backoff (2s, 4s, 8s, up to 30s)
+      // Reconnect with exponential backoff (2s up to 30s)
       const delay = Math.min(2000 * Math.pow(1.5, sseReconnectAttempts), 30000);
       sseReconnectAttempts++;
       sseReconnectTimer = setTimeout(() => {
@@ -71,13 +73,10 @@ export function initNotificationSSE() {
       }, delay);
     };
   } catch (e) {
-    console.error('[SSE Client] Failed to initialize EventSource:', e);
+    console.error("[SSE Client] Failed to initialize EventSource:", e);
   }
 }
 
-/**
- * Close active SSE connection (e.g. on logout)
- */
 export function closeNotificationSSE() {
   if (sseReconnectTimer) {
     clearTimeout(sseReconnectTimer);
@@ -86,125 +85,174 @@ export function closeNotificationSSE() {
   if (eventSourceInstance) {
     eventSourceInstance.close();
     eventSourceInstance = null;
-    console.log('[SSE Client] Connection closed');
   }
 }
 
 function getBroadcastChannel(): BroadcastChannel | null {
-  if (typeof window === 'undefined') return null;
-  if (!('BroadcastChannel' in window)) return null;
+  if (typeof window === "undefined") return null;
+  if (!("BroadcastChannel" in window)) return null;
 
   if (!broadcastChannelInstance) {
     try {
       broadcastChannelInstance = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
-    } catch (e) {
-      console.warn('[NotificationEvents] BroadcastChannel not supported:', e);
+    } catch {
+      // ignore
     }
   }
   return broadcastChannelInstance;
 }
 
-/**
- * Trigger an immediate notification refresh across:
- * 1. Current tab components (via CustomEvent)
- * 2. Other open browser tabs (via BroadcastChannel)
- */
-export function notifyNotificationsChanged() {
-  if (typeof window === 'undefined') return;
-
-  // 1. Dispatch custom event for all components in the current execution context
+export function dispatchCommEventLocally(detail: CommRealtimeEvent) {
+  if (typeof window === "undefined") return;
   try {
-    window.dispatchEvent(new CustomEvent(NOTIFICATION_EVENT_NAME, { detail: { timestamp: Date.now() } }));
-  } catch (e) {
-    console.error('[NotificationEvents] Error dispatching local event:', e);
-  }
-
-  // 2. Broadcast to other tabs
-  const channel = getBroadcastChannel();
-  if (channel) {
-    try {
-      channel.postMessage({ type: 'notification-refresh', timestamp: Date.now() });
-    } catch (e) {
-      console.warn('[NotificationEvents] Error broadcasting message:', e);
-    }
+    window.dispatchEvent(new CustomEvent(COMM_EVENT_NAME, { detail }));
+  } catch (err) {
+    console.warn("[CommEvents] Failed to dispatch local comm event:", err);
   }
 }
 
 /**
- * Subscribe a component to real-time notification updates.
- * Fires the callback on:
- * - Local notification change events
- * - Cross-tab BroadcastChannel messages
- * - Service Worker background push messages
- * - Window focus
- * - Visibility change to visible
+ * Sync non-SDP call resolution across other open tabs of the same user
+ * (e.g., answering/declining an incoming call in Tab 1 stops ringing in Tab 2 immediately).
  */
-export function subscribeToNotificationUpdates(callback: () => void): () => void {
-  if (typeof window === 'undefined') {
+export function broadcastCrossTabCallControl(
+  payload: { type: "call:accepted" | "call:declined" | "call:ended"; callId: string }
+) {
+  const channel = getBroadcastChannel();
+  if (!channel) return;
+  try {
+    channel.postMessage({ ...payload, timestamp: Date.now() });
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Subscribe immediately (zero debounce) to real-time messaging, presence, and WebRTC events.
+ */
+export function subscribeToCommEvents(
+  listener: (event: CommRealtimeEvent) => void
+): () => void {
+  if (typeof window === "undefined") {
     return () => {};
   }
 
-  // Debounce the callback to prevent duplicate immediate triggers
+  initNotificationSSE();
+
+  const handleLocal = (ev: Event) => {
+    const custom = ev as CustomEvent<CommRealtimeEvent>;
+    if (custom.detail) listener(custom.detail);
+  };
+  window.addEventListener(COMM_EVENT_NAME, handleLocal);
+
+  const channel = getBroadcastChannel();
+  const handleChannel = (ev: MessageEvent) => {
+    const d = ev.data;
+    if (
+      d &&
+      (d.type === "call:declined" || d.type === "call:ended" || d.type === "call:accepted")
+    ) {
+      listener(d as CommRealtimeEvent);
+    }
+  };
+  if (channel) {
+    channel.addEventListener("message", handleChannel);
+  }
+
+  return () => {
+    window.removeEventListener(COMM_EVENT_NAME, handleLocal);
+    if (channel) {
+      channel.removeEventListener("message", handleChannel);
+    }
+  };
+}
+
+export function notifyNotificationsChanged() {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.dispatchEvent(
+      new CustomEvent(NOTIFICATION_EVENT_NAME, { detail: { timestamp: Date.now() } })
+    );
+  } catch {
+    // ignore
+  }
+
+  const channel = getBroadcastChannel();
+  if (channel) {
+    try {
+      channel.postMessage({ type: "notification-refresh", timestamp: Date.now() });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function subscribeToNotificationUpdates(callback: () => void): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+
   let timeoutId: NodeJS.Timeout | null = null;
   const debouncedCallback = () => {
     if (timeoutId) clearTimeout(timeoutId);
     timeoutId = setTimeout(() => {
       callback();
       timeoutId = null;
-    }, 1000); // 1s debounce to prevent request floods
+    }, 1000);
   };
 
-  // Ensure singleton SSE connection is running
   initNotificationSSE();
 
-  // 1. Local event listener
   const handleLocalEvent = () => debouncedCallback();
   window.addEventListener(NOTIFICATION_EVENT_NAME, handleLocalEvent);
 
-  // 2. Cross-tab BroadcastChannel listener
   const channel = getBroadcastChannel();
   const handleBroadcastMessage = (event: MessageEvent) => {
-    if (event.data?.type === 'notification-refresh' || event.data?.type === 'notification-changed') {
+    if (
+      event.data?.type === "notification-refresh" ||
+      event.data?.type === "notification-changed"
+    ) {
       debouncedCallback();
     }
   };
   if (channel) {
-    channel.addEventListener('message', handleBroadcastMessage);
+    channel.addEventListener("message", handleBroadcastMessage);
   }
 
-  // 3. Service Worker message listener (for background push received)
   const handleServiceWorkerMessage = (event: MessageEvent) => {
-    if (event.data?.type === 'notification-refresh' || event.data?.type === 'notification-changed') {
+    if (
+      event.data?.type === "notification-refresh" ||
+      event.data?.type === "notification-changed"
+    ) {
       debouncedCallback();
     }
   };
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", handleServiceWorkerMessage);
   }
 
-  // 4. Visibility change listener (revalidate when tab becomes active)
   const handleVisibilityChange = () => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === "visible") {
       debouncedCallback();
     }
   };
-  document.addEventListener('visibilitychange', handleVisibilityChange);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
 
-  // Cleanup all listeners
   return () => {
     if (timeoutId) clearTimeout(timeoutId);
     window.removeEventListener(NOTIFICATION_EVENT_NAME, handleLocalEvent);
     if (channel) {
-      channel.removeEventListener('message', handleBroadcastMessage);
+      channel.removeEventListener("message", handleBroadcastMessage);
     }
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.removeEventListener("message", handleServiceWorkerMessage);
     }
-    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
   };
 }
 
-// Bind to window for external/legacy trigger compatibility
-if (typeof window !== 'undefined') {
-  (window as unknown as Window & { refreshNotifications?: typeof notifyNotificationsChanged }).refreshNotifications = notifyNotificationsChanged;
+if (typeof window !== "undefined") {
+  (window as unknown as Window & { refreshNotifications?: typeof notifyNotificationsChanged }).refreshNotifications =
+    notifyNotificationsChanged;
 }

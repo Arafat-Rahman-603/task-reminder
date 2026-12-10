@@ -1,0 +1,652 @@
+import mongoose from "mongoose";
+import { NextRequest } from "next/server";
+import dbConnect from "@/lib/db";
+import User from "@/models/User";
+import ChatConversation from "@/models/ChatConversation";
+import ChatMessage from "@/models/ChatMessage";
+import CallSession from "@/models/CallSession";
+import {
+  clearRealtimeHubForTests,
+  createCallRoom,
+  EMPTY_ROOM_TTL_MS,
+  getActiveCallRoom,
+  isUserOnline,
+  joinCallRoom,
+  leaveCallRoom,
+  markUserOffline,
+  MAX_MESH_PARTICIPANTS,
+  PRESENCE_TTL_MS,
+  RING_TIMEOUT_MS,
+  runRealtimeHubGC,
+  touchUserPresence,
+} from "@/lib/comm/realtime-hub";
+import {
+  getActiveSSEConnectionCount,
+  publishCommEvent,
+  publishCommEventToMany,
+  registerSSEClient,
+} from "@/lib/notifications/sse-service";
+
+const mockGetServerSession = jest.fn();
+jest.mock("next-auth", () => ({
+  getServerSession: () => mockGetServerSession(),
+}));
+
+const mockDeleteAttachments = jest.fn().mockResolvedValue({ success: true });
+const mockGetSignedUrl = jest
+  .fn()
+  .mockResolvedValue({ success: true, url: "https://signed.cloudinary.test/file.png" });
+jest.mock("@/actions/cloudinary.actions", () => ({
+  deleteAttachments: (...args: unknown[]) => mockDeleteAttachments(...args),
+  getSignedUrl: (...args: unknown[]) => mockGetSignedUrl(...args),
+}));
+
+import { GET as getAsset } from "@/app/api/assets/[...publicId]/route";
+
+import { GET as getUsers } from "@/app/api/comm/users/route";
+import {
+  GET as getConversations,
+  POST as createConversation,
+} from "@/app/api/comm/conversations/route";
+import {
+  PATCH as patchConversation,
+  DELETE as deleteConversation,
+} from "@/app/api/comm/conversations/[id]/route";
+import {
+  GET as getMessages,
+  POST as sendMessage,
+} from "@/app/api/comm/conversations/[id]/messages/route";
+import {
+  PATCH as patchMessage,
+  DELETE as deleteMessage,
+} from "@/app/api/comm/conversations/[id]/messages/[messageId]/route";
+import { POST as markRead } from "@/app/api/comm/conversations/[id]/read/route";
+import { GET as getCalls, POST as createCall } from "@/app/api/comm/calls/route";
+import {
+  GET as getCallDetails,
+  POST as callAction,
+} from "@/app/api/comm/calls/[callId]/route";
+import { POST as sendSignal } from "@/app/api/comm/calls/[callId]/signal/route";
+
+function setSessionUser(user: { _id: mongoose.Types.ObjectId; name: string; email: string }) {
+  mockGetServerSession.mockResolvedValue({
+    user: { id: user._id.toString(), name: user.name, email: user.email },
+  });
+}
+
+function makeJsonReq(url: string, method: string, body?: unknown) {
+  return new NextRequest(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+}
+
+describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
+  let alice: { _id: mongoose.Types.ObjectId; name: string; email: string };
+  let bob: { _id: mongoose.Types.ObjectId; name: string; email: string };
+  let charlie: { _id: mongoose.Types.ObjectId; name: string; email: string };
+  let dave: { _id: mongoose.Types.ObjectId; name: string; email: string };
+
+  beforeAll(async () => {
+    await dbConnect();
+  });
+
+  beforeEach(async () => {
+    clearRealtimeHubForTests();
+    mockDeleteAttachments.mockClear();
+
+    await Promise.all([
+      User.deleteMany({}),
+      ChatConversation.deleteMany({}),
+      ChatMessage.deleteMany({}),
+      CallSession.deleteMany({}),
+    ]);
+
+    const created = await User.create([
+      { name: "Alice Rahman", email: "alice@manageo.test", passwordHash: "h" },
+      { name: "Bob Karim", email: "bob@manageo.test", passwordHash: "h" },
+      { name: "Charlie Hasan", email: "charlie@manageo.test", passwordHash: "h" },
+      { name: "Dave Noor", email: "dave@manageo.test", passwordHash: "h" },
+    ]);
+
+    alice = { _id: created[0]._id, name: created[0].name, email: created[0].email };
+    bob = { _id: created[1]._id, name: created[1].name, email: created[1].email };
+    charlie = { _id: created[2]._id, name: created[2].name, email: created[2].email };
+    dave = { _id: created[3]._id, name: created[3].name, email: created[3].email };
+  });
+
+  describe("SSE Multiplexing & Memory Guardrails", () => {
+    it("caps per-user SSE tabs to 8 and prunes dead throwing controllers", () => {
+      const uid = "sse-cap-user";
+      const controllers: Array<{ close: jest.Mock; enqueue: jest.Mock }> = [];
+      const cleanups: Array<() => void> = [];
+
+      for (let i = 0; i < 9; i++) {
+        const ctrl = {
+          close: jest.fn(),
+          enqueue: jest.fn(),
+        };
+        controllers.push(ctrl);
+        cleanups.push(
+          registerSSEClient(uid, ctrl as unknown as ReadableStreamDefaultController)
+        );
+      }
+
+      expect(getActiveSSEConnectionCount(uid)).toBe(8);
+      expect(controllers[0].close).toHaveBeenCalledTimes(1);
+
+      // Simulate controller 1 throwing on enqueue -> auto-pruned
+      controllers[1].enqueue.mockImplementation(() => {
+        throw new Error("Stream closed");
+      });
+      controllers[2].enqueue.mockClear();
+
+      publishCommEvent(uid, {
+        type: "presence:update",
+        userId: "someone",
+        online: true,
+      });
+
+      expect(getActiveSSEConnectionCount(uid)).toBe(7);
+
+      const frame = Buffer.from(controllers[2].enqueue.mock.calls[0][0]).toString("utf8");
+      expect(frame).toContain("event: comm\n");
+      expect(frame).toContain('"type":"presence:update"');
+
+      // Cleanup
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+      expect(getActiveSSEConnectionCount(uid)).toBe(0);
+    });
+
+    it("excludes excludeUserId in publishCommEventToMany", () => {
+      const u1Ctrl = { close: jest.fn(), enqueue: jest.fn() };
+      const u2Ctrl = { close: jest.fn(), enqueue: jest.fn() };
+      const clean1 = registerSSEClient("u1", u1Ctrl as unknown as ReadableStreamDefaultController);
+      const clean2 = registerSSEClient("u2", u2Ctrl as unknown as ReadableStreamDefaultController);
+      u1Ctrl.enqueue.mockClear();
+      u2Ctrl.enqueue.mockClear();
+
+      publishCommEventToMany(
+        ["u1", "u2"],
+        { type: "presence:update", userId: "u1", online: true },
+        "u1"
+      );
+
+      expect(u1Ctrl.enqueue).not.toHaveBeenCalled();
+      expect(u2Ctrl.enqueue).toHaveBeenCalledTimes(1);
+
+      clean1();
+      clean2();
+    });
+  });
+
+  describe("Realtime Hub Presence, Caps & GC", () => {
+    it("enforces MAX_MESH_PARTICIPANTS = 8 and expires stale rooms & presence via GC", () => {
+      touchUserPresence("u-pres");
+      expect(isUserOnline("u-pres")).toBe(true);
+      markUserOffline("u-pres");
+      expect(isUserOnline("u-pres")).toBe(false);
+
+      touchUserPresence("u-ttl");
+      runRealtimeHubGC(Date.now() + PRESENCE_TTL_MS + 1000);
+      expect(isUserOnline("u-ttl")).toBe(false);
+
+      const room = createCallRoom({
+        callId: "call-cap",
+        roomCode: "cap-room-001",
+        title: "Big Call",
+        mode: "video",
+        isGroup: true,
+        hostId: "host-0",
+        hostName: "Host",
+        invitedUserIds: ["u1", "u2"],
+      });
+      expect(room.participants).toHaveLength(1);
+
+      for (let i = 1; i < MAX_MESH_PARTICIPANTS; i++) {
+        const res = joinCallRoom({
+          callId: "call-cap",
+          userId: `peer-${i}`,
+          name: `Peer ${i}`,
+        });
+        expect(res.ok).toBe(true);
+      }
+
+      const overflow = joinCallRoom({
+        callId: "call-cap",
+        userId: "peer-overflow",
+        name: "Overflow",
+      });
+      expect(overflow.ok).toBe(false);
+
+      // Simulate ringing room timeout
+      createCallRoom({
+        callId: "ring-timeout",
+        roomCode: "ring-001",
+        title: "Missed Ring",
+        mode: "audio",
+        isGroup: false,
+        hostId: "h1",
+        hostName: "H1",
+        invitedUserIds: ["p1"],
+      });
+      runRealtimeHubGC(Date.now() + RING_TIMEOUT_MS + 1000);
+      expect(getActiveCallRoom("ring-timeout")).toBeNull();
+
+      // 1-on-1 call ends immediately when participant leaves
+      const dmRoom = createCallRoom({
+        callId: "dm-room",
+        roomCode: "dm-001",
+        title: "DM Call",
+        mode: "audio",
+        isGroup: false,
+        hostId: "h1",
+        hostName: "H1",
+        invitedUserIds: ["h2"],
+      });
+      const dmLeft = leaveCallRoom(dmRoom.callId, "h1");
+      expect(dmLeft.shouldEndRoom).toBe(true);
+
+      // Open group Meet waits EMPTY_ROOM_TTL_MS before GC evicts it
+      const solo = createCallRoom({
+        callId: "solo-room",
+        roomCode: "solo-001",
+        title: "Solo Meet",
+        mode: "video",
+        isGroup: true,
+        hostId: "h2",
+        hostName: "H2",
+        invitedUserIds: [],
+      });
+      const left = leaveCallRoom(solo.callId, "h2");
+      expect(left.shouldEndRoom).toBe(false);
+      runRealtimeHubGC(Date.now() + EMPTY_ROOM_TTL_MS + 1000);
+      expect(getActiveCallRoom("solo-room")).toBeNull();
+    });
+  });
+
+  describe("1-on-1 & Group Messaging APIs", () => {
+    it("deduplicates direct conversations between Alice and Bob", async () => {
+      setSessionUser(alice);
+      const res1 = await createConversation(
+        makeJsonReq("http://localhost/api/comm/conversations", "POST", {
+          type: "direct",
+          targetUserId: bob._id.toString(),
+        })
+      );
+      expect(res1.status).toBe(201);
+      const data1 = await res1.json();
+
+      setSessionUser(bob);
+      const res2 = await createConversation(
+        makeJsonReq("http://localhost/api/comm/conversations", "POST", {
+          type: "direct",
+          targetUserId: alice._id.toString(),
+        })
+      );
+      expect(res2.status).toBe(201);
+      const data2 = await res2.json();
+
+      expect(data1.conversation.id).toBe(data2.conversation.id);
+    });
+
+    it("supports user directory search", async () => {
+      setSessionUser(alice);
+      const res = await getUsers(
+        new NextRequest("http://localhost/api/comm/users?q=charlie")
+      );
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.users).toHaveLength(1);
+      expect(data.users[0].name).toBe("Charlie Hasan");
+    });
+
+    it("handles group creation, admin authorization, pagination, reply, reaction, edit, read receipts, and soft delete + Cloudinary cleanup", async () => {
+      setSessionUser(alice);
+      const groupRes = await createConversation(
+        makeJsonReq("http://localhost/api/comm/conversations", "POST", {
+          type: "group",
+          name: "Engineering Sync",
+          memberIds: [bob._id.toString(), charlie._id.toString()],
+        })
+      );
+      expect(groupRes.status).toBe(201);
+      const { conversation } = await groupRes.json();
+      const convId = conversation.id as string;
+
+      // Bob (member, non-admin) cannot rename group
+      setSessionUser(bob);
+      const bobRename = await patchConversation(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}`, "PATCH", {
+          name: "Hacked Name",
+        }),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      expect(bobRename.status).toBe(403);
+
+      // Alice (admin) renames and adds Dave
+      setSessionUser(alice);
+      const aliceEdit = await patchConversation(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}`, "PATCH", {
+          name: "Core Engineering",
+          addMemberIds: [dave._id.toString()],
+        }),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      expect(aliceEdit.status).toBe(200);
+      const updatedGroup = await aliceEdit.json();
+      expect(updatedGroup.conversation.name).toBe("Core Engineering");
+      expect(updatedGroup.conversation.participants).toHaveLength(4);
+
+      // Send 3 messages with replyTo and Cloudinary attachment on msg3
+      const m1Res = await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}/messages`, "POST", {
+          content: "First message",
+        }),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      const { message: m1 } = await m1Res.json();
+
+      await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}/messages`, "POST", {
+          content: "Second message",
+        }),
+        { params: Promise.resolve({ id: convId }) }
+      );
+
+      const m3Res = await sendMessage(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}/messages`, "POST", {
+          content: "Third message with attachment",
+          replyToMessageId: m1.id,
+          attachments: [
+            {
+              url: "https://res.cloudinary.com/demo/image/upload/v1/doc.png",
+              publicId: "manageo-chat/doc-123",
+              resourceType: "image",
+              originalFilename: "spec.png",
+            },
+          ],
+        }),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      expect(m3Res.status).toBe(201);
+      const { message: m3 } = await m3Res.json();
+      expect(m3.replyTo.messageId).toBe(m1.id);
+
+      // Bob marks conversation read -> unread count drops to 0
+      setSessionUser(bob);
+      const convListBefore = await getConversations();
+      const beforeJson = await convListBefore.json();
+      const bobConvBefore = beforeJson.conversations.find(
+        (c: { id: string }) => c.id === convId
+      );
+      expect(bobConvBefore.unreadCount).toBeGreaterThanOrEqual(3);
+
+      const readRes = await markRead(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}/read`, "POST"),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      expect(readRes.status).toBe(200);
+
+      const convListAfter = await getConversations();
+      const afterJson = await convListAfter.json();
+      const bobConvAfter = afterJson.conversations.find(
+        (c: { id: string }) => c.id === convId
+      );
+      expect(bobConvAfter.unreadCount).toBe(0);
+
+      // Pagination check (limit=2 returns latest 2 and hasMore=true)
+      const page1Res = await getMessages(
+        new NextRequest(`http://localhost/api/comm/conversations/${convId}/messages?limit=2`),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      const page1 = await page1Res.json();
+      expect(page1.messages).toHaveLength(2);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextCursor).toBeTruthy();
+
+      const page2Res = await getMessages(
+        new NextRequest(
+          `http://localhost/api/comm/conversations/${convId}/messages?limit=2&cursor=${page1.nextCursor}`
+        ),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      const page2 = await page2Res.json();
+      expect(page2.messages.length).toBeGreaterThanOrEqual(2);
+
+      // Bob reacts to m1, cannot edit m1 (403)
+      const reactAdd = await patchMessage(
+        makeJsonReq(
+          `http://localhost/api/comm/conversations/${convId}/messages/${m1.id}`,
+          "PATCH",
+          { emoji: "🔥" }
+        ),
+        { params: Promise.resolve({ id: convId, messageId: m1.id }) }
+      );
+      expect((await reactAdd.json()).message.reactions[0].userIds).toContain(
+        bob._id.toString()
+      );
+
+      const bobEditFail = await patchMessage(
+        makeJsonReq(
+          `http://localhost/api/comm/conversations/${convId}/messages/${m1.id}`,
+          "PATCH",
+          { content: "Tampered" }
+        ),
+        { params: Promise.resolve({ id: convId, messageId: m1.id }) }
+      );
+      expect(bobEditFail.status).toBe(403);
+
+      // Alice edits m1 and soft-deletes m3 -> Cloudinary deleteAttachments called!
+      setSessionUser(alice);
+      const aliceEditMsg = await patchMessage(
+        makeJsonReq(
+          `http://localhost/api/comm/conversations/${convId}/messages/${m1.id}`,
+          "PATCH",
+          { content: "Edited first message" }
+        ),
+        { params: Promise.resolve({ id: convId, messageId: m1.id }) }
+      );
+      expect((await aliceEditMsg.json()).message.editedAt).toBeTruthy();
+
+      const delM3 = await deleteMessage(
+        makeJsonReq(
+          `http://localhost/api/comm/conversations/${convId}/messages/${m3.id}`,
+          "DELETE"
+        ),
+        { params: Promise.resolve({ id: convId, messageId: m3.id }) }
+      );
+      expect(delM3.status).toBe(200);
+      expect(mockDeleteAttachments).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({ publicId: "manageo-chat/doc-123" }),
+        ])
+      );
+
+      // Bob leaves group, then Alice deletes the whole group
+      setSessionUser(bob);
+      const leaveRes = await patchConversation(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}`, "PATCH", {
+          leaveGroup: true,
+        }),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      expect(leaveRes.status).toBe(200);
+
+      setSessionUser(alice);
+      const delGroup = await deleteConversation(
+        makeJsonReq(`http://localhost/api/comm/conversations/${convId}`, "DELETE"),
+        { params: Promise.resolve({ id: convId }) }
+      );
+      expect(delGroup.status).toBe(200);
+    });
+  });
+
+  describe("Calls, WebRTC Signaling Security & Instant Meet", () => {
+    it("runs full 1-on-1 video call lifecycle with membership checks, WebRTC signal relay, and duration recording", async () => {
+      setSessionUser(alice);
+      const dmRes = await createConversation(
+        makeJsonReq("http://localhost/api/comm/conversations", "POST", {
+          type: "direct",
+          targetUserId: bob._id.toString(),
+        })
+      );
+      const { conversation } = await dmRes.json();
+
+      const startCallRes = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          conversationId: conversation.id,
+          mode: "video",
+        })
+      );
+      expect(startCallRes.status).toBe(201);
+      const { call, message } = await startCallRes.json();
+      expect(call.mode).toBe("video");
+      expect(call.roomCode).toBeTruthy();
+      expect(message.type).toBe("call");
+
+      // Charlie is NOT in the Alice-Bob DM -> must receive 403 on call inspection, join, and signaling
+      setSessionUser(charlie);
+      const charlieGet = await getCallDetails(
+        new NextRequest(`http://localhost/api/comm/calls/${call.callId}`),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(charlieGet.status).toBe(403);
+
+      const charlieSignal = await sendSignal(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}/signal`, "POST", {
+          targetUserId: alice._id.toString(),
+          signalType: "offer",
+          payload: { sdp: "fake", type: "offer" },
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(charlieSignal.status).toBe(403);
+
+      // Bob accepts call
+      setSessionUser(bob);
+      const bobAccept = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}`, "POST", {
+          action: "accept",
+          media: { audioEnabled: true, videoEnabled: true },
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(bobAccept.status).toBe(200);
+      const acceptedJson = await bobAccept.json();
+      expect(acceptedJson.call.participants).toHaveLength(2);
+
+      // Alice relays offer & ICE to Bob via SSE
+      const bobCtrl = { close: jest.fn(), enqueue: jest.fn() };
+      const cleanBob = registerSSEClient(
+        bob._id.toString(),
+        bobCtrl as unknown as ReadableStreamDefaultController
+      );
+      bobCtrl.enqueue.mockClear();
+
+      setSessionUser(alice);
+      const signalRes = await sendSignal(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}/signal`, "POST", {
+          targetUserId: bob._id.toString(),
+          signalType: "offer",
+          payload: { type: "offer", sdp: "v=0..." },
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(signalRes.status).toBe(200);
+      expect(bobCtrl.enqueue).toHaveBeenCalledTimes(1);
+      const sigFrame = Buffer.from(bobCtrl.enqueue.mock.calls[0][0]).toString("utf8");
+      expect(sigFrame).toContain('"type":"rtc:signal"');
+      expect(sigFrame).toContain('"signalType":"offer"');
+
+      cleanBob();
+
+      // End call cleanly
+      const endRes = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.callId}`, "POST", {
+          action: "end",
+        }),
+        { params: Promise.resolve({ callId: call.callId }) }
+      );
+      expect(endRes.status).toBe(200);
+
+      const historyRes = await getCalls();
+      const historyData = await historyRes.json();
+      expect(historyData.history.length).toBeGreaterThanOrEqual(1);
+      expect(historyData.history[0].status).toBe("ended");
+    });
+
+    it("supports Instant Meet room creation & joining via roomCode", async () => {
+      setSessionUser(alice);
+      const meetRes = await createCall(
+        makeJsonReq("http://localhost/api/comm/calls", "POST", {
+          isInstantMeet: true,
+          mode: "video",
+          title: "Design Review",
+        })
+      );
+      expect(meetRes.status).toBe(201);
+      const { call, meetPath } = await meetRes.json();
+      expect(meetPath).toContain(call.roomCode);
+
+      setSessionUser(bob);
+      const bobJoin = await callAction(
+        makeJsonReq(`http://localhost/api/comm/calls/${call.roomCode}`, "POST", {
+          action: "join",
+        }),
+        { params: Promise.resolve({ callId: call.roomCode }) }
+      );
+      expect(bobJoin.status).toBe(200);
+      expect((await bobJoin.json()).call.participants).toHaveLength(2);
+    });
+
+    it("enforces strict conversation membership ACL on chat attachments in /api/assets/[...publicId]", async () => {
+      setSessionUser(alice);
+      const dmRes = await createConversation(
+        makeJsonReq("http://localhost/api/comm/conversations", "POST", {
+          type: "direct",
+          targetUserId: bob._id.toString(),
+        })
+      );
+      const { conversation } = await dmRes.json();
+
+      await sendMessage(
+        makeJsonReq(
+          `http://localhost/api/comm/conversations/${conversation.id}/messages`,
+          "POST",
+          {
+            content: "Private contract PDF",
+            attachments: [
+              {
+                url: "https://res.cloudinary.com/demo/image/upload/v1/contract.png",
+                publicId: "manageo/chat/private-contract-99",
+                resourceType: "image",
+                originalFilename: "contract.png",
+              },
+            ],
+          }
+        ),
+        { params: Promise.resolve({ id: conversation.id }) }
+      );
+
+      // Participant (Bob) is allowed and redirected to signed URL
+      setSessionUser(bob);
+      const bobAssetRes = await getAsset(
+        new NextRequest("http://localhost/api/assets/manageo/chat/private-contract-99"),
+        { params: Promise.resolve({ publicId: ["manageo", "chat", "private-contract-99"] }) }
+      );
+      expect(bobAssetRes.status).toBe(307);
+
+      // Non-participant (Charlie) must be denied with 403
+      setSessionUser(charlie);
+      const charlieAssetRes = await getAsset(
+        new NextRequest("http://localhost/api/assets/manageo/chat/private-contract-99"),
+        { params: Promise.resolve({ publicId: ["manageo", "chat", "private-contract-99"] }) }
+      );
+      expect(charlieAssetRes.status).toBe(403);
+    });
+  });
+});

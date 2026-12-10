@@ -119,7 +119,42 @@ export async function GET(request: Request, context: { params: Promise<{ publicI
     }
   }
 
-  // 5. Authenticated access for active drafts / uploads in notes, tasks, ideas, support, money, or general folders
+  // 4c. Chat message attachments (scoped strictly to conversation participants)
+  if (!isAuthorized) {
+    try {
+      const ChatMessage = (await import("@/models/ChatMessage")).default;
+      const ChatConversation = (await import("@/models/ChatConversation")).default;
+      const canQueryChat =
+        mongoose.connection.readyState === 1 ||
+        Boolean((ChatMessage?.findOne as unknown as { mock?: unknown })?.mock);
+      if (canQueryChat) {
+        const chatMsg = (await ChatMessage.findOne({
+          "attachments.publicId": publicId,
+          isDeleted: { $ne: true },
+        })
+          .select("conversationId")
+          .lean()) as { conversationId?: unknown } | null;
+        if (chatMsg?.conversationId) {
+          const isMember = await ChatConversation.exists({
+            _id: chatMsg.conversationId,
+            "participants.userId": userId,
+          });
+          if (isMember) {
+            isAuthorized = true;
+          } else {
+            return new NextResponse(
+              "Forbidden: You do not have permission to access this asset.",
+              { status: 403 }
+            );
+          }
+        }
+      }
+    } catch {
+      // Ignore if ChatMessage/ChatConversation model is unavailable in isolated unit tests
+    }
+  }
+
+  // 5. Authenticated access for active drafts / uploads in notes, tasks, ideas, support, money, chat, or general folders
   if (!isAuthorized) {
     const allowedDraftFolders = [
       "manageo/notes",
@@ -131,6 +166,7 @@ export async function GET(request: Request, context: { params: Promise<{ publicI
       "manageo/custom",
       "manageo/transactions",
       "manageo/money",
+      "manageo/chat",
     ];
     if (allowedDraftFolders.some(folder => publicId.startsWith(folder))) {
       isAuthorized = true;

@@ -1,0 +1,528 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { z } from "zod";
+import { authOptions } from "@/lib/auth";
+import dbConnect from "@/lib/db";
+import CallSession from "@/models/CallSession";
+import ChatConversation from "@/models/ChatConversation";
+import ChatMessage from "@/models/ChatMessage";
+import User from "@/models/User";
+import {
+  getParticipantUserIds,
+  isValidObjectId,
+  serializeMessages,
+} from "@/lib/comm/server-helpers";
+import {
+  broadcastCallReaction,
+  createCallRoom,
+  getActiveCallRoom,
+  getRoomAudienceUserIds,
+  isUserParticipantInCall,
+  joinCallRoom,
+  leaveCallRoom,
+  removeCallRoom,
+  updateCallParticipantMedia,
+} from "@/lib/comm/realtime-hub";
+import { publishCommEventToMany } from "@/lib/notifications/sse-service";
+
+export const dynamic = "force-dynamic";
+
+const CallActionSchema = z.object({
+  action: z.enum(["join", "accept", "decline", "leave", "end", "media", "reaction"]),
+  media: z
+    .object({
+      audioEnabled: z.boolean().optional(),
+      videoEnabled: z.boolean().optional(),
+      screenSharing: z.boolean().optional(),
+      handRaised: z.boolean().optional(),
+    })
+    .optional(),
+  emoji: z.string().trim().min(1).max(16).optional(),
+});
+
+async function findCallSessionByIdOrCode(callIdOrCode: string) {
+  if (isValidObjectId(callIdOrCode)) {
+    const byId = await CallSession.findById(callIdOrCode);
+    if (byId) return byId;
+  }
+  return CallSession.findOne({ roomCode: callIdOrCode.toLowerCase() });
+}
+
+async function resolveAuthorizedAudience(
+  callSession: {
+    _id: mongoose.Types.ObjectId;
+    conversationId?: mongoose.Types.ObjectId;
+    hostId: mongoose.Types.ObjectId;
+    invitedUserIds: mongoose.Types.ObjectId[];
+  },
+  userId: string
+): Promise<{ allowed: boolean; convUserIds: string[] }> {
+  if (callSession.conversationId) {
+    const conv = await ChatConversation.findById(callSession.conversationId)
+      .select("participants")
+      .lean();
+    if (!conv) return { allowed: false, convUserIds: [] };
+    const convUserIds = getParticipantUserIds(conv);
+    return { allowed: convUserIds.includes(userId), convUserIds };
+  }
+
+  // Standalone / Instant Meet links (no conversationId) are joinable by any signed-in user with the secret roomCode
+  return {
+    allowed: true,
+    convUserIds: [
+      callSession.hostId.toString(),
+      ...callSession.invitedUserIds.map((id) => id.toString()),
+    ],
+  };
+}
+
+async function syncLinkedCallMessage(
+  callId: string,
+  updates: {
+    status: "ringing" | "active" | "ended" | "missed" | "declined";
+    durationSeconds?: number;
+    participantCount?: number;
+  },
+  audienceUserIds: string[]
+) {
+  const msg = await ChatMessage.findOneAndUpdate(
+    { "callMetadata.callId": callId },
+    {
+      $set: {
+        "callMetadata.status": updates.status,
+        ...(typeof updates.durationSeconds === "number"
+          ? { "callMetadata.durationSeconds": updates.durationSeconds }
+          : {}),
+        ...(typeof updates.participantCount === "number"
+          ? { "callMetadata.participantCount": updates.participantCount }
+          : {}),
+      },
+    },
+    { new: true }
+  ).lean();
+
+  if (msg && audienceUserIds.length > 0) {
+    const [dto] = await serializeMessages([msg]);
+    if (dto) {
+      await publishCommEventToMany(audienceUserIds, {
+        type: "chat:message_updated",
+        conversationId: String(msg.conversationId),
+        message: dto,
+      });
+    }
+  }
+}
+
+export async function GET(
+  _req: NextRequest,
+  context: { params: Promise<{ callId: string }> }
+) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { callId } = await context.params;
+    await dbConnect();
+
+    const room = getActiveCallRoom(callId);
+    const callSession = await findCallSessionByIdOrCode(room?.callId || callId);
+    if (!callSession) {
+      return NextResponse.json({ error: "Call not found" }, { status: 404 });
+    }
+
+    const { allowed } = await resolveAuthorizedAudience(callSession, session.user.id);
+    if (!allowed) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
+    return NextResponse.json({
+      call: room,
+      session: {
+        id: callSession._id.toString(),
+        roomCode: callSession.roomCode,
+        conversationId: callSession.conversationId?.toString(),
+        title: callSession.title || "Manageo Meet",
+        mode: callSession.mode,
+        isGroup: callSession.isGroup,
+        hostId: callSession.hostId.toString(),
+        status: callSession.status,
+        startedAt: callSession.startedAt,
+        endedAt: callSession.endedAt,
+        durationSeconds: callSession.durationSeconds || 0,
+      },
+    });
+  } catch (error) {
+    console.error("GET /api/comm/calls/[callId] error:", error);
+    return NextResponse.json({ error: "Failed to fetch call" }, { status: 500 });
+  }
+}
+
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ callId: string }> }
+) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const body = await req.json();
+    const parsed = CallActionSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "Invalid action" },
+        { status: 400 }
+      );
+    }
+
+    const { callId: callIdOrCode } = await context.params;
+    await dbConnect();
+    const userId = session.user.id;
+    const userObjId = new mongoose.Types.ObjectId(userId);
+
+    const callSession = await findCallSessionByIdOrCode(callIdOrCode);
+    if (!callSession) {
+      return NextResponse.json({ error: "Call not found" }, { status: 404 });
+    }
+
+    const { allowed, convUserIds } = await resolveAuthorizedAudience(callSession, userId);
+    if (!allowed) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
+    const resolvedCallId = callSession._id.toString();
+    let room = getActiveCallRoom(resolvedCallId) || getActiveCallRoom(callSession.roomCode);
+
+    const { action, media, emoji } = parsed.data;
+
+    if (action === "join" || action === "accept") {
+      if (["ended", "missed", "declined"].includes(callSession.status) && callSession.conversationId) {
+        return NextResponse.json({ error: "This call has already ended" }, { status: 410 });
+      }
+
+      const userDoc = await User.findById(userId).select("name avatarUrl").lean();
+      const userName = userDoc?.name || session.user.name || "Manageo User";
+      const avatarUrl = userDoc?.avatarUrl || undefined;
+
+      // Re-open standalone Instant Meet room if previously idle/empty
+      if (!room) {
+        const hostDoc = await User.findById(callSession.hostId)
+          .select("name avatarUrl")
+          .lean();
+        room = createCallRoom({
+          callId: resolvedCallId,
+          roomCode: callSession.roomCode,
+          conversationId: callSession.conversationId?.toString(),
+          title: callSession.title || "Manageo Meet",
+          mode: callSession.mode,
+          isGroup: callSession.isGroup,
+          hostId: callSession.hostId.toString(),
+          hostName: hostDoc?.name || "Host",
+          hostAvatarUrl: hostDoc?.avatarUrl || undefined,
+          invitedUserIds: (callSession.invitedUserIds as mongoose.Types.ObjectId[]).map((id) =>
+            id.toString()
+          ),
+        });
+      }
+
+      const joined = joinCallRoom({
+        callId: resolvedCallId,
+        userId,
+        name: userName,
+        avatarUrl,
+        media: {
+          audioEnabled: media?.audioEnabled ?? true,
+          videoEnabled: media?.videoEnabled ?? room.mode === "video",
+          screenSharing: media?.screenSharing ?? false,
+          handRaised: media?.handRaised ?? false,
+        },
+      });
+
+      if (!joined.ok) {
+        return NextResponse.json({ error: joined.error }, { status: 409 });
+      }
+
+      callSession.status = "active";
+      const existingLog = callSession.participantLogs.find(
+        (l: { userId: mongoose.Types.ObjectId; leftAt?: Date | null }) =>
+          l.userId.toString() === userId && !l.leftAt
+      );
+      if (!existingLog) {
+        callSession.participantLogs.push({
+          userId: userObjId,
+          joinedAt: new Date(),
+          leftAt: null,
+        });
+      }
+      await callSession.save();
+
+      const audience = Array.from(
+        new Set([...getRoomAudienceUserIds(joined.call), ...convUserIds])
+      );
+
+      if (action === "accept") {
+        await publishCommEventToMany(audience, {
+          type: "call:accepted",
+          callId: resolvedCallId,
+          userId,
+          call: joined.call,
+        });
+      }
+
+      await publishCommEventToMany(
+        audience,
+        {
+          type: "call:participant_joined",
+          callId: resolvedCallId,
+          participant: joined.participant,
+          call: joined.call,
+        },
+        userId
+      );
+
+      if (callSession.conversationId) {
+        await syncLinkedCallMessage(
+          resolvedCallId,
+          {
+            status: "active",
+            participantCount: joined.call.participants.length,
+          },
+          audience
+        );
+      }
+
+      return NextResponse.json({ call: joined.call });
+    }
+
+    if (action === "decline") {
+      const audience = Array.from(
+        new Set([
+          ...(room ? getRoomAudienceUserIds(room) : []),
+          ...convUserIds,
+        ])
+      );
+
+      // For 1-on-1 calls (non-group), declining ends the ringing session immediately
+      if (!callSession.isGroup && (!room || room.participants.length <= 1)) {
+        callSession.status = "declined";
+        callSession.endedAt = new Date();
+        callSession.durationSeconds = 0;
+        await callSession.save();
+
+        removeCallRoom(resolvedCallId);
+
+        await publishCommEventToMany(audience, {
+          type: "call:declined",
+          callId: resolvedCallId,
+          userId,
+          ended: true,
+        });
+        await publishCommEventToMany(audience, {
+          type: "call:ended",
+          callId: resolvedCallId,
+          conversationId: callSession.conversationId?.toString(),
+          reason: "declined",
+        });
+
+        if (callSession.conversationId) {
+          await syncLinkedCallMessage(
+            resolvedCallId,
+            { status: "declined", durationSeconds: 0 },
+            audience
+          );
+        }
+
+        return NextResponse.json({ declined: true, ended: true });
+      }
+
+      await publishCommEventToMany(
+        audience,
+        {
+          type: "call:declined",
+          callId: resolvedCallId,
+          userId,
+          ended: false,
+        },
+        userId
+      );
+      return NextResponse.json({ declined: true, ended: false });
+    }
+
+    if (action === "leave") {
+      const left = leaveCallRoom(resolvedCallId, userId);
+      const now = new Date();
+
+      for (const log of callSession.participantLogs) {
+        if (log.userId.toString() === userId && !log.leftAt) {
+          log.leftAt = now;
+        }
+      }
+
+      const audience = Array.from(new Set([...left.recipientIds, ...convUserIds]));
+
+      if (left.shouldEndRoom) {
+        removeCallRoom(resolvedCallId);
+        const hadOtherJoiner = callSession.participantLogs.length > 1;
+        const durationSeconds = hadOtherJoiner
+          ? Math.max(
+              1,
+              Math.round((now.getTime() - new Date(callSession.startedAt).getTime()) / 1000)
+            )
+          : 0;
+        const finalStatus =
+          callSession.status === "ringing" && !hadOtherJoiner ? "missed" : "ended";
+
+        callSession.status = finalStatus;
+        callSession.endedAt = now;
+        callSession.durationSeconds = durationSeconds;
+        await callSession.save();
+
+        await publishCommEventToMany(audience, {
+          type: "call:ended",
+          callId: resolvedCallId,
+          conversationId: callSession.conversationId?.toString(),
+          reason: finalStatus === "missed" ? "missed" : "ended",
+        });
+
+        if (callSession.conversationId) {
+          await syncLinkedCallMessage(
+            resolvedCallId,
+            {
+              status: finalStatus,
+              durationSeconds,
+              participantCount: callSession.participantLogs.length,
+            },
+            audience
+          );
+        }
+      } else if (left.call) {
+        await callSession.save();
+        await publishCommEventToMany(audience, {
+          type: "call:participant_left",
+          callId: resolvedCallId,
+          userId,
+          call: left.call,
+        });
+      }
+
+      return NextResponse.json({ left: true, ended: left.shouldEndRoom });
+    }
+
+    if (action === "end") {
+      const isHost = callSession.hostId.toString() === userId;
+      const inCall = isUserParticipantInCall(resolvedCallId, userId);
+      if (!isHost && (!callSession.isGroup && !inCall)) {
+        return NextResponse.json({ error: "Only host or participant can end call" }, { status: 403 });
+      }
+      if (callSession.isGroup && !isHost) {
+        // Non-host in a group call simply leaves instead of terminating everyone else's meeting
+        return NextResponse.json(
+          { error: "Only the meeting host can end the call for everyone" },
+          { status: 403 }
+        );
+      }
+
+      const now = new Date();
+      const removed = removeCallRoom(resolvedCallId);
+      const audience = Array.from(new Set([...removed.recipientIds, ...convUserIds]));
+
+      for (const log of callSession.participantLogs) {
+        if (!log.leftAt) log.leftAt = now;
+      }
+
+      const hadOtherJoiner = callSession.participantLogs.length > 1;
+      const durationSeconds = hadOtherJoiner
+        ? Math.max(
+            1,
+            Math.round((now.getTime() - new Date(callSession.startedAt).getTime()) / 1000)
+          )
+        : 0;
+      const finalStatus =
+        callSession.status === "ringing" && !hadOtherJoiner ? "missed" : "ended";
+
+      callSession.status = finalStatus;
+      callSession.endedAt = now;
+      callSession.durationSeconds = durationSeconds;
+      await callSession.save();
+
+      await publishCommEventToMany(audience, {
+        type: "call:ended",
+        callId: resolvedCallId,
+        conversationId: callSession.conversationId?.toString(),
+        reason: finalStatus === "missed" ? "missed" : "ended",
+      });
+
+      if (callSession.conversationId) {
+        await syncLinkedCallMessage(
+          resolvedCallId,
+          {
+            status: finalStatus,
+            durationSeconds,
+            participantCount: callSession.participantLogs.length,
+          },
+          audience
+        );
+      }
+
+      return NextResponse.json({ ended: true });
+    }
+
+    if (action === "media") {
+      if (!isUserParticipantInCall(resolvedCallId, userId)) {
+        return NextResponse.json({ error: "Not in active call" }, { status: 403 });
+      }
+      const updated = updateCallParticipantMedia(resolvedCallId, userId, media || {});
+      if (!updated) {
+        return NextResponse.json({ error: "Call room inactive" }, { status: 404 });
+      }
+
+      const recipients = updated.call.participants
+        .map((p) => p.userId)
+        .filter((id) => id !== userId);
+      await publishCommEventToMany(recipients, {
+        type: "call:media_updated",
+        callId: resolvedCallId,
+        userId,
+        media: updated.media,
+      });
+
+      return NextResponse.json({ media: updated.media });
+    }
+
+    if (action === "reaction") {
+      if (!emoji) {
+        return NextResponse.json({ error: "Emoji is required" }, { status: 400 });
+      }
+      if (!isUserParticipantInCall(resolvedCallId, userId) || !room) {
+        return NextResponse.json({ error: "Not in active call" }, { status: 403 });
+      }
+      const userDoc = await User.findById(userId).select("name").lean();
+      const burst = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        userId,
+        userName: userDoc?.name || session.user.name || "User",
+        emoji,
+        timestamp: Date.now(),
+      };
+      broadcastCallReaction(resolvedCallId, burst);
+
+      const recipients = room.participants.map((p) => p.userId);
+      await publishCommEventToMany(recipients, {
+        type: "call:reaction",
+        callId: resolvedCallId,
+        reaction: burst,
+      });
+
+      return NextResponse.json({ reaction: burst });
+    }
+
+    return NextResponse.json({ error: "Unsupported action" }, { status: 400 });
+  } catch (error) {
+    console.error("POST /api/comm/calls/[callId] error:", error);
+    return NextResponse.json({ error: "Call action failed" }, { status: 500 });
+  }
+}

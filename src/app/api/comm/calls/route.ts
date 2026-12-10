@@ -1,0 +1,282 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { z } from "zod";
+import { authOptions } from "@/lib/auth";
+import dbConnect from "@/lib/db";
+import CallSession from "@/models/CallSession";
+import ChatConversation from "@/models/ChatConversation";
+import ChatMessage from "@/models/ChatMessage";
+import User from "@/models/User";
+import {
+  assertConversationMember,
+  getParticipantUserIds,
+  isValidObjectId,
+  serializeMessages,
+} from "@/lib/comm/server-helpers";
+import {
+  createCallRoom,
+  generateRoomCode,
+  getActiveCallForConversation,
+  getActiveCallsForUser,
+  joinCallRoom,
+} from "@/lib/comm/realtime-hub";
+import { publishCommEventToMany } from "@/lib/notifications/sse-service";
+import type { CallHistoryDTO } from "@/lib/comm/types";
+
+export const dynamic = "force-dynamic";
+
+const CreateCallSchema = z.object({
+  conversationId: z.string().optional(),
+  mode: z.enum(["audio", "video"]).optional().default("video"),
+  title: z.string().trim().max(120).optional(),
+  invitedUserIds: z.array(z.string()).max(20).optional().default([]),
+  isInstantMeet: z.boolean().optional().default(false),
+});
+
+export async function GET() {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    await dbConnect();
+    const userId = session.user.id;
+    const userObjId = new mongoose.Types.ObjectId(userId);
+
+    const historyDocs = await CallSession.find({
+      $or: [
+        { hostId: userObjId },
+        { invitedUserIds: userObjId },
+        { "participantLogs.userId": userObjId },
+      ],
+    })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .lean();
+
+    const activeCalls = getActiveCallsForUser(userId);
+    const history: CallHistoryDTO[] = historyDocs.map((doc) => ({
+      id: String(doc._id),
+      roomCode: doc.roomCode,
+      conversationId: doc.conversationId ? String(doc.conversationId) : undefined,
+      title: doc.title || "Manageo Meet",
+      mode: doc.mode,
+      isGroup: Boolean(doc.isGroup),
+      hostId: String(doc.hostId),
+      status: doc.status,
+      startedAt: doc.startedAt
+        ? new Date(doc.startedAt).toISOString()
+        : new Date(doc.createdAt).toISOString(),
+      endedAt: doc.endedAt ? new Date(doc.endedAt).toISOString() : null,
+      durationSeconds: doc.durationSeconds || 0,
+      participantCount: Array.isArray(doc.participantLogs) ? doc.participantLogs.length : 0,
+    }));
+
+    return NextResponse.json({ activeCalls, history });
+  } catch (error) {
+    console.error("GET /api/comm/calls error:", error);
+    return NextResponse.json({ error: "Failed to load calls" }, { status: 500 });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const body = await req.json();
+    const parsed = CreateCallSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "Invalid request" },
+        { status: 400 }
+      );
+    }
+
+    await dbConnect();
+    const userId = session.user.id;
+    const userObjId = new mongoose.Types.ObjectId(userId);
+    const currentUser = await User.findById(userId)
+      .select("name avatarUrl")
+      .lean();
+    const hostName = currentUser?.name || session.user.name || "Manageo User";
+    const hostAvatarUrl = currentUser?.avatarUrl || undefined;
+
+    const { conversationId, mode, title, invitedUserIds, isInstantMeet } = parsed.data;
+
+    let conv = null;
+    let participantIds: string[] = [];
+    let isGroup = Boolean(isInstantMeet);
+    let resolvedTitle = title || "Instant Meet";
+
+    if (conversationId) {
+      conv = await assertConversationMember(conversationId, userId);
+      if (!conv) {
+        return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+      }
+
+      // If an active call is already live for this conversation, join it instead of spawning a duplicate
+      const existingRoom = getActiveCallForConversation(conversationId);
+      if (existingRoom) {
+        const joined = joinCallRoom({
+          callId: existingRoom.callId,
+          userId,
+          name: hostName,
+          avatarUrl: hostAvatarUrl,
+          media: {
+            audioEnabled: true,
+            videoEnabled: existingRoom.mode === "video",
+          },
+        });
+        if (!joined.ok) {
+          return NextResponse.json({ error: joined.error }, { status: 409 });
+        }
+
+        await CallSession.updateOne(
+          { _id: existingRoom.callId },
+          {
+            $set: { status: "active" },
+            $push: { participantLogs: { userId: userObjId, joinedAt: new Date() } },
+          }
+        );
+
+        await publishCommEventToMany(
+          getParticipantUserIds(conv),
+          {
+            type: "call:participant_joined",
+            callId: existingRoom.callId,
+            participant: joined.participant,
+            call: joined.call,
+          },
+          userId
+        );
+
+        return NextResponse.json({
+          call: joined.call,
+          reused: true,
+          meetPath: `/dashboard/messages/meet/${joined.call.roomCode}`,
+        });
+      }
+
+      participantIds = getParticipantUserIds(conv);
+      isGroup = conv.type === "group";
+
+      if (conv.type === "group") {
+        resolvedTitle = title || conv.name || "Group Call";
+      } else {
+        const peerId = participantIds.find((id) => id !== userId);
+        const peer = peerId
+          ? await User.findById(peerId).select("name").lean()
+          : null;
+        resolvedTitle = title || peer?.name || "Direct Call";
+      }
+    } else {
+      const validInvited = invitedUserIds.filter((id) => isValidObjectId(id) && id !== userId);
+      participantIds = Array.from(new Set([userId, ...validInvited]));
+      isGroup = true;
+      resolvedTitle = title || `${hostName}'s Meet`;
+    }
+
+    const otherParticipants = participantIds.filter((id) => id !== userId);
+    const roomCode = generateRoomCode();
+    const initialStatus = otherParticipants.length > 0 && conversationId ? "ringing" : "active";
+
+    const callSession = await CallSession.create({
+      roomCode,
+      conversationId: conv ? conv._id : undefined,
+      title: resolvedTitle,
+      mode,
+      isGroup,
+      hostId: userObjId,
+      invitedUserIds: otherParticipants.map((id) => new mongoose.Types.ObjectId(id)),
+      participantLogs: [{ userId: userObjId, joinedAt: new Date(), leftAt: null }],
+      status: initialStatus,
+      startedAt: new Date(),
+    });
+
+    const callId = callSession._id.toString();
+    const activeCall = createCallRoom({
+      callId,
+      roomCode,
+      conversationId: conv ? conv._id.toString() : undefined,
+      title: resolvedTitle,
+      mode,
+      isGroup,
+      hostId: userId,
+      hostName,
+      hostAvatarUrl,
+      invitedUserIds: otherParticipants,
+    });
+
+    let createdMessageDto = null;
+    if (conv) {
+      const callMsg = await ChatMessage.create({
+        conversationId: conv._id,
+        senderId: userObjId,
+        type: "call",
+        content: mode === "video" ? "Started a video call" : "Started an audio call",
+        attachments: [],
+        reactions: [],
+        readBy: [{ userId: userObjId, readAt: new Date() }],
+        callMetadata: {
+          callId,
+          roomCode,
+          mode,
+          status: initialStatus,
+          durationSeconds: 0,
+          participantCount: 1,
+        },
+      });
+
+      await ChatConversation.updateOne(
+        { _id: conv._id },
+        {
+          $set: {
+            lastMessageAt: callMsg.createdAt,
+            lastMessage: {
+              messageId: callMsg._id,
+              senderId: userObjId,
+              senderName: hostName,
+              text: mode === "video" ? "📹 Video call" : "📞 Audio call",
+              type: "call",
+              createdAt: callMsg.createdAt,
+            },
+          },
+        }
+      );
+
+      const serialized = await serializeMessages([callMsg.toObject()]);
+      createdMessageDto = serialized[0] || null;
+      if (createdMessageDto) {
+        await publishCommEventToMany(participantIds, {
+          type: "chat:message",
+          conversationId: conv._id.toString(),
+          message: createdMessageDto,
+        });
+      }
+    }
+
+    if (otherParticipants.length > 0) {
+      await publishCommEventToMany(otherParticipants, {
+        type: "call:incoming",
+        call: activeCall,
+      });
+    }
+
+    return NextResponse.json(
+      {
+        call: activeCall,
+        message: createdMessageDto,
+        meetPath: `/dashboard/messages/meet/${roomCode}`,
+      },
+      { status: 201 }
+    );
+  } catch (error) {
+    console.error("POST /api/comm/calls error:", error);
+    return NextResponse.json({ error: "Failed to start call" }, { status: 500 });
+  }
+}

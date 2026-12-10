@@ -1,0 +1,200 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { z } from "zod";
+import { authOptions } from "@/lib/auth";
+import dbConnect from "@/lib/db";
+import ChatMessage from "@/models/ChatMessage";
+import {
+  assertConversationMember,
+  getParticipantEntry,
+  getParticipantUserIds,
+  isValidObjectId,
+  serializeMessages,
+} from "@/lib/comm/server-helpers";
+import { publishCommEventToMany } from "@/lib/notifications/sse-service";
+
+export const dynamic = "force-dynamic";
+
+const AttachmentSchema = z.object({
+  url: z.string().min(1),
+  publicId: z.string().min(1),
+  resourceType: z.string().optional(),
+  originalFilename: z.string().optional(),
+});
+
+const SendMessageSchema = z.object({
+  content: z.string().max(5000).optional().default(""),
+  attachments: z.array(AttachmentSchema).max(10).optional().default([]),
+  replyToMessageId: z.string().optional(),
+});
+
+export async function GET(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { id } = await context.params;
+    await dbConnect();
+    const conv = await assertConversationMember(id, session.user.id);
+    if (!conv) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    const limitParam = Number(req.nextUrl.searchParams.get("limit") || "40");
+    const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 80) : 40;
+    const cursor = req.nextUrl.searchParams.get("cursor");
+
+    const query: Record<string, unknown> = { conversationId: conv._id };
+    if (cursor) {
+      if (isValidObjectId(cursor)) {
+        query._id = { $lt: new mongoose.Types.ObjectId(cursor) };
+      } else {
+        const cursorDate = new Date(cursor);
+        if (!Number.isNaN(cursorDate.getTime())) {
+          query.createdAt = { $lt: cursorDate };
+        }
+      }
+    }
+
+    const rawDesc = await ChatMessage.find(query)
+      .sort({ _id: -1 })
+      .limit(limit + 1)
+      .lean();
+
+    const hasMore = rawDesc.length > limit;
+    const sliced = hasMore ? rawDesc.slice(0, limit) : rawDesc;
+    const chronological = sliced.reverse();
+    const messages = await serializeMessages(
+      chronological as unknown as Array<Record<string, unknown>>
+    );
+    const nextCursor = hasMore && messages.length > 0 ? messages[0].id : null;
+
+    return NextResponse.json({
+      messages,
+      hasMore,
+      nextCursor,
+    });
+  } catch (err) {
+    console.error("[Comm Messages GET] Error:", err);
+    return NextResponse.json({ error: "Failed to load messages" }, { status: 500 });
+  }
+}
+
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { id } = await context.params;
+    const body = await req.json().catch(() => null);
+    const parsed = SendMessageSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json({ error: "Invalid message payload" }, { status: 400 });
+    }
+
+    const text = parsed.data.content.trim();
+    const attachments = parsed.data.attachments;
+    if (!text && attachments.length === 0) {
+      return NextResponse.json(
+        { error: "Message text or attachment is required" },
+        { status: 400 }
+      );
+    }
+
+    await dbConnect();
+    const myId = session.user.id;
+    const conv = await assertConversationMember(id, myId);
+    if (!conv) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    let replyTo:
+      | { messageId: mongoose.Types.ObjectId; senderName: string; preview: string }
+      | undefined;
+
+    if (parsed.data.replyToMessageId && isValidObjectId(parsed.data.replyToMessageId)) {
+      const targetMsg = await ChatMessage.findOne({
+        _id: parsed.data.replyToMessageId,
+        conversationId: conv._id,
+        isDeleted: { $ne: true },
+      }).lean();
+      if (targetMsg) {
+        const [serializedTarget] = await serializeMessages([
+          targetMsg as unknown as Record<string, unknown>,
+        ]);
+        const previewText =
+          serializedTarget.content ||
+          serializedTarget.attachments[0]?.originalFilename ||
+          "Attachment";
+        replyTo = {
+          messageId: targetMsg._id,
+          senderName: serializedTarget.senderName,
+          preview: previewText.slice(0, 120),
+        };
+      }
+    }
+
+    const now = new Date();
+    const myObjId = new mongoose.Types.ObjectId(myId);
+    const msgType = attachments.length > 0 && !text ? "attachment" : "text";
+    const senderName = session.user.name || "User";
+
+    const created = await ChatMessage.create({
+      conversationId: conv._id,
+      senderId: myObjId,
+      type: msgType,
+      content: text,
+      attachments,
+      replyTo,
+      readBy: [{ userId: myObjId, readAt: now }],
+    });
+
+    const summaryText =
+      text ||
+      (attachments.length === 1
+        ? `Sent ${attachments[0].originalFilename || "an attachment"}`
+        : `Sent ${attachments.length} attachments`);
+
+    conv.lastMessage = {
+      messageId: created._id,
+      senderId: myObjId,
+      senderName,
+      text: summaryText.slice(0, 160),
+      type: msgType,
+      createdAt: now,
+    };
+    conv.lastMessageAt = now;
+    const myParticipant = getParticipantEntry(conv, myId);
+    if (myParticipant) {
+      myParticipant.lastReadAt = now;
+    }
+    await conv.save();
+
+    const [messageDto] = await serializeMessages([
+      created.toObject() as unknown as Record<string, unknown>,
+    ]);
+
+    const audience = getParticipantUserIds(conv);
+    publishCommEventToMany(audience, {
+      type: "chat:message",
+      conversationId: id,
+      message: messageDto,
+    });
+
+    return NextResponse.json({ message: messageDto }, { status: 201 });
+  } catch (err) {
+    console.error("[Comm Messages POST] Error:", err);
+    return NextResponse.json({ error: "Failed to send message" }, { status: 500 });
+  }
+}
