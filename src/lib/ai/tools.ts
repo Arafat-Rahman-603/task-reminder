@@ -27,6 +27,7 @@ import { isModuleAllowedForScopes, type McpModuleScopeKey } from "@/lib/mcp-scop
 import { computeMoneyOverviewMetrics, type AnalyticsAccount, type AnalyticsInvestment, type AnalyticsInvestmentTx, type AnalyticsTransaction } from "@/lib/money-analytics";
 import { invalidateKnowledgeCache, retrieveHybridContext } from "@/lib/ai/rag";
 import { buildVisibilityMongoFilter, canUserEditItem } from "@/lib/itemPermissions";
+import { hasModulePermission, IWorkspacePermissions } from "@/lib/workspacePermissions";
 
 export type PermissionMode = "review" | "default_approved" | "turbo";
 export type ToolMutability = "read" | "write" | "delete";
@@ -164,9 +165,6 @@ function parseValidDateOrThrow(raw: unknown, fieldLabel: string): Date {
   }
   return d;
 }
-
-import { hasModulePermission, IWorkspacePermissions } from "@/lib/workspacePermissions";
-import { canUserEditItem } from "@/lib/itemPermissions";
 
 async function resolveWorkspaceContext(
   ctx: ToolExecutionContext,

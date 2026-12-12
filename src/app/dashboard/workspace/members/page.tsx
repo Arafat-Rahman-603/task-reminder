@@ -20,11 +20,11 @@ export default async function WorkspaceMembersPage() {
     redirect("/dashboard");
   }
 
-  const activeWorkspace = workspaceInfo.activeWorkspace;
-  const isOwnerOrAdmin = ["owner", "admin"].includes(activeWorkspace.role);
-  const isTeam = activeWorkspace.type === "team";
+  const activeWorkspace = workspaceInfo?.activeWorkspace;
+  const isOwnerOrAdmin = ["owner", "admin"].includes(activeWorkspace?.role || "");
+  const isTeam = activeWorkspace?.type === "team";
 
-  if (!isTeam) {
+  if (!isTeam || !activeWorkspace) {
     return (
       <div className="w-full max-w-2xl mx-auto my-12 p-8 bg-stitch-surface border border-surface-variant/30 rounded-2xl text-center space-y-4">
         <h2 className="text-xl font-bold text-on-surface">Team Workspace Required</h2>

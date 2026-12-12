@@ -2,6 +2,8 @@ export type Role = "owner" | "admin" | "member" | "viewer";
 
 export interface IWorkspacePermissions {
   tasks?: { view?: boolean; create?: boolean; edit?: boolean; delete?: boolean; assign?: boolean };
+  notes?: { view?: boolean; create?: boolean; edit?: boolean; delete?: boolean };
+  ideas?: { view?: boolean; create?: boolean; edit?: boolean; delete?: boolean };
   projects?: { view?: boolean; create?: boolean; edit?: boolean; delete?: boolean };
   routines?: { view?: boolean; manage?: boolean };
   customSections?: { view?: boolean; manage?: boolean };
@@ -16,6 +18,8 @@ export function getDefaultPermissions(role: Role): IWorkspacePermissions {
   if (role === "owner" || role === "admin") {
     return {
       tasks: { view: true, create: true, edit: true, delete: true, assign: true },
+      notes: { view: true, create: true, edit: true, delete: true },
+      ideas: { view: true, create: true, edit: true, delete: true },
       projects: { view: true, create: true, edit: true, delete: true },
       routines: { view: true, manage: true },
       customSections: { view: true, manage: true },
@@ -30,6 +34,8 @@ export function getDefaultPermissions(role: Role): IWorkspacePermissions {
   if (role === "member") {
     return {
       tasks: { view: true, create: true, edit: true, delete: false, assign: true },
+      notes: { view: true, create: true, edit: true, delete: false },
+      ideas: { view: true, create: true, edit: true, delete: false },
       projects: { view: true, create: true, edit: true, delete: false },
       routines: { view: true, manage: true },
       customSections: { view: true, manage: true },
@@ -44,6 +50,8 @@ export function getDefaultPermissions(role: Role): IWorkspacePermissions {
   // viewer
   return {
     tasks: { view: true, create: false, edit: false, delete: false, assign: false },
+    notes: { view: true, create: false, edit: false, delete: false },
+    ideas: { view: true, create: false, edit: false, delete: false },
     projects: { view: true, create: false, edit: false, delete: false },
     routines: { view: true, manage: false },
     customSections: { view: true, manage: false },

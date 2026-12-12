@@ -55,7 +55,7 @@ export default function CustomSectionClient({ section, fields, initialRecords, i
           id: f._id,
           label: f.name,
           type: 'select',
-          options: uniqueValues.map(v => ({ value: v, label: v }))
+          options: uniqueValues.map(v => ({ value: String(v), label: String(v) }))
         });
       }
     }

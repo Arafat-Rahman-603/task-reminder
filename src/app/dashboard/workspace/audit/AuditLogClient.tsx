@@ -25,7 +25,9 @@ interface AuditLogClientProps {
   workspace: {
     _id: string;
     name: string;
-    [key: string]: unknown;
+    type?: string;
+    role?: string;
+    subscription?: Record<string, unknown>;
   };
   initialLogs: WorkspaceAuditLogItem[];
 }

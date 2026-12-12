@@ -352,7 +352,7 @@ export async function verifyAndEnrollBiometrics(data: {
       return { success: false, error: "Unauthorized" };
     }
     const userId = session.user.id;
-    const rate = checkCommRateLimit(`bio-assert:${userId}:${data.scope}`, 20, 60_000);
+    const rate = checkCommRateLimit(`bio-enroll:${userId}`, 20, 60_000);
     if (!rate.allowed) {
       return { success: false, error: "Too many biometric verification attempts. Please wait a moment." };
     }
@@ -580,7 +580,7 @@ export async function verifyBiometricAssertion(data: {
       return { success: false, error: "Unauthorized" };
     }
     const userId = session.user.id;
-    const rate = checkCommRateLimit(`bio-assert:${userId}:${data.scope}`, 20, 60_000);
+    const rate = checkCommRateLimit(`bio-enroll:${userId}`, 20, 60_000);
     if (!rate.allowed) {
       return { success: false, error: "Too many biometric verification attempts. Please wait a moment." };
     }

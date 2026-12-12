@@ -13,11 +13,11 @@ export type ItemEditableBy = "workspace" | "creator_only" | "restricted";
 export type WorkspaceItemRole = "owner" | "admin" | "member" | "viewer";
 
 export interface PermissionItem {
-  userId: Types.ObjectId | string | { _id?: Types.ObjectId | string };
-  visibility?: ItemVisibility;
-  visibleToMembers?: Array<Types.ObjectId | string | { _id?: Types.ObjectId | string }>;
-  editableBy?: ItemEditableBy;
-  editableByMembers?: Array<Types.ObjectId | string | { _id?: Types.ObjectId | string }>;
+  userId?: Types.ObjectId | string | { _id?: Types.ObjectId | string } | unknown;
+  visibility?: ItemVisibility | string;
+  visibleToMembers?: Array<Types.ObjectId | string | { _id?: Types.ObjectId | string } | unknown>;
+  editableBy?: ItemEditableBy | string;
+  editableByMembers?: Array<Types.ObjectId | string | { _id?: Types.ObjectId | string } | unknown>;
 }
 
 /**
@@ -41,7 +41,7 @@ export function canUserViewItem({
   const creatorId = getIdString(item.userId);
   if (creatorId && creatorId === userId) return true;
 
-  const visibility: ItemVisibility = item.visibility || "workspace";
+  const visibility = (item.visibility as ItemVisibility) || "workspace";
   if (visibility === "workspace") return true;
 
   if (visibility === "restricted") {
@@ -81,7 +81,7 @@ export function canUserEditItem({
   // Enforce view permission: members cannot edit items they are not permitted to view
   if (!canUserViewItem({ item, userId, userRole })) return false;
 
-  const editableBy: ItemEditableBy = item.editableBy || "workspace";
+  const editableBy = (item.editableBy as ItemEditableBy) || "workspace";
   if (editableBy === "workspace") return true;
 
   if (editableBy === "restricted") {

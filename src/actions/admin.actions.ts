@@ -313,7 +313,7 @@ export async function getAdminUsers(filters?: {
     { $group: { _id: "$workspaceId", count: { $sum: 1 } } },
   ]);
 
-  const memberCountMap = new Map(
+  const memberCountMap = new Map<string, number>(
     memberCounts.map((mc: { _id: { toString(): string }; count: number }) => [mc._id.toString(), mc.count])
   );
 

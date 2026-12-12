@@ -28,7 +28,9 @@ interface MembersListClientProps {
   workspace: {
     _id: string;
     name: string;
-    [key: string]: unknown;
+    type?: string;
+    role?: string;
+    subscription?: Record<string, unknown>;
   };
   initialMembers: WorkspaceMemberListItem[];
   customRoles: Array<{ _id: string; name: string; color?: string; [key: string]: unknown }>;
