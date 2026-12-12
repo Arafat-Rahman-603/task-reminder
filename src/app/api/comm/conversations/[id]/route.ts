@@ -4,11 +4,13 @@ import { z } from "zod";
 import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
+import UserBlock from "@/models/UserBlock";
 import ChatConversation from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
 import { destroyCloudinaryAttachments } from "@/lib/comm/cloudinary-cleanup";
 import {
   assertConversationMember,
+  getBlockRelation,
   getParticipantEntry,
   getParticipantUserIds,
   hydrateConversationDTOs,
@@ -20,10 +22,34 @@ import {
   hasGroupPermission,
   normalizeGroupPermissions,
 } from "@/lib/comm/permissions";
+import { HEX_COLOR_RE, normalizeChatTheme } from "@/lib/comm/chat-themes";
 
 export const dynamic = "force-dynamic";
 
 const ScopeEnum = z.enum(["everyone", "admins_only", "selected_members"]);
+const ThemePresetEnum = z.enum([
+  "default",
+  "ocean",
+  "emerald",
+  "sunset",
+  "rose",
+  "violet",
+  "amber",
+  "midnight",
+  "custom",
+]);
+const ThemePatternEnum = z.enum(["dots", "grid", "waves", "none"]);
+
+const ChatThemeUpdateSchema = z.object({
+  preset: ThemePresetEnum,
+  outgoingBg: z.string().regex(HEX_COLOR_RE).optional(),
+  outgoingBgEnd: z.string().regex(HEX_COLOR_RE).optional(),
+  outgoingText: z.string().regex(HEX_COLOR_RE).optional(),
+  wallpaper: z.string().regex(HEX_COLOR_RE).optional(),
+  wallpaperSecondary: z.string().regex(HEX_COLOR_RE).optional(),
+  pattern: ThemePatternEnum.optional(),
+  accent: z.string().regex(HEX_COLOR_RE).optional(),
+});
 
 const UpdateConversationSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
@@ -33,7 +59,11 @@ const UpdateConversationSchema = z.object({
   leaveGroup: z.boolean().optional(),
   muted: z.boolean().optional(),
   pinned: z.boolean().optional(),
-  requestAction: z.enum(["accept", "decline"]).optional(),
+  archived: z.boolean().optional(),
+  removeFromList: z.boolean().optional(),
+  disappearingMessagesSeconds: z.union([z.literal(0), z.literal(86400)]).optional(),
+  isEncrypted: z.boolean().optional(),
+  requestAction: z.enum(["accept", "decline", "restore"]).optional(),
   groupPermissions: z
     .object({
       sendMessages: ScopeEnum.optional(),
@@ -54,6 +84,7 @@ const UpdateConversationSchema = z.object({
       role: z.enum(["admin", "member"]),
     })
     .optional(),
+  chatTheme: ChatThemeUpdateSchema.optional(),
 });
 
 export async function GET(
@@ -117,12 +148,120 @@ export async function PATCH(
     const audienceBefore = getParticipantUserIds(conv);
     let systemNote: string | null = null;
     let removedUserId: string | undefined;
+    const pendingEvents: Array<{ targets: string[]; event: Record<string, unknown> }> = [];
 
     if (typeof data.muted === "boolean") {
       myEntry.muted = data.muted;
     }
     if (typeof data.pinned === "boolean") {
       myEntry.pinned = data.pinned;
+    }
+    if (typeof data.archived === "boolean") {
+      myEntry.archived = data.archived;
+      if (data.archived) myEntry.pinned = false;
+    }
+    if (data.removeFromList) {
+      myEntry.hiddenAt = new Date();
+      myEntry.pinned = false;
+      myEntry.archived = false;
+    }
+    if (typeof data.disappearingMessagesSeconds === "number") {
+      if (conv.type === "group" && !hasGroupPermission(conv, myId, "editGroupInfo")) {
+        return NextResponse.json(
+          { error: "You do not have permission to change disappearing messages in this group" },
+          { status: 403 }
+        );
+      }
+      if (conv.type === "direct") {
+        const peerId = getParticipantUserIds(conv).find((uid) => uid !== myId);
+        if (peerId) {
+          const block = await getBlockRelation(myId, peerId);
+          if (block.anyBlocked) {
+            return NextResponse.json(
+              { error: "Cannot change disappearing messages while a user block is active." },
+              { status: 403 }
+            );
+          }
+        }
+        if (
+          conv.requestStatus === "declined" ||
+          (conv.requestStatus === "pending" && conv.requestedBy?.toString() === myId)
+        ) {
+          return NextResponse.json(
+            { error: "Wait until the message request is accepted to enable disappearing messages." },
+            { status: 403 }
+          );
+        }
+      }
+      conv.disappearingMessagesSeconds = data.disappearingMessagesSeconds;
+      systemNote =
+        data.disappearingMessagesSeconds > 0
+          ? `${session.user.name || "User"} turned on 24-hour disappearing messages.`
+          : `${session.user.name || "User"} turned off disappearing messages.`;
+    }
+    if (typeof data.isEncrypted === "boolean") {
+      if (conv.type !== "direct") {
+        return NextResponse.json(
+          { error: "End-to-end encryption is available for direct conversations" },
+          { status: 400 }
+        );
+      }
+      const peerId = getParticipantUserIds(conv).find((uid) => uid !== myId);
+      if (peerId) {
+        const block = await getBlockRelation(myId, peerId);
+        if (block.anyBlocked) {
+          return NextResponse.json(
+            { error: "Cannot toggle encryption while a user block is active." },
+            { status: 403 }
+          );
+        }
+      }
+      if (
+        conv.requestStatus === "declined" ||
+        (conv.requestStatus === "pending" && conv.requestedBy?.toString() === myId)
+      ) {
+        return NextResponse.json(
+          { error: "Wait until the message request is accepted to toggle End-to-End Encryption." },
+          { status: 403 }
+        );
+      }
+      conv.isEncrypted = data.isEncrypted;
+      systemNote = data.isEncrypted
+        ? `${session.user.name || "User"} enabled End-to-End Encryption (ECDH P-256 + AES-GCM).`
+        : `${session.user.name || "User"} switched off End-to-End Encryption.`;
+    }
+    if (data.chatTheme !== undefined) {
+      if (conv.type === "group" && !hasGroupPermission(conv, myId, "editGroupInfo")) {
+        return NextResponse.json(
+          { error: "You do not have permission to change this group's theme" },
+          { status: 403 }
+        );
+      }
+      if (conv.type === "direct") {
+        if (conv.requestStatus === "declined") {
+          return NextResponse.json(
+            { error: "Cannot change theme of a declined conversation" },
+            { status: 403 }
+          );
+        }
+        if (conv.requestStatus === "pending" && conv.requestedBy?.toString() === myId) {
+          return NextResponse.json(
+            { error: "Wait for recipient to accept the message request before changing theme" },
+            { status: 403 }
+          );
+        }
+      }
+      const normalizedTheme = normalizeChatTheme(data.chatTheme);
+      conv.set("chatTheme", normalizedTheme);
+      pendingEvents.push({
+        targets: audienceBefore,
+        event: {
+          type: "chat:theme_updated",
+          conversationId: id,
+          chatTheme: normalizedTheme,
+          updatedByName: session.user.name || "User",
+        },
+      });
     }
 
     if (data.requestAction) {
@@ -133,25 +272,93 @@ export async function PATCH(
         );
       }
       if (data.requestAction === "accept") {
-        if (conv.requestedBy && conv.requestedBy.toString() === myId && conv.requestStatus === "pending") {
+        const peerId = getParticipantUserIds(conv).find((uid) => uid !== myId);
+        if (peerId) {
+          const block = await getBlockRelation(myId, peerId);
+          if (block.anyBlocked) {
+            return NextResponse.json(
+              { error: "Unblock this user before accepting their message request." },
+              { status: 403 }
+            );
+          }
+        }
+        if (conv.requestedBy && conv.requestedBy.toString() === myId) {
           return NextResponse.json(
             { error: "Only the recipient can accept a message request" },
             { status: 403 }
           );
         }
+        if (conv.requestStatus === "accepted") {
+          return NextResponse.json(
+            { error: "Message request is already accepted" },
+            { status: 400 }
+          );
+        }
         conv.requestStatus = "accepted";
         systemNote = `${session.user.name || "User"} accepted the message request — you can now chat and call freely.`;
-        publishCommEventToMany(audienceBefore, {
-          type: "chat:request_updated",
-          conversationId: id,
-          requestStatus: "accepted",
+        pendingEvents.push({
+          targets: audienceBefore,
+          event: {
+            type: "chat:request_updated",
+            conversationId: id,
+            requestStatus: "accepted",
+          },
         });
       } else if (data.requestAction === "decline") {
+        if (conv.requestedBy && conv.requestedBy.toString() === myId) {
+          return NextResponse.json(
+            { error: "Only the recipient can decline a message request" },
+            { status: 403 }
+          );
+        }
+        if (conv.requestStatus !== "pending") {
+          return NextResponse.json(
+            { error: "Only pending message requests can be declined" },
+            { status: 400 }
+          );
+        }
         conv.requestStatus = "declined";
-        publishCommEventToMany(audienceBefore, {
-          type: "chat:request_updated",
-          conversationId: id,
-          requestStatus: "declined",
+        pendingEvents.push({
+          targets: audienceBefore,
+          event: {
+            type: "chat:request_updated",
+            conversationId: id,
+            requestStatus: "declined",
+          },
+        });
+      } else if (data.requestAction === "restore") {
+        const peerId = getParticipantUserIds(conv).find((uid) => uid !== myId);
+        if (peerId) {
+          const block = await getBlockRelation(myId, peerId);
+          if (block.anyBlocked) {
+            return NextResponse.json(
+              { error: "Unblock this user before restoring their message request." },
+              { status: 403 }
+            );
+          }
+        }
+        if (conv.requestedBy && conv.requestedBy.toString() === myId) {
+          return NextResponse.json(
+            { error: "Only the recipient can restore a declined message request" },
+            { status: 403 }
+          );
+        }
+        if (conv.requestStatus !== "declined") {
+          return NextResponse.json(
+            { error: "Only declined requests can be restored" },
+            { status: 400 }
+          );
+        }
+        conv.requestStatus = "accepted";
+        myEntry.hiddenAt = null;
+        systemNote = `${session.user.name || "User"} accepted the previously declined message request.`;
+        pendingEvents.push({
+          targets: audienceBefore,
+          event: {
+            type: "chat:request_updated",
+            conversationId: id,
+            requestStatus: "accepted",
+          },
         });
       }
     }
@@ -283,13 +490,33 @@ export async function PATCH(
           (uid) => isValidObjectId(uid) && !existingIds.has(uid)
         );
         if (candidateIds.length > 0) {
-          const users = await User.find({
-            _id: { $in: candidateIds.map((uid) => new mongoose.Types.ObjectId(uid)) },
-          })
-            .select("_id name")
-            .lean();
+          const myObjId = new mongoose.Types.ObjectId(myId);
+          const candidateObjIds = candidateIds.map((uid) => new mongoose.Types.ObjectId(uid));
+          const [users, blocks] = await Promise.all([
+            User.find({
+              _id: { $in: candidateObjIds },
+              isSuspended: { $ne: true },
+              status: { $ne: "suspended" },
+            })
+              .select("_id name")
+              .lean(),
+            UserBlock.find({
+              $or: [
+                { blockerId: myObjId, blockedId: { $in: candidateObjIds } },
+                { blockerId: { $in: candidateObjIds }, blockedId: myObjId },
+              ],
+            })
+              .select("blockerId blockedId")
+              .lean(),
+          ]);
+          const blockedPeers = new Set<string>();
+          for (const b of blocks) {
+            if (b.blockerId.toString() === myId) blockedPeers.add(b.blockedId.toString());
+            if (b.blockedId.toString() === myId) blockedPeers.add(b.blockerId.toString());
+          }
+          const allowedUsers = users.filter((u) => !blockedPeers.has(u._id.toString()));
           const now = new Date();
-          for (const u of users) {
+          for (const u of allowedUsers) {
             conv.participants.push({
               userId: u._id,
               role: "member",
@@ -299,8 +526,8 @@ export async function PATCH(
               pinned: false,
             });
           }
-          if (users.length > 0) {
-            systemNote = `${session.user.name || "Admin"} added ${users
+          if (allowedUsers.length > 0) {
+            systemNote = `${session.user.name || "Admin"} added ${allowedUsers
               .map((u) => u.name || "user")
               .join(", ")}`;
           }
@@ -379,6 +606,9 @@ export async function PATCH(
     }
 
     await conv.save();
+    for (const item of pendingEvents) {
+      publishCommEventToMany(item.targets, item.event as Parameters<typeof publishCommEventToMany>[1]);
+    }
     const audienceAll = Array.from(
       new Set([...audienceBefore, ...getParticipantUserIds(conv)])
     );
@@ -421,6 +651,15 @@ export async function DELETE(
         { error: "Built-in Team Workspace channels cannot be deleted directly" },
         { status: 403 }
       );
+    }
+
+    if (conv.type === "direct") {
+      const myObjId = new mongoose.Types.ObjectId(session.user.id);
+      await ChatMessage.updateMany(
+        { conversationId: conv._id },
+        { $addToSet: { deletedForUserIds: myObjId } }
+      );
+      return NextResponse.json({ success: true, cleared: true });
     }
 
     const myEntry = getParticipantEntry(conv, session.user.id);

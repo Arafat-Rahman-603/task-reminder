@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { AuthLayout } from "@/components/auth/AuthLayout";
 
@@ -9,39 +9,85 @@ import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { Label } from "@/components/ui/Label";
 
-export default function ResetPasswordPage() {
+function ResetPasswordForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const [email, setEmail] = useState(searchParams.get("email") || "");
   const [otp, setOtp] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!email.trim()) {
+      setError("Email address is required");
+      return;
+    }
     if (newPassword !== confirmPassword) {
       setError("Passwords do not match");
       return;
     }
     setLoading(true);
     setError("");
+    setSuccess("");
 
-    // TODO: Connect to actual /api/auth/reset-password when implemented
-    setTimeout(() => {
+    try {
+      const res = await fetch("/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: email.trim(),
+          otp: otp.trim(),
+          newPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data?.error || "Failed to reset password");
+        setLoading(false);
+        return;
+      }
+
+      setSuccess("Password reset successfully. Redirecting to login...");
+      setTimeout(() => {
+        router.push("/login");
+      }, 1000);
+    } catch {
+      setError("Unable to reset password right now. Please try again.");
       setLoading(false);
-      router.push("/login");
-    }, 1000);
+    }
   };
 
   return (
-    <AuthLayout title="Choose a new password" subtitle="Enter your verification code and new password">
+    <AuthLayout title="Choose a new password" subtitle="Enter your email, verification code, and new password">
       <form className="space-y-4" onSubmit={handleSubmit} method="POST">
         {error && (
           <div className="p-3 text-sm font-medium text-danger-foreground bg-danger/90 rounded-md text-center">
             {error}
           </div>
         )}
+        {success && (
+          <div className="p-3 text-sm font-medium text-emerald-100 bg-emerald-600/80 rounded-md text-center">
+            {success}
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <Label htmlFor="email">Email Address</Label>
+          <Input
+            id="email"
+            type="email"
+            required
+            placeholder="you@example.com"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            disabled={loading}
+          />
+        </div>
 
         <div className="space-y-2">
           <Label htmlFor="otp">Verification Code</Label>
@@ -66,6 +112,7 @@ export default function ResetPasswordPage() {
               type={showPassword ? "text" : "password"}
               required
               minLength={6}
+              maxLength={128}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               disabled={loading}
@@ -89,6 +136,7 @@ export default function ResetPasswordPage() {
             type={showPassword ? "text" : "password"}
             required
             minLength={6}
+            maxLength={128}
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
             disabled={loading}
@@ -96,7 +144,7 @@ export default function ResetPasswordPage() {
         </div>
 
         <div className="pt-2">
-          <Button type="submit" className="w-full" disabled={loading || !otp || !newPassword || !confirmPassword}>
+          <Button type="submit" className="w-full" disabled={loading || !email || !otp || !newPassword || !confirmPassword}>
             {loading ? "Resetting..." : "Reset Password"}
           </Button>
         </div>
@@ -108,5 +156,13 @@ export default function ResetPasswordPage() {
         </Link>
       </p>
     </AuthLayout>
+  );
+}
+
+export default function ResetPasswordPage() {
+  return (
+    <Suspense fallback={null}>
+      <ResetPasswordForm />
+    </Suspense>
   );
 }

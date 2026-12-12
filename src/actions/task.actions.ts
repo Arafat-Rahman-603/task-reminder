@@ -9,15 +9,19 @@ import Reminder from "@/models/Reminder";
 import TaskHistory from "@/models/TaskHistory";
 import { z } from "zod";
 import { createReminder, updateReminderTime, deleteRemindersByEntity } from "./reminder.actions";
-import { deleteAttachments } from "./cloudinary.actions";
+import { deleteAttachments, verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { Types } from "mongoose";
 import { Notification } from "@/models/Notification";
 import User from "@/models/User";
+
+const taskStatusEnum = z.enum(["Inbox", "Planned", "In Progress", "Completed", "Cancelled", "Backlog", "To Do", "In Review", "Done", "Blocked", "Problem/Error"]);
 
 const createTaskSchema = z.object({
   title: z.string().min(1, "Title is required").max(500),
   description: z.string().max(5000).optional(),
   notes: z.string().max(10000).optional(),
-  status: z.enum(["Inbox", "Planned", "In Progress", "Completed", "Cancelled", "Backlog", "To Do", "In Review", "Done", "Blocked", "Problem/Error"]).optional(),
+  status: taskStatusEnum.optional(),
   priority: z.enum(["Low", "Medium", "High", "Urgent"]).optional(),
   dueDate: z.string().optional(),
   dueTime: z.string().optional(),
@@ -27,6 +31,28 @@ const createTaskSchema = z.object({
   tags: z.array(z.string()).optional(),
   reminderTime: z.string().optional(),
   assigneeId: z.string().optional(),
+  attachments: z.array(z.object({
+    url: z.string(),
+    publicId: z.string(),
+    resourceType: z.string().optional(),
+    originalFilename: z.string().optional()
+  })).optional(),
+});
+
+const updateTaskSchema = z.object({
+  title: z.string().min(1).max(500).optional(),
+  description: z.string().max(5000).nullable().optional(),
+  notes: z.string().max(10000).nullable().optional(),
+  status: taskStatusEnum.optional(),
+  priority: z.enum(["Low", "Medium", "High", "Urgent"]).optional(),
+  dueDate: z.string().nullable().optional(),
+  dueTime: z.string().nullable().optional(),
+  startDate: z.string().nullable().optional(),
+  startTime: z.string().nullable().optional(),
+  recurringSchedule: z.string().nullable().optional(),
+  tags: z.array(z.string()).optional(),
+  reminderTime: z.string().nullable().optional(),
+  assigneeId: z.string().nullable().optional(),
   attachments: z.array(z.object({
     url: z.string(),
     publicId: z.string(),
@@ -52,8 +78,26 @@ export async function createTask(data: z.infer<typeof createTaskSchema>) {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    if (validated.assigneeId && validated.assigneeId !== userId) {
-      if (activeWorkspace.type === "team") {
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "tasks", "create");
+
+    if (validated.attachments && validated.attachments.length > 0) {
+      for (const att of validated.attachments) {
+        const owned = await verifyPublicIdOwnership(userId, att.publicId);
+        if (!owned) {
+          throw new Error("Unauthorized attachment reference");
+        }
+      }
+    }
+
+    if (validated.assigneeId) {
+      if (!Types.ObjectId.isValid(validated.assigneeId)) {
+        throw new Error("Invalid assignee ID");
+      }
+      if (validated.assigneeId !== userId) {
+        if (activeWorkspace.type !== "team") {
+          throw new Error("Cannot assign personal workspace tasks to another user");
+        }
+        await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "tasks", "assign");
         const WorkspaceMembership = (await import("@/models/WorkspaceMembership")).default;
         const isMember = await WorkspaceMembership.exists({
           workspaceId: activeWorkspace._id,
@@ -64,6 +108,15 @@ export async function createTask(data: z.infer<typeof createTaskSchema>) {
           throw new Error("Assignee is not an active member of this workspace");
         }
       }
+    }
+
+    const parsedDueDate = validated.dueDate ? new Date(validated.dueDate) : undefined;
+    if (parsedDueDate && Number.isNaN(parsedDueDate.getTime())) {
+      throw new Error("Invalid due date");
+    }
+    const parsedStartDate = validated.startDate ? new Date(validated.startDate) : undefined;
+    if (parsedStartDate && Number.isNaN(parsedStartDate.getTime())) {
+      throw new Error("Invalid start date");
     }
 
     // Generate unique slug scoped to workspace
@@ -120,10 +173,13 @@ export async function createTask(data: z.infer<typeof createTaskSchema>) {
         userId: validated.assigneeId,
         type: "TASK_ASSIGNED",
         title: "New Task Assigned",
-        body: "You have been assigned to task: ",
+        body: `You have been assigned to task: ${task.title}`,
+        message: `You have been assigned to task: ${task.title}`,
         entityType: "TASK",
         entityId: task._id.toString(),
-        url: "/dashboard/tasks/",
+        url: `/dashboard/tasks/${task.slug}`,
+        link: `/dashboard/tasks/${task.slug}`,
+        status: "SENT",
       });
     }
 
@@ -159,6 +215,8 @@ export async function createTask(data: z.infer<typeof createTaskSchema>) {
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { tasks: [] };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "tasks", "view");
 
     let query: Record<string, unknown> = { workspaceId: activeWorkspace._id };
     
@@ -208,30 +266,36 @@ export async function updateTaskStatus(taskId: string, status: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(taskId)) throw new Error("Invalid task ID");
+
+    const parsedStatus = taskStatusEnum.parse(status);
 
     await dbConnect();
-  const userId = session.user.id;
+    const userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    const isDoneOrCompleted = status === "Completed" || status === "Done";
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "tasks", "edit");
+
+    const isDoneOrCompleted = parsedStatus === "Completed" || parsedStatus === "Done";
     const oldTask = await Task.findOne({ _id: taskId, workspaceId: activeWorkspace._id });
+    if (!oldTask) throw new Error("Task not found or access denied");
     await Task.findOneAndUpdate(
       { _id: taskId, workspaceId: activeWorkspace._id },
-      { status, completedAt: isDoneOrCompleted ? new Date() : null }
+      { status: parsedStatus, completedAt: isDoneOrCompleted ? new Date() : null }
     );
     
-    if (oldTask && oldTask.status !== status) {
+    if (oldTask && oldTask.status !== parsedStatus) {
       await TaskHistory.create({
         userId,
         taskId,
         taskTitle: oldTask.title,
-        action: `Status changed to ${status}`,
+        action: `Status changed to ${parsedStatus}`,
         field: "status",
         previousValue: oldTask.status,
-        newValue: status
+        newValue: parsedStatus
       });
 
       const notifyUserId = oldTask.assigneeId?.toString() === userId ? oldTask.userId : oldTask.assigneeId;
@@ -240,7 +304,7 @@ export async function updateTaskStatus(taskId: string, status: string) {
           userId: notifyUserId,
           type: "TASK_STATUS_CHANGED",
           title: "Task Status Updated",
-          body: `Task "${oldTask.title}" is now ${status}`,
+          body: `Task "${oldTask.title}" is now ${parsedStatus}`,
           entityType: "TASK",
           entityId: taskId,
           url: `/dashboard/tasks/${oldTask.slug || ""}`,
@@ -287,6 +351,8 @@ export async function getTaskBySlug(slug: string) {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return null;
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "tasks", "view");
+
     void User;
     interface PopulatedTaskLean {
       assigneeId?: { image?: string; avatarUrl?: string; avatarPublicId?: string; [key: string]: unknown } | null;
@@ -316,6 +382,9 @@ export async function updateTask(taskId: string, data: Partial<z.infer<typeof cr
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(taskId)) throw new Error("Invalid task ID");
+
+    const validated = updateTaskSchema.parse(data);
 
     await dbConnect();
     const userId = session.user.id;
@@ -324,36 +393,84 @@ export async function updateTask(taskId: string, data: Partial<z.infer<typeof cr
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    const updateData: Record<string, unknown> = { ...data };
-    if (data.dueDate !== undefined) updateData.dueDate = data.dueDate ? new Date(data.dueDate) : null;
-    if (data.startDate !== undefined) updateData.startDate = data.startDate ? new Date(data.startDate) : null;
-    if (data.assigneeId !== undefined) {
-      if (data.assigneeId && data.assigneeId !== userId && activeWorkspace.type === "team") {
-        const WorkspaceMembership = (await import("@/models/WorkspaceMembership")).default;
-        const isMember = await WorkspaceMembership.exists({
-          workspaceId: activeWorkspace._id,
-          userId: data.assigneeId,
-          status: { $ne: "suspended" }
-        });
-        if (!isMember) {
-          throw new Error("Assignee is not an active member of this workspace");
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "tasks", "edit");
+
+    if (validated.attachments && validated.attachments.length > 0) {
+      for (const att of validated.attachments) {
+        const owned = await verifyPublicIdOwnership(userId, att.publicId);
+        if (!owned) {
+          throw new Error("Unauthorized attachment reference");
         }
       }
-      updateData.assigneeId = data.assigneeId;
+    }
+
+    const updateData: Record<string, unknown> = {};
+    if (validated.title !== undefined) updateData.title = validated.title;
+    if (validated.description !== undefined) updateData.description = validated.description;
+    if (validated.notes !== undefined) updateData.notes = validated.notes;
+    if (validated.status !== undefined) updateData.status = validated.status;
+    if (validated.priority !== undefined) updateData.priority = validated.priority;
+    if (validated.dueTime !== undefined) updateData.dueTime = validated.dueTime;
+    if (validated.startTime !== undefined) updateData.startTime = validated.startTime;
+    if (validated.recurringSchedule !== undefined) updateData.recurringSchedule = validated.recurringSchedule;
+    if (validated.tags !== undefined) updateData.tags = validated.tags;
+    if (validated.attachments !== undefined) updateData.attachments = validated.attachments;
+
+    if (validated.dueDate !== undefined) {
+      if (validated.dueDate) {
+        const d = new Date(validated.dueDate);
+        if (Number.isNaN(d.getTime())) throw new Error("Invalid due date");
+        updateData.dueDate = d;
+      } else {
+        updateData.dueDate = null;
+      }
+    }
+    if (validated.startDate !== undefined) {
+      if (validated.startDate) {
+        const d = new Date(validated.startDate);
+        if (Number.isNaN(d.getTime())) throw new Error("Invalid start date");
+        updateData.startDate = d;
+      } else {
+        updateData.startDate = null;
+      }
+    }
+    if (validated.assigneeId !== undefined) {
+      if (validated.assigneeId) {
+        if (!Types.ObjectId.isValid(validated.assigneeId)) {
+          throw new Error("Invalid assignee ID");
+        }
+        if (validated.assigneeId !== userId) {
+          if (activeWorkspace.type !== "team") {
+            throw new Error("Cannot assign personal workspace tasks to another user");
+          }
+          await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "tasks", "assign");
+          const WorkspaceMembership = (await import("@/models/WorkspaceMembership")).default;
+          const isMember = await WorkspaceMembership.exists({
+            workspaceId: activeWorkspace._id,
+            userId: validated.assigneeId,
+            status: { $ne: "suspended" }
+          });
+          if (!isMember) {
+            throw new Error("Assignee is not an active member of this workspace");
+          }
+        }
+      }
+      updateData.assigneeId = validated.assigneeId || null;
     }
     
     // Automatically set completedAt
-    if (data.status === "Completed" || data.status === "Done") {
+    if (validated.status === "Completed" || validated.status === "Done") {
       updateData.completedAt = new Date();
-    } else if (data.status) {
+    } else if (validated.status) {
       updateData.completedAt = null;
     }
 
     const oldTask = await Task.findOne({ _id: taskId, workspaceId: activeWorkspace._id });
+    if (!oldTask) throw new Error("Task not found or access denied");
 
     const task = await Task.findOneAndUpdate(
       { _id: taskId, workspaceId: activeWorkspace._id },
-      updateData,
+      { $set: updateData },
       { returnDocument: 'after' }
     );
 
@@ -442,6 +559,7 @@ export async function deleteTask(taskId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(taskId)) throw new Error("Invalid task ID");
 
     await dbConnect();
     const userId = session.user.id;
@@ -450,12 +568,13 @@ export async function deleteTask(taskId: string) {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member");
+
     const task = await Task.findOne({ _id: taskId, workspaceId: activeWorkspace._id });
     if (!task) throw new Error("Task not found or access denied");
 
     // Check workspace permission: either the creator or user with tasks delete permission
     if (activeWorkspace.type === "team" && task.userId.toString() !== userId.toString()) {
-      const { verifyWorkspaceAccess } = await import("@/lib/workspace");
       await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "tasks", "delete");
     }
 
@@ -486,6 +605,9 @@ export async function getTaskHistory(taskId: string) {
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { history: [] };
+    if (!Types.ObjectId.isValid(taskId)) return { history: [] };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "tasks", "view");
 
     const task = await Task.findOne({ _id: taskId, workspaceId: activeWorkspace._id });
     if (!task) return { history: [] };

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getCommAuthSession } from "@/lib/comm/auth-helper";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import {
   bufferRtcSignal,
   getActiveCallRoom,
@@ -59,12 +60,29 @@ export async function POST(
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
     const parsed = SignalSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message || "Invalid signaling payload" },
         { status: 400 }
+      );
+    }
+
+    const senderId = session.user.id;
+    const rate = checkCommRateLimit(`rtc:${senderId}`, 240, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: "Too many signaling packets" },
+        { status: 429 }
+      );
+    }
+
+    const serializedSize = JSON.stringify(parsed.data.payload ?? null).length;
+    if (serializedSize > 32_768) {
+      return NextResponse.json(
+        { error: "Signaling payload too large" },
+        { status: 413 }
       );
     }
 
@@ -74,7 +92,6 @@ export async function POST(
       return NextResponse.json({ error: "Active call not found" }, { status: 404 });
     }
 
-    const senderId = session.user.id;
     const { targetUserId, signalType, payload } = parsed.data;
 
     if (targetUserId === senderId) {

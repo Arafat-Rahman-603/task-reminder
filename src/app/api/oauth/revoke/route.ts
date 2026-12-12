@@ -3,6 +3,7 @@ import dbConnect from "@/lib/db";
 import { hashMcpToken } from "@/lib/server-crypto";
 import { oauthCorsHeaders } from "@/lib/oauth-mcp";
 import { OAuthAccessToken } from "@/models/OAuthAccessToken";
+import { checkCommRateLimit, getClientIp } from "@/lib/comm/rate-limit";
 
 async function parseTokenParam(req: NextRequest): Promise<string | null> {
   const contentType = req.headers.get("content-type")?.toLowerCase() || "";
@@ -32,6 +33,14 @@ export async function OPTIONS() {
 
 export async function POST(req: NextRequest) {
   const headers = oauthCorsHeaders("POST, OPTIONS");
+  const clientIp = getClientIp(req);
+  const rate = checkCommRateLimit(`oauth-revoke:${clientIp}`, 60, 60_000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "rate_limited" },
+      { status: 429, headers }
+    );
+  }
   const rawToken = await parseTokenParam(req);
 
   if (rawToken) {

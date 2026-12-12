@@ -1,7 +1,10 @@
 "use server";
 
+import { Types } from "mongoose";
+import { z } from "zod";
 import dbConnect from "@/lib/db";
 import SupportTicket from "@/models/SupportTicket";
+import Counter from "@/models/Counter";
 import User from "@/models/User";
 import AuditLog from "@/models/AuditLog";
 import { Notification } from "@/models/Notification";
@@ -12,6 +15,75 @@ import { sendPushNotification as sendOneSignalPush } from "@/lib/notifications/o
 import { notifyUserViaSSE } from "@/lib/notifications/sse-service";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
+import { escapeHtml, escapeRegex, sanitizeEmailSubject } from "@/lib/security-utils";
+import { verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+
+const ticketAttachmentSchema = z.object({
+  url: z.string().trim().min(1).max(2000),
+  publicId: z.string().trim().min(1).max(500),
+  originalFilename: z.string().trim().max(255).optional(),
+});
+
+const createTicketSchema = z.object({
+  subject: z.string().trim().min(2, "Subject is required").max(200),
+  category: z.enum(["billing", "technical", "account", "feature_request", "general"]).default("general"),
+  priority: z.enum(["low", "medium", "high", "urgent"]).default("medium"),
+  message: z.string().trim().min(1, "Message is required").max(10000),
+  attachments: z.array(ticketAttachmentSchema).max(10).optional(),
+});
+
+const replyTicketSchema = z.object({
+  message: z.string().trim().min(1, "Message cannot be empty").max(10000),
+  attachments: z.array(ticketAttachmentSchema).max(10).optional(),
+});
+
+const directAgentEmailSchema = z.object({
+  userId: z.string().trim().refine((id) => Types.ObjectId.isValid(id), "Invalid recipient ID"),
+  subject: z.string().trim().min(1, "Subject is required").max(200),
+  message: z.string().trim().min(1, "Message is required").max(10000),
+});
+
+function isUserSuspended(user: { isSuspended?: boolean; accountStatus?: string; status?: string } | null | undefined): boolean {
+  if (!user) return true;
+  return Boolean(
+    user.isSuspended ||
+      user.accountStatus === "suspended" ||
+      user.status === "suspended"
+  );
+}
+
+async function verifyTicketAttachments(
+  attachments: { url: string; publicId: string; originalFilename?: string }[] | undefined,
+  userId: string
+) {
+  if (!attachments || attachments.length === 0) return [];
+  for (const att of attachments) {
+    const owned = await verifyPublicIdOwnership(userId, att.publicId);
+    if (!owned) {
+      throw new Error("Unauthorized attachment reference");
+    }
+  }
+  return attachments;
+}
+
+async function generateTicketNumber(): Promise<string> {
+  const existingCount = await SupportTicket.countDocuments();
+  let counter = await Counter.findByIdAndUpdate(
+    "support_ticket",
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: "after" }
+  ).lean();
+  const currentSeq = (counter as { seq?: number } | null)?.seq || 1;
+  if (existingCount > 0 && currentSeq <= existingCount) {
+    counter = await Counter.findByIdAndUpdate(
+      "support_ticket",
+      { $inc: { seq: existingCount } },
+      { returnDocument: "after" }
+    ).lean();
+  }
+  const finalSeq = (counter as { seq?: number } | null)?.seq || existingCount + 1;
+  return `TICK-${1000 + finalSeq}`;
+}
 
 async function requireUserSession() {
   const session = await getServerSession(authOptions);
@@ -22,7 +94,9 @@ async function requireUserSession() {
   await dbConnect();
   const user = await User.findById(userId);
   if (!user) throw new Error("User not found");
-  if (user.isSuspended) throw new Error("Your account has been suspended by administration.");
+  if (isUserSuspended(user)) {
+    throw new Error("Your account has been suspended by administration.");
+  }
   return { user, session };
 }
 
@@ -36,6 +110,9 @@ async function requireSupportOrAdminSession() {
   await dbConnect();
   const user = await User.findById(userId);
   if (!user) throw new Error("User not found");
+  if (isUserSuspended(user)) {
+    throw new Error("Your account has been suspended by administration.");
+  }
   if (!user.isPlatformAdmin && !user.isSupportTeam) {
     throw new Error("Unauthorized: Support team access required");
   }
@@ -51,17 +128,21 @@ export async function createSupportTicket(data: {
   attachments?: { url: string; publicId: string; originalFilename?: string }[];
 }) {
   const { user } = await requireUserSession();
+  const parsed = createTicketSchema.parse(data);
   await dbConnect();
 
-  const count = await SupportTicket.countDocuments();
-  const ticketNumber = `TICK-${1000 + count + 1}`;
+  const verifiedAttachments = await verifyTicketAttachments(
+    parsed.attachments,
+    user._id.toString()
+  );
+  const ticketNumber = await generateTicketNumber();
 
   const ticket = await SupportTicket.create({
     ticketNumber,
     userId: user._id,
-    subject: data.subject.trim(),
-    category: data.category || "general",
-    priority: data.priority || "medium",
+    subject: parsed.subject,
+    category: parsed.category,
+    priority: parsed.priority,
     status: "open",
     userHasUnread: false,
     staffHasUnread: true,
@@ -70,8 +151,8 @@ export async function createSupportTicket(data: {
         senderId: user._id,
         senderName: user.name || "Customer",
         senderRole: user.isPlatformAdmin ? "admin" : "user",
-        message: data.message.trim(),
-        attachments: data.attachments || [],
+        message: parsed.message,
+        attachments: verifiedAttachments,
         createdAt: new Date(),
       },
     ],
@@ -140,6 +221,9 @@ export async function getUserSupportTickets() {
 
 // 3. Get Support Ticket Details (User or Agent)
 export async function getTicketDetails(ticketId: string) {
+  if (!Types.ObjectId.isValid(ticketId)) {
+    throw new Error("Invalid ticket ID");
+  }
   const session = await getServerSession(authOptions);
   if (!session || !session.user) throw new Error("Unauthorized");
   // @ts-ignore
@@ -148,6 +232,9 @@ export async function getTicketDetails(ticketId: string) {
 
   const currentUser = await User.findById(currentUserId);
   if (!currentUser) throw new Error("User not found");
+  if (isUserSuspended(currentUser)) {
+    throw new Error("Your account has been suspended by administration.");
+  }
 
   const ticket = await SupportTicket.findById(ticketId)
     .populate("userId", "name email avatarUrl avatarPublicId image accountType")
@@ -177,10 +264,14 @@ export async function replyToSupportTicket(
         attachments?: { url: string; publicId: string; originalFilename?: string }[];
       }
 ) {
-  const data =
+  if (!Types.ObjectId.isValid(ticketId)) {
+    throw new Error("Invalid ticket ID");
+  }
+  const rawData =
     typeof dataOrMessage === "string"
       ? { message: dataOrMessage, attachments: [] }
       : dataOrMessage;
+  const data = replyTicketSchema.parse(rawData);
 
   const session = await getServerSession(authOptions);
   if (!session || !session.user) throw new Error("Unauthorized");
@@ -190,6 +281,11 @@ export async function replyToSupportTicket(
 
   const currentUser = await User.findById(currentUserId);
   if (!currentUser) throw new Error("User not found");
+  if (isUserSuspended(currentUser)) {
+    throw new Error("Your account has been suspended by administration.");
+  }
+
+  const verifiedAttachments = await verifyTicketAttachments(data.attachments, currentUserId);
 
   const ticket = await SupportTicket.findById(ticketId).populate("userId").populate("assignedTo");
   if (!ticket) throw new Error("Ticket not found");
@@ -211,8 +307,8 @@ export async function replyToSupportTicket(
     senderId: currentUser._id,
     senderName: currentUser.name || (isStaff ? "Support Specialist" : "User"),
     senderRole,
-    message: data.message.trim(),
-    attachments: data.attachments || [],
+    message: data.message,
+    attachments: verifiedAttachments,
     createdAt: new Date(),
   });
 
@@ -293,15 +389,19 @@ export async function replyToSupportTicket(
 
       // 5. Transactional Email via Resend
       if (ticket.userId.email) {
+        const safeTicketNum = escapeHtml(ticket.ticketNumber || "");
+        const safeSubject = escapeHtml(ticket.subject || "");
+        const safeSender = escapeHtml(currentUser.name || "Support Specialist");
+        const safeMsg = escapeHtml(data.message);
         await sendEmail({
           to: ticket.userId.email,
-          subject: `Update on Ticket ${ticket.ticketNumber}: ${ticket.subject}`,
+          subject: sanitizeEmailSubject(`Update on Ticket ${ticket.ticketNumber}: ${ticket.subject}`),
           htmlContent: `<div style="font-family: sans-serif; padding: 20px;">
-            <h3>Update on Ticket #${ticket.ticketNumber}</h3>
-            <p><strong>Subject:</strong> ${ticket.subject}</p>
-            <p><strong>Response from ${currentUser.name || "Support Specialist"}:</strong></p>
+            <h3>Update on Ticket #${safeTicketNum}</h3>
+            <p><strong>Subject:</strong> ${safeSubject}</p>
+            <p><strong>Response from ${safeSender}:</strong></p>
             <div style="background: #f1f5f9; padding: 16px; border-radius: 8px; border-left: 4px solid #0284c7; margin: 16px 0;">
-              <p style="white-space: pre-wrap; margin: 0;">${data.message}</p>
+              <p style="white-space: pre-wrap; margin: 0;">${safeMsg}</p>
             </div>
             <p><a href="${process.env.NEXTAUTH_URL || 'https://manageo.app'}/dashboard/support" style="display: inline-block; padding: 10px 18px; background: #0284c7; color: white; text-decoration: none; border-radius: 6px; font-weight: bold;">View Support Desk</a></p>
           </div>`,
@@ -382,14 +482,15 @@ export async function getAdminSupportTickets(filters?: {
   if (filters?.assignedTo && filters.assignedTo !== "all") {
     if (filters.assignedTo === "unassigned") {
       query.assignedTo = { $exists: false };
-    } else {
+    } else if (Types.ObjectId.isValid(filters.assignedTo)) {
       query.assignedTo = filters.assignedTo;
     }
   }
-  if (filters?.search) {
+  if (filters?.search && filters.search.trim()) {
+    const safeSearch = escapeRegex(filters.search.trim());
     query.$or = [
-      { ticketNumber: { $regex: filters.search, $options: "i" } },
-      { subject: { $regex: filters.search, $options: "i" } },
+      { ticketNumber: { $regex: safeSearch, $options: "i" } },
+      { subject: { $regex: safeSearch, $options: "i" } },
     ];
   }
 
@@ -418,6 +519,12 @@ export async function getAdminSupportTickets(filters?: {
 
 // 6. Admin: Assign Ticket to Support Agent
 export async function assignSupportTicket(ticketId: string, agentId: string | null) {
+  if (!Types.ObjectId.isValid(ticketId)) {
+    throw new Error("Invalid ticket ID");
+  }
+  if (agentId && !Types.ObjectId.isValid(agentId)) {
+    throw new Error("Invalid agent ID");
+  }
   const { user: currentAdmin } = await requireSupportOrAdminSession();
   await dbConnect();
 
@@ -427,6 +534,9 @@ export async function assignSupportTicket(ticketId: string, agentId: string | nu
   if (agentId) {
     const agent = await User.findById(agentId);
     if (!agent) throw new Error("Agent user not found");
+    if (isUserSuspended(agent) || (!agent.isPlatformAdmin && !agent.isSupportTeam)) {
+      throw new Error("Target user is not an active support agent");
+    }
     ticket.assignedTo = agent._id;
     if (ticket.status === "open") ticket.status = "in_progress";
 
@@ -465,32 +575,55 @@ export async function updateTicketStatus(
   ticketId: string,
   status: "open" | "in_progress" | "resolved" | "closed"
 ) {
-  const { user: _currentAdmin } = await requireSupportOrAdminSession();
+  if (!Types.ObjectId.isValid(ticketId)) {
+    throw new Error("Invalid ticket ID");
+  }
+  const validStatus = z.enum(["open", "in_progress", "resolved", "closed"]).parse(status);
+
+  const session = await getServerSession(authOptions);
+  if (!session || !session.user) {
+    throw new Error("Unauthorized: Authentication required");
+  }
+  // @ts-ignore
+  const currentUserId = session.user.id;
   await dbConnect();
+
+  const currentUser = await User.findById(currentUserId);
+  if (!currentUser || isUserSuspended(currentUser)) {
+    throw new Error("Unauthorized");
+  }
 
   const ticket = await SupportTicket.findById(ticketId).populate("userId");
   if (!ticket) throw new Error("Ticket not found");
 
-  ticket.status = status;
-  if (status === "resolved") ticket.resolvedAt = new Date();
-  if (status === "closed") ticket.closedAt = new Date();
+  const isStaff = Boolean(currentUser.isPlatformAdmin || currentUser.isSupportTeam);
+  const isOwner = ticket.userId?._id?.toString() === currentUserId;
+  const ownerAllowed = isOwner && (validStatus === "resolved" || validStatus === "closed");
+
+  if (!isStaff && !ownerAllowed) {
+    throw new Error("Unauthorized: Insufficient permissions to update ticket status");
+  }
+
+  ticket.status = validStatus;
+  if (validStatus === "resolved") ticket.resolvedAt = new Date();
+  if (validStatus === "closed") ticket.closedAt = new Date();
   await ticket.save();
 
   // Notify User of resolution
   try {
-    if (ticket.userId?._id && (status === "resolved" || status === "closed")) {
+    if (ticket.userId?._id && (validStatus === "resolved" || validStatus === "closed") && isStaff) {
       await Notification.create({
         userId: ticket.userId._id,
         type: "SYSTEM_ALERT",
-        title: `Ticket ${status === "resolved" ? "Resolved" : "Closed"}: [${ticket.ticketNumber}]`,
-        message: `Your ticket "${ticket.subject}" has been marked as ${status}. Thank you for using Manageo Support.`,
+        title: `Ticket ${validStatus === "resolved" ? "Resolved" : "Closed"}: [${ticket.ticketNumber}]`,
+        message: `Your ticket "${ticket.subject}" has been marked as ${validStatus}. Thank you for using Manageo Support.`,
         link: `/dashboard/support`,
         isRead: false,
       });
     }
   } catch {}
 
-  return { success: true, status };
+  return { success: true, status: validStatus };
 }
 
 // 8. Get Support Agents List for Assignment Dropdowns
@@ -590,7 +723,7 @@ export async function getSupportCustomerDirectory(filters?: {
 
   const query: Record<string, unknown> = {};
   if (filters?.search && filters.search.trim()) {
-    const s = filters.search.trim();
+    const s = escapeRegex(filters.search.trim());
     query.$or = [
       { name: { $regex: s, $options: "i" } },
       { email: { $regex: s, $options: "i" } },
@@ -687,6 +820,9 @@ export async function getSupportCustomerDirectory(filters?: {
 
 // 11. Support Agent: Claim Ticket (One-click Assign to Self)
 export async function claimSupportTicket(ticketId: string) {
+  if (!Types.ObjectId.isValid(ticketId)) {
+    throw new Error("Invalid ticket ID");
+  }
   const { user } = await requireSupportOrAdminSession();
   await dbConnect();
 
@@ -719,22 +855,27 @@ export async function sendDirectAgentEmail(data: {
   message: string;
 }) {
   const { user } = await requireSupportOrAdminSession();
+  const parsed = directAgentEmailSchema.parse(data);
   await dbConnect();
 
-  const recipient = await User.findById(data.userId);
+  const recipient = await User.findById(parsed.userId);
   if (!recipient || !recipient.email) throw new Error("Recipient user or email not found");
 
   try {
+    const safeRecipName = escapeHtml(recipient.name || "Customer");
+    const safeMsg = escapeHtml(parsed.message);
+    const safeAgentName = escapeHtml(user.name || "Support Specialist");
+    const safeAgentEmail = escapeHtml(user.email || "");
     await sendEmail({
       to: recipient.email,
-      subject: `[Manageo Support] ${data.subject}`,
+      subject: sanitizeEmailSubject(`[Manageo Support] ${parsed.subject}`),
       htmlContent: `<div style="font-family: sans-serif; padding: 20px; line-height: 1.6;">
         <h3 style="color: #0284c7; margin-top: 0;">Message from Manageo Support Specialist</h3>
-        <p>Hello <strong>${recipient.name || "Customer"}</strong>,</p>
+        <p>Hello <strong>${safeRecipName}</strong>,</p>
         <div style="background: #0f172a; color: #f8fafc; padding: 16px; border-radius: 8px; border-left: 4px solid #38bdf8; margin: 16px 0;">
-          <p style="white-space: pre-wrap; margin: 0;">${data.message}</p>
+          <p style="white-space: pre-wrap; margin: 0;">${safeMsg}</p>
         </div>
-        <p style="color: #64748b; font-size: 13px;">Specialist: <strong>${user.name}</strong> (${user.email})</p>
+        <p style="color: #64748b; font-size: 13px;">Specialist: <strong>${safeAgentName}</strong> (${safeAgentEmail})</p>
         <p><a href="${process.env.NEXTAUTH_URL || "https://manageo.app"}/dashboard/support" style="display: inline-block; padding: 10px 18px; background: #0284c7; color: white; text-decoration: none; border-radius: 6px; font-weight: bold;">Access Support Desk</a></p>
       </div>`,
     });
@@ -746,8 +887,8 @@ export async function sendDirectAgentEmail(data: {
     await Notification.create({
       userId: recipient._id,
       type: "SYSTEM_ALERT",
-      title: `Support Message: ${data.subject}`,
-      message: `${user.name} (Support) sent you an official update: "${data.message.substring(0, 100)}..."`,
+      title: `Support Message: ${parsed.subject}`,
+      message: `${user.name} (Support) sent you an official update: "${parsed.message.substring(0, 100)}..."`,
       link: `/dashboard/support`,
       isRead: false,
     });
@@ -758,6 +899,9 @@ export async function sendDirectAgentEmail(data: {
 
 // 13. Customer: Mark Ticket as Read (Clears Red Unread Badge)
 export async function markTicketReadByUser(ticketId: string) {
+  if (!Types.ObjectId.isValid(ticketId)) {
+    throw new Error("Invalid ticket ID");
+  }
   const { user } = await requireUserSession();
   await dbConnect();
 
@@ -771,6 +915,9 @@ export async function markTicketReadByUser(ticketId: string) {
 
 // 14. Support Specialist / Admin: Mark Ticket Read by Staff
 export async function markTicketReadByStaff(ticketId: string) {
+  if (!Types.ObjectId.isValid(ticketId)) {
+    throw new Error("Invalid ticket ID");
+  }
   await requireSupportOrAdminSession();
   await dbConnect();
 
@@ -792,8 +939,8 @@ export async function getUnreadSupportCounts() {
   const userId = session.user.id;
   await dbConnect();
 
-  const user = await User.findById(userId).select("isPlatformAdmin isSupportTeam");
-  if (!user) return { unreadSupportCount: 0, staffUnreadSupportCount: 0 };
+  const user = await User.findById(userId).select("isPlatformAdmin isSupportTeam isSuspended accountStatus status");
+  if (!user || isUserSuspended(user)) return { unreadSupportCount: 0, staffUnreadSupportCount: 0 };
 
   const [unreadSupportCount, staffUnreadSupportCount] = await Promise.all([
     SupportTicket.countDocuments({ userId: user._id, userHasUnread: true }),

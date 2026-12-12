@@ -559,6 +559,16 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
   const directPeerName =
     remotePeer?.name ||
     (activeCall.hostId !== currentUser.id ? activeCall.hostName : activeCall.title);
+  const directPeerUserId =
+    remotePeer?.userId ||
+    (activeCall.hostId !== currentUser.id
+      ? activeCall.hostId
+      : activeCall.peerUserId || activeCall.invitedUserIds[0] || activeCall.hostId);
+  const directPeerAvatarUrl =
+    remotePeer?.avatarUrl ||
+    (activeCall.hostId !== currentUser.id
+      ? activeCall.hostAvatarUrl
+      : activeCall.peerAvatarUrl);
 
   const raisedHandParticipants = participantsList.filter((p) => p.media.handRaised);
 
@@ -834,8 +844,8 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
               ) : (
                 <CommAvatar
                   name={headTitle}
-                  userId={remotePeer?.userId || activeCall.hostId}
-                  avatarUrl={remotePeer?.avatarUrl}
+                  userId={directPeerUserId}
+                  avatarUrl={directPeerAvatarUrl}
                   size="lg"
                   shape="circle"
                 />
@@ -1414,8 +1424,8 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
                     <span className="absolute inset-2 animate-pulse rounded-full bg-emerald-500/15" />
                     <CommAvatar
                       name={directPeerName}
-                      userId={remotePeer?.userId || activeCall.hostId}
-                      avatarUrl={remotePeer?.avatarUrl}
+                      userId={directPeerUserId}
+                      avatarUrl={directPeerAvatarUrl}
                       size="xl"
                       shape="circle"
                       className="relative"
@@ -1476,7 +1486,8 @@ function CallStageModalInner({ activeCall }: { activeCall: ActiveCallDTO }) {
                       <span className="absolute inset-0 animate-ping rounded-full bg-stitch-primary/15" />
                       <CommAvatar
                         name={directPeerName}
-                        userId={activeCall.hostId}
+                        userId={directPeerUserId}
+                        avatarUrl={directPeerAvatarUrl}
                         size="xl"
                         shape="circle"
                         className="relative"

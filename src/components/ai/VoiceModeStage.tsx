@@ -24,6 +24,7 @@ import {
   getSharedVoiceAudioContext,
   mergeStreamingTranscript,
   playVoiceCue,
+  resolveVoicePitchTuning,
   selectBestSpeechVoice,
   splitTextForSpeech,
   stripMarkdownForSpeech,
@@ -623,12 +624,10 @@ export function VoiceModeStage({
             utter.lang = "en-US";
           }
           utter.rate = VOICE_SPEED_MULTIPLIER[voiceSpeedRef.current];
-          utter.pitch =
-            voiceGenderRef.current === "male"
-              ? 0.88
-              : voiceToneRef.current === "energetic"
-              ? 1.08
-              : 1.02;
+          utter.pitch = resolveVoicePitchTuning(
+            voiceGenderRef.current,
+            voiceToneRef.current
+          ).speechPitch;
 
           let settled = false;
           const advance = () => {
@@ -743,8 +742,11 @@ export function VoiceModeStage({
               src.buffer = decoded;
               if (engineTag === "google-fallback") {
                 src.playbackRate.value = VOICE_SPEED_MULTIPLIER[voiceSpeedRef.current];
-                if (voiceGenderRef.current === "male" && "detune" in src) {
-                  src.detune.value = -165;
+                if ("detune" in src) {
+                  src.detune.value = resolveVoicePitchTuning(
+                    voiceGenderRef.current,
+                    voiceToneRef.current
+                  ).detuneCents;
                 }
               }
               src.connect(outputGainRef.current || ctx.destination);
@@ -1196,6 +1198,7 @@ export function VoiceModeStage({
             voiceName: requestedVoice || undefined,
             voiceGender: voiceGenderRef.current,
             voiceTone: voiceToneRef.current,
+            voiceSpeed: voiceSpeedRef.current,
             language: speechLangRef.current,
           }),
         });
@@ -1350,39 +1353,57 @@ export function VoiceModeStage({
                 setStageStatus("thinking");
                 const responses = [];
                 for (const call of fnCalls) {
-                  const execRes = await fetch("/api/ai/tool-execute", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      toolName: call.name,
-                      args: call.args || {},
-                      workspaceId: workspaceIdRef.current,
-                      permissionMode: permissionModeRef.current,
-                    }),
-                  });
-                  if (!mountedRef.current || gen !== sessionGenRef.current) return;
-                  const execData = await execRes.json();
-
-                  if (execData.status === "requires_approval") {
-                    setLivePendingApproval({
-                      callId: call.id || call.name,
-                      name: call.name,
-                      args: call.args || {},
-                      mutability: execData.call?.mutability || "write",
-                      description: execData.call?.description || `Approve ${call.name}?`,
+                  try {
+                    const execRes = await fetch("/api/ai/tool-execute", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        toolName: call.name,
+                        args: call.args || {},
+                        workspaceId: workspaceIdRef.current,
+                        permissionMode: permissionModeRef.current,
+                      }),
                     });
-                    return;
-                  }
+                    if (!mountedRef.current || gen !== sessionGenRef.current) return;
+                    const execData = await execRes.json().catch(() => ({
+                      ok: false,
+                      error: "Invalid server response",
+                    }));
 
-                  pushActionChip(call.name, Boolean(execData.ok));
-                  if (execData.ok && execData.mutability !== "read") {
-                    onConversationSyncRef.current({ mutated: true });
+                    if (execData.status === "requires_approval") {
+                      if (responses.length > 0 && liveSessionRef.current) {
+                        liveSessionRef.current.sendToolResponse?.({
+                          functionResponses: responses,
+                        });
+                      }
+                      setLivePendingApproval({
+                        callId: call.id || call.name,
+                        name: call.name,
+                        args: call.args || {},
+                        mutability: execData.call?.mutability || "write",
+                        description: execData.call?.description || `Approve ${call.name}?`,
+                      });
+                      return;
+                    }
+
+                    pushActionChip(call.name, Boolean(execData.ok));
+                    if (execData.ok && execData.mutability !== "read") {
+                      onConversationSyncRef.current({ mutated: true });
+                    }
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: execData.ok ? execData.data : { error: execData.error },
+                    });
+                  } catch {
+                    if (!mountedRef.current || gen !== sessionGenRef.current) return;
+                    pushActionChip(call.name, false);
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: { error: "Tool execution request failed" },
+                    });
                   }
-                  responses.push({
-                    id: call.id,
-                    name: call.name,
-                    response: execData.ok ? execData.data : { error: execData.error },
-                  });
                 }
 
                 if (responses.length > 0 && liveSessionRef.current) {
@@ -1463,6 +1484,21 @@ export function VoiceModeStage({
       teardownAllAudioAndSessions();
     };
   }, [startVoicePipeline, teardownAllAudioAndSessions]);
+
+  // Reconnect Gemini Live session cleanly if user switches voice persona while live
+  const prevVoiceSignatureRef = useRef<string | null>(null);
+  useEffect(() => {
+    const signature = `${voiceGender}:${voiceTone}:${voiceSpeed}:${speechLang}`;
+    if (prevVoiceSignatureRef.current === null) {
+      prevVoiceSignatureRef.current = signature;
+      return;
+    }
+    if (prevVoiceSignatureRef.current === signature) return;
+    prevVoiceSignatureRef.current = signature;
+    if (mountedRef.current && engineRef.current === "gemini-live" && liveSessionRef.current) {
+      void startVoicePipeline();
+    }
+  }, [voiceGender, voiceTone, voiceSpeed, speechLang, startVoicePipeline]);
 
   // 60fps audio-reactive visual orb animation (zero React re-renders per frame)
   useEffect(() => {
@@ -1704,31 +1740,49 @@ export function VoiceModeStage({
     }
 
     setStageStatus("thinking");
-    const res = await fetch("/api/ai/tool-execute", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        toolName: pending.name,
-        args: pending.args,
-        workspaceId: workspaceIdRef.current,
-        permissionMode: permissionModeRef.current,
-        confirmed: true,
-      }),
-    });
-    const data = await res.json();
-    pushActionChip(pending.name, Boolean(data.ok));
-    if (data.ok && data.mutability !== "read") {
-      onConversationSyncRef.current({ mutated: true });
+    try {
+      const res = await fetch("/api/ai/tool-execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          toolName: pending.name,
+          args: pending.args,
+          workspaceId: workspaceIdRef.current,
+          permissionMode: permissionModeRef.current,
+          confirmed: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({
+        ok: false,
+        error: "Invalid server response",
+      }));
+      pushActionChip(pending.name, Boolean(data.ok));
+      if (data.ok && data.mutability !== "read") {
+        onConversationSyncRef.current({ mutated: true });
+      }
+      liveSessionRef.current?.sendToolResponse?.({
+        functionResponses: [
+          {
+            id: pending.callId,
+            name: pending.name,
+            response: data.ok ? data.data : { error: data.error },
+          },
+        ],
+      });
+    } catch {
+      pushActionChip(pending.name, false);
+      liveSessionRef.current?.sendToolResponse?.({
+        functionResponses: [
+          {
+            id: pending.callId,
+            name: pending.name,
+            response: { error: "Tool execution request failed" },
+          },
+        ],
+      });
+    } finally {
+      setStageStatus(micMutedRef.current ? "muted" : "listening");
     }
-    liveSessionRef.current?.sendToolResponse?.({
-      functionResponses: [
-        {
-          id: pending.callId,
-          name: pending.name,
-          response: data.ok ? data.data : { error: data.error },
-        },
-      ],
-    });
   };
 
   const handleSmartApproval = async (decision: "approve" | "reject") => {

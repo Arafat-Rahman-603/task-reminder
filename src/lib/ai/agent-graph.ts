@@ -6,6 +6,8 @@ import Routine from "@/models/Routine";
 import Account from "@/models/Account";
 import Investment from "@/models/Investment";
 import FinancialReminder from "@/models/FinancialReminder";
+import WorkspaceMembership from "@/models/WorkspaceMembership";
+import { buildVisibilityMongoFilter } from "@/lib/itemPermissions";
 import {
   executeManageoTool,
   findManageoTool,
@@ -102,8 +104,25 @@ async function hydrateRagAndSnapshot(params: {
   ragSources: Array<{ entityType: string; title: string }>;
 }> {
   await dbConnect();
+  if (
+    !mongoose.Types.ObjectId.isValid(params.workspaceId) ||
+    !mongoose.Types.ObjectId.isValid(params.userId)
+  ) {
+    throw new Error("Invalid workspace or user identifier");
+  }
   const wsObjId = new mongoose.Types.ObjectId(params.workspaceId);
   const userObjId = new mongoose.Types.ObjectId(params.userId);
+  const membership = (await WorkspaceMembership.findOne({
+    workspaceId: wsObjId,
+    userId: userObjId,
+    status: { $ne: "suspended" },
+  })
+    .select("role")
+    .lean()) as { role?: string } | null;
+  if (!membership) {
+    throw new Error("Workspace access denied");
+  }
+  const visFilter = buildVisibilityMongoFilter(params.userId, membership.role || "viewer");
 
   const [ragHits, pendingTasks, activeRoutines, activeIdeas, accounts, investments, upcomingBills] =
     await Promise.all([
@@ -131,7 +150,7 @@ async function hydrateRagAndSnapshot(params: {
             .lean()
         : Promise.resolve([]),
       params.intent.includeIdeas
-        ? Idea.find({ workspaceId: wsObjId })
+        ? Idea.find({ $and: [{ workspaceId: wsObjId }, visFilter] })
             .select("title status priority")
             .sort({ createdAt: -1 })
             .limit(10)
@@ -254,6 +273,7 @@ function buildAgentSystemPrompt(params: {
     `INSTRUCTIONS:`,
     `- When live snapshot context already lists the exact pending tasks/items requested, answer concisely and directly without redundant tool calls unless the user asks for fresh filtered queries or modifications.`,
     `- You have full tools for all non-Vault Manageo modules: Tasks, Routines, Notes, Ideas, Money & Investments (accounts, transactions, holdings, reminders, invoices), Custom Sections & Records, Cloud Documents, and Trash restore.`,
+    `- PRODUCT CAPABILITIES KNOWLEDGE: Manageo also includes Messenger & Meet (/dashboard/messages) with End-to-End Encryption (ECDH P-256 + AES-256-GCM), 24-hour disappearing messages, Floating Chat Head on desktop & mobile, Archive & Remove chats, fuzzy search, Block & Rejected Requests lists, HD WebRTC calls with custom ringtones, Push & SW reminders, Vault OTP reset, and MCP OAuth 2.1.`,
     `- When creating, updating, or soft-deleting items, ALWAYS execute the real Manageo function tool rather than claiming you did it.`,
     `- For update/delete calls where you need an ID, use the ID shown in <manageo_live_context> or call list_tasks/list_ideas/list_notes/list_routines/list_finance_summary first.`,
     `- LANGUAGE RULE: Reply strictly in the SAME language as the user's latest message. If the user writes in English, reply 100% in English (never output Bengali unless the user wrote in Bengali or Banglish).`,

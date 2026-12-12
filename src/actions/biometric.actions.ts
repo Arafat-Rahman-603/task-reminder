@@ -15,6 +15,8 @@ import {
   verifyWebAuthnSignature,
   signAuthGrant,
 } from "@/lib/webauthn";
+import { timingSafeStringEqual } from "@/lib/security-server";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 
 const updateAppLockSettingsSchema = z.object({
   isEnabled: z.boolean().optional(),
@@ -109,7 +111,15 @@ async function verifyAppSecurityPassword(
   if (!isValid) {
     const maxAttempts = 5;
     const lockoutSeconds = 30;
-    const currentFailed = (lockSettings?.failedAttempts || 0) + 1;
+    const updatedUser = (await User.findOneAndUpdate(
+      { _id: userId },
+      { $inc: { "preferences.appLockSettings.failedAttempts": 1 } },
+      { returnDocument: "after" }
+    )
+      .select("preferences.appLockSettings.failedAttempts")
+      .lean()) as { preferences?: { appLockSettings?: { failedAttempts?: number } } } | null;
+
+    const currentFailed = updatedUser?.preferences?.appLockSettings?.failedAttempts || 1;
 
     if (currentFailed >= maxAttempts) {
       const lockedUntil = new Date(Date.now() + lockoutSeconds * 1000);
@@ -127,11 +137,6 @@ async function verifyAppSecurityPassword(
         error: `Too many failed attempts. App security locked for ${lockoutSeconds} seconds.`,
       };
     }
-
-    await User.updateOne(
-      { _id: userId },
-      { $set: { "preferences.appLockSettings.failedAttempts": currentFailed } }
-    );
 
     const remainingAttempts = maxAttempts - currentFailed;
     return {
@@ -347,13 +352,20 @@ export async function verifyAndEnrollBiometrics(data: {
       return { success: false, error: "Unauthorized" };
     }
     const userId = session.user.id;
+    const rate = checkCommRateLimit(`bio-assert:${userId}:${data.scope}`, 20, 60_000);
+    if (!rate.allowed) {
+      return { success: false, error: "Too many biometric verification attempts. Please wait a moment." };
+    }
     const user = await User.findById(userId);
     if (!user || !user.email) return { success: false, error: "User not found" };
+    if (user.isSuspended || user.accountStatus === "suspended" || user.status === "suspended") {
+      return { success: false, error: "Account unavailable or suspended" };
+    }
 
-    // Verify challenge
-    const tokenRecord = await VerificationToken.findOne({
+    // Atomically consume registration challenge to prevent TOCTOU replay
+    const tokenRecord = await VerificationToken.findOneAndDelete({
       email: user.email.toLowerCase().trim(),
-      type: "webauthn_register_challenge" ,
+      type: "webauthn_register_challenge",
       expires: { $gt: new Date() },
     });
 
@@ -368,20 +380,56 @@ export async function verifyAndEnrollBiometrics(data: {
       return { success: false, error: "Invalid clientData type" };
     }
 
-    if (clientData.challenge !== tokenRecord.token) {
+    if (
+      typeof clientData.challenge !== "string" ||
+      !timingSafeStringEqual(clientData.challenge, tokenRecord.token)
+    ) {
       return { success: false, error: "Challenge mismatch during registration" };
     }
 
-    // Parse attestation object and extract public key
+    const expectedAppUrl = (process.env.NEXTAUTH_URL || "").trim();
+    if (expectedAppUrl) {
+      let expectedOrigin = "";
+      let expectedHost = "";
+      try {
+        const parsedApp = new URL(expectedAppUrl);
+        expectedOrigin = parsedApp.origin;
+        expectedHost = parsedApp.hostname;
+      } catch {
+        return { success: false, error: "Server WebAuthn configuration is invalid" };
+      }
+
+      if (typeof clientData.origin !== "string" || clientData.origin !== expectedOrigin) {
+        return { success: false, error: "WebAuthn registration origin mismatch" };
+      }
+
+      const attestationBufPreCheck = Buffer.from(data.attestationObject, "base64");
+      const parsedPre = parseAttestationObject(attestationBufPreCheck);
+      const expectedRpHash = crypto.createHash("sha256").update(expectedHost).digest();
+      if (
+        parsedPre.authData.length < 37 ||
+        !crypto.timingSafeEqual(parsedPre.authData.subarray(0, 32), expectedRpHash)
+      ) {
+        return { success: false, error: "WebAuthn rpIdHash mismatch" };
+      }
+      if ((parsedPre.authData[32] & 0x05) !== 0x05) {
+        return { success: false, error: "WebAuthn user presence & verification required" };
+      }
+    } else if (process.env.NODE_ENV !== "test") {
+      return { success: false, error: "NEXTAUTH_URL must be configured for WebAuthn enrollment" };
+    }
+
+    // Parse attestation object and extract verified credentialId and public key
     const attestationBuf = Buffer.from(data.attestationObject, "base64");
-    const { publicKeyJwk, counter } = parseAttestationObject(attestationBuf);
+    const { publicKeyJwk, counter, credentialId: parsedCredId } = parseAttestationObject(attestationBuf);
+    const resolvedCredId = parsedCredId || data.credentialId;
     const pubKeyStr = JSON.stringify(publicKeyJwk);
 
     const existingCreds = user.preferences?.biometricSettings?.credentials || [];
-    const credIndex = existingCreds.findIndex((c: { credentialId: string }) => c.credentialId === data.credentialId);
-    
+    const credIndex = existingCreds.findIndex((c: { credentialId: string }) => c.credentialId === resolvedCredId);
+
     const newCred = {
-      credentialId: data.credentialId,
+      credentialId: resolvedCredId,
       publicKey: pubKeyStr,
       deviceName: data.deviceName || "Personal Device",
       counter: counter || 0,
@@ -395,29 +443,26 @@ export async function verifyAndEnrollBiometrics(data: {
       updatedCreds.push(newCred);
     }
 
-    // Save to User (supports both credentials array and legacy single fields)
-    await User.updateOne(
-      { _id: userId },
-      {
-        $set: {
-          "preferences.biometricSettings.isEnabled": true,
-          "preferences.biometricSettings.credentialId": data.credentialId,
-          "preferences.biometricSettings.publicKey": pubKeyStr,
-          "preferences.biometricSettings.counter": counter || 0,
-          "preferences.biometricSettings.enrolledAt": new Date(),
-          "preferences.biometricSettings.credentials": updatedCreds,
-          "preferences.biometricSettings.requireForVault": true,
-          "preferences.biometricSettings.requireForSections": true,
-          "preferences.biometricSettings.requireForAppLock": true,
-          "preferences.biometricSettings.allowPasswordFallback": true,
-          "preferences.biometricSettings.autoPromptAppLock": true,
-          "preferences.biometricSettings.autoPromptVault": true,
-        },
-      }
-    );
+    const setFields: Record<string, unknown> = {
+      "preferences.biometricSettings.isEnabled": true,
+      "preferences.biometricSettings.credentialId": resolvedCredId,
+      "preferences.biometricSettings.publicKey": pubKeyStr,
+      "preferences.biometricSettings.counter": counter || 0,
+      "preferences.biometricSettings.enrolledAt": new Date(),
+      "preferences.biometricSettings.credentials": updatedCreds,
+    };
 
-    // Clean up consumed token
-    await VerificationToken.deleteOne({ _id: tokenRecord._id });
+    // Only initialize policy defaults on initial enrollment so existing preferences are preserved
+    if (existingCreds.length === 0) {
+      setFields["preferences.biometricSettings.requireForVault"] = true;
+      setFields["preferences.biometricSettings.requireForSections"] = true;
+      setFields["preferences.biometricSettings.requireForAppLock"] = true;
+      setFields["preferences.biometricSettings.allowPasswordFallback"] = true;
+      setFields["preferences.biometricSettings.autoPromptAppLock"] = true;
+      setFields["preferences.biometricSettings.autoPromptVault"] = true;
+    }
+
+    await User.updateOne({ _id: userId }, { $set: setFields });
 
     revalidatePath("/dashboard/settings");
     return { success: true };
@@ -452,6 +497,9 @@ export async function getBiometricAuthChallenge(
     if (!user || !user.email) return { success: false, error: "User not found" };
 
     const bio = user.preferences?.biometricSettings;
+    if (bio?.isEnabled === false) {
+      return { success: false, error: "Biometric authentication is disabled on this account" };
+    }
     if (bio?.strictSharedDeviceProtection && (scope === "vault" || scope === "section")) {
       return { success: false, error: "Strict Shared Device Mode is active: Password verification required." };
     }
@@ -532,10 +580,20 @@ export async function verifyBiometricAssertion(data: {
       return { success: false, error: "Unauthorized" };
     }
     const userId = session.user.id;
+    const rate = checkCommRateLimit(`bio-assert:${userId}:${data.scope}`, 20, 60_000);
+    if (!rate.allowed) {
+      return { success: false, error: "Too many biometric verification attempts. Please wait a moment." };
+    }
     const user = await User.findById(userId);
     if (!user || !user.email) return { success: false, error: "User not found" };
+    if (user.isSuspended || user.accountStatus === "suspended" || user.status === "suspended") {
+      return { success: false, error: "Account unavailable or suspended" };
+    }
 
     const bio = user.preferences?.biometricSettings;
+    if (bio?.isEnabled === false) {
+      return { success: false, error: "Biometric authentication is disabled on this account" };
+    }
     const creds: Array<{ credentialId: string; publicKey: string; counter?: number }> = 
       (bio?.credentials && bio.credentials.length > 0)
         ? bio.credentials
@@ -599,10 +657,10 @@ export async function verifyBiometricAssertion(data: {
       }
     }
 
-    // Verify challenge
-    const tokenRecord = await VerificationToken.findOne({
+    // Atomically consume authentication challenge to prevent TOCTOU replay
+    const tokenRecord = await VerificationToken.findOneAndDelete({
       email: `${user.email.toLowerCase().trim()}:${data.scope}`,
-      type: "webauthn_auth_challenge" ,
+      type: "webauthn_auth_challenge",
       expires: { $gt: new Date() },
     });
 
@@ -617,38 +675,56 @@ export async function verifyBiometricAssertion(data: {
       return { success: false, error: "Invalid clientData type for authentication" };
     }
 
-    if (clientData.challenge !== tokenRecord.token) {
+    if (
+      typeof clientData.challenge !== "string" ||
+      !timingSafeStringEqual(clientData.challenge, tokenRecord.token)
+    ) {
       return { success: false, error: "Cryptographic challenge mismatch" };
     }
 
     const authDataBuf = Buffer.from(data.authData, "base64");
+    if (authDataBuf.length < 37) {
+      return { success: false, error: "Invalid authenticatorData length" };
+    }
     const signatureBuf = Buffer.from(data.signature, "base64");
 
-    // Origin validation
-    if (process.env.NEXTAUTH_URL && clientData.origin) {
+    // Mandatory Origin & rpIdHash validation when NEXTAUTH_URL is configured (or outside test)
+    const configuredAppUrl = (process.env.NEXTAUTH_URL || "").trim();
+    if (configuredAppUrl) {
+      let expectedOrigin = "";
+      let expectedHost = "";
       try {
-        const expectedHost = new URL(process.env.NEXTAUTH_URL).host;
-        const clientHost = new URL(clientData.origin).host;
-        if (expectedHost && clientHost && expectedHost !== clientHost) {
-          return { success: false, error: "WebAuthn origin mismatch" };
-        }
+        const parsedApp = new URL(configuredAppUrl);
+        expectedOrigin = parsedApp.origin;
+        expectedHost = parsedApp.hostname;
       } catch {
-        // ignore malformed test URLs
+        return { success: false, error: "Invalid server WebAuthn origin configuration" };
       }
+
+      if (typeof clientData.origin !== "string" || clientData.origin !== expectedOrigin) {
+        return { success: false, error: "WebAuthn origin mismatch" };
+      }
+
+      const expectedRpHash = crypto.createHash("sha256").update(expectedHost).digest();
+      if (!crypto.timingSafeEqual(authDataBuf.subarray(0, 32), expectedRpHash)) {
+        return { success: false, error: "WebAuthn rpIdHash mismatch" };
+      }
+    } else if (process.env.NODE_ENV !== "test") {
+      return { success: false, error: "NEXTAUTH_URL must be configured for WebAuthn verification" };
     }
 
-    // AuthenticatorData flags verification (User Present: bit 0, User Verified: bit 2)
-    // Note: The User Verified (UV) flag (bit 2) indicates that the platform authenticator verified
-    // the user (via device biometric or platform PIN/passcode). Standard WebAuthn Level 2/3 does not
-    // disclose whether the user used fingerprint, face, or device PIN. True suppression of device PIN
-    // requires a native keystore bridge (window.ManageoNativeBiometrics) with BIOMETRIC_STRONG.
     const flags = authDataBuf[32];
     const userPresent = (flags & 0x01) !== 0;
     const userVerified = (flags & 0x04) !== 0;
     if (!userPresent) {
       return { success: false, error: "User presence verification failed" };
     }
-    if (user.preferences?.appLockSettings?.requireBiometricWithoutFallback && !userVerified) {
+    if (
+      (data.scope === "vault" ||
+        data.scope.startsWith("section") ||
+        user.preferences?.appLockSettings?.requireBiometricWithoutFallback) &&
+      !userVerified
+    ) {
       return { success: false, error: "User verification required. Authenticator only provided user presence." };
     }
 
@@ -687,8 +763,11 @@ export async function verifyBiometricAssertion(data: {
     // Anti-replay signature counter verification
     const signCount = authDataBuf.readUInt32BE(33);
     const storedCounter = matchedCred.counter || 0;
-    if (signCount > 0 && storedCounter > 0 && signCount <= storedCounter) {
-      console.warn("Potential authenticator clone / replay detected. Counter did not advance.");
+    if (storedCounter > 0 && signCount <= storedCounter) {
+      return {
+        success: false,
+        error: "Authenticator replay detected: signature counter did not advance.",
+      };
     }
     if (signCount > storedCounter) {
       await User.updateOne(
@@ -702,12 +781,25 @@ export async function verifyBiometricAssertion(data: {
       );
     }
 
-    // Clean up consumed challenge
-    await VerificationToken.deleteOne({ _id: tokenRecord._id });
-
     // Generate short-lived scoped grant token
     const fullScope = data.targetId ? `${data.scope}:${data.targetId}` : data.scope;
     const grantToken = signAuthGrant(userId, fullScope);
+
+    if (data.scope === "app_lock") {
+      try {
+        const { cookies } = await import("next/headers");
+        const cookieStore = await cookies();
+        cookieStore.set("manageo_app_lock_grant", grantToken, {
+          httpOnly: true,
+          sameSite: "lax",
+          secure: process.env.NODE_ENV === "production",
+          path: "/",
+          maxAge: 60 * 15,
+        });
+      } catch {
+        // Ignore outside Next.js request context (e.g. Jest unit tests)
+      }
+    }
 
     // If scope is vault: return the deterministic vaultKey so client can decrypt in-memory
     let vaultKey: string | undefined;
@@ -753,6 +845,19 @@ export async function verifyAccountPasswordForAppLock(password: string): Promise
     }
 
     const grantToken = signAuthGrant(userId, "app_lock");
+    try {
+      const { cookies } = await import("next/headers");
+      const cookieStore = await cookies();
+      cookieStore.set("manageo_app_lock_grant", grantToken, {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+        path: "/",
+        maxAge: 60 * 15,
+      });
+    } catch {
+      // Ignore outside Next.js request context (e.g. Jest unit tests)
+    }
     return { success: true, grantToken };
   } catch (err: unknown) {
     const error = err as Error;

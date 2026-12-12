@@ -1,6 +1,7 @@
 import { getToken, Messaging } from "firebase/messaging";
 import { getFirebaseMessaging } from "@/lib/firebase";
 import { notifyNotificationsChanged } from "@/lib/notifications/notification-events";
+import { sanitizeHref } from "@/lib/security-utils";
 
 // Broadcast notification refresh to all tabs and local components
 export const broadcastNotificationRefresh = () => {
@@ -30,7 +31,7 @@ export const initFirebasePush = async (_userId?: string) => {
     const messaging = await getFirebaseMessaging();
     if (!messaging) return;
 
-    if (Notification.permission === 'granted') {
+    if (typeof window !== "undefined" && "Notification" in window && Notification.permission === 'granted') {
       await registerFirebaseToken(messaging);
     }
   } catch (error) {
@@ -67,18 +68,20 @@ const registerFirebaseToken = async (messaging: Messaging) => {
       return;
     }
 
-    // Safety timeout: Never hang indefinitely waiting for serviceWorker.ready
+    // Wait up to 5s for serviceWorker.ready, fallback to getRegistrations or registering /sw.js
     let registration: ServiceWorkerRegistration | undefined;
     try {
       registration = await Promise.race([
         navigator.serviceWorker.ready,
-        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2000))
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 5000))
       ]);
 
       if (!registration) {
         const registrations = await navigator.serviceWorker.getRegistrations();
         if (registrations && registrations.length > 0) {
           registration = registrations[0];
+        } else {
+          registration = await navigator.serviceWorker.register("/sw.js").catch(() => undefined);
         }
       }
     } catch {
@@ -91,7 +94,7 @@ const registerFirebaseToken = async (messaging: Messaging) => {
 
     const currentToken = await Promise.race([
       getToken(messaging, tokenOptions),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))
     ]);
 
     if (currentToken) {
@@ -106,7 +109,7 @@ const registerFirebaseToken = async (messaging: Messaging) => {
 };
 
 export const checkPushPermission = (): boolean => {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined' || !("Notification" in window)) return false;
   return Notification.permission === 'granted';
 };
 
@@ -127,29 +130,58 @@ if (typeof window !== 'undefined') {
         const body = notification.body || data.body || '';
         const url = data.url || '/dashboard';
 
-        // 1. Show browser/system notification popup if permission granted
-        if (Notification.permission === 'granted') {
+        // 1. Show browser/system notification popup if permission granted & user is NOT actively focused on foreground comm
+        const safeUrl = sanitizeHref(url) || "/dashboard";
+        const isForegroundFocused =
+          typeof document !== "undefined" && !document.hidden && document.hasFocus();
+        const isCommPush = data.type === "comm_message" || data.type === "comm_call";
+        if (
+          typeof window !== "undefined" &&
+          "Notification" in window &&
+          Notification.permission === "granted" &&
+          !(isForegroundFocused && isCommPush)
+        ) {
           try {
+            const notifTag = data.notificationId || data.entityId || "manageo-fg";
             const popup = new Notification(title, {
               body,
               icon: '/icon-192x192.png',
               badge: '/monochrome-icon.png',
-              data: { url },
-            });
+              tag: notifTag,
+              renotify: true,
+              data: { url: safeUrl },
+            } as NotificationOptions);
             popup.onclick = (event) => {
               event.preventDefault();
               window.focus();
-              if (url) {
-                if (url.startsWith("/")) {
-                  window.location.href = url;
-                } else {
-                  window.open(url, "_blank");
-                }
+              if (safeUrl.startsWith("/")) {
+                window.location.href = safeUrl;
+              } else {
+                window.open(safeUrl, "_blank", "noopener,noreferrer");
               }
             };
             console.log('[Firebase] Browser notification shown');
-          } catch (err) {
-            console.error('[Firebase] Failed to show browser notification:', err);
+          } catch {
+            // Android Chrome PWA requires ServiceWorkerRegistration.showNotification
+            if (typeof navigator !== "undefined" && navigator.serviceWorker?.getRegistration) {
+              void navigator.serviceWorker
+                .getRegistration()
+                .then((reg) => {
+                  if (!reg) return;
+                  return reg.showNotification(title, {
+                    body,
+                    icon: '/icon-192x192.png',
+                    badge: '/monochrome-icon.png',
+                    tag: data.notificationId || data.entityId || 'manageo-fg',
+                    renotify: true,
+                    vibrate: [200, 100, 200],
+                    data: { url: safeUrl },
+                  } as NotificationOptions);
+                })
+                .catch((swErr) => {
+                  console.error('[Firebase] SW notification fallback failed:', swErr);
+                });
+            }
           }
         }
 

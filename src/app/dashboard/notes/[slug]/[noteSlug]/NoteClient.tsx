@@ -15,6 +15,7 @@ import { formatDate } from "@/lib/dateUtils";
 import { FilePreviewModal, PreviewableFile } from "@/components/ui/FilePreviewModal";
 import { buildAssetProxyUrl, isImageAsset, normalizeAssetResourceType } from "@/lib/media-utils";
 import MemberAvatar from "@/components/workspace/MemberAvatar";
+import { sanitizeHref } from "@/lib/security-utils";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type NoteAny = any;
@@ -180,30 +181,35 @@ export default function NoteClient({
     setSaving(true);
     setError("");
 
-    const payload = {
-      title: title.trim(),
-      date: date ? new Date(date).toISOString() : undefined,
-      content: content.trim(),
-      visibility,
-      visibleToMembers: visibility === "restricted" ? visibleToMembers : [],
-      editableBy,
-      editableByMembers: editableBy === "restricted" ? editableByMembers : [],
-      customFields,
-      attachments
-    };
+    try {
+      const payload = {
+        title: title.trim(),
+        date: date ? new Date(date).toISOString() : undefined,
+        content: content.trim(),
+        visibility,
+        visibleToMembers: visibility === "restricted" ? visibleToMembers : [],
+        editableBy,
+        editableByMembers: editableBy === "restricted" ? editableByMembers : [],
+        customFields,
+        attachments
+      };
 
-    const res = await updateNote(note._id, payload);
-    if (res.success) {
-      setNote({ ...note, ...res.note });
-      setIsEditing(false);
-      router.refresh();
-      if (res.note.slug !== note.slug) {
-        window.history.replaceState(null, '', `/dashboard/notes/${group.slug}/${res.note.slug}`);
+      const res = await updateNote(note._id, payload);
+      if (res.success) {
+        setNote({ ...note, ...res.note });
+        setIsEditing(false);
+        router.refresh();
+        if (res.note.slug !== note.slug) {
+          window.history.replaceState(null, '', `/dashboard/notes/${group.slug}/${res.note.slug}`);
+        }
+      } else {
+        setError(res.error || "Failed to update note");
       }
-    } else {
-      setError(res.error || "Failed to update note");
+    } catch {
+      setError("Failed to update note");
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
   };
 
   const handleDelete = () => {
@@ -214,11 +220,15 @@ export default function NoteClient({
     if (!confirm("Are you sure you want to delete this note?")) return;
     
     startTransition(async () => {
-      const res = await deleteNote(note._id);
-      if (res.success) {
-        router.push(`/dashboard/notes/${group.slug}`);
-      } else {
-        alert(res.error || "Failed to delete note");
+      try {
+        const res = await deleteNote(note._id);
+        if (res.success) {
+          router.push(`/dashboard/notes/${group.slug}`);
+        } else {
+          alert(res.error || "Failed to delete note");
+        }
+      } catch {
+        alert("Failed to delete note");
       }
     });
   };
@@ -287,7 +297,7 @@ export default function NoteClient({
                     <Shield className="w-4 h-4 text-stitch-primary" /> Workspace Access & Permissions
                   </div>
                   {note.canManagePermissions === false && (
-                    <span className="text-[10px] text-amber-400 font-medium">Read-Only</span>
+                    <span className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">Read-Only</span>
                   )}
                 </div>
 
@@ -515,7 +525,7 @@ export default function NoteClient({
               </h1>
 
               {/* Metadata Badges Bar */}
-              <div className="flex items-center gap-2 flex-wrap text-xs text-on-surface-variant" suppressHydrationWarning>
+              <div className="flex items-center gap-2 flex-wrap text-xs text-on-surface-variant">
                 {/* Author Badge */}
                 {note.userId && typeof note.userId === "object" && (note.userId.name || note.userId.email) && (
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-container-high/80 border border-surface-variant/40 text-on-surface font-medium text-xs shadow-2xs">
@@ -536,7 +546,7 @@ export default function NoteClient({
                 {note.date && (
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-container-high/60 border border-surface-variant/30 text-xs text-on-surface-variant">
                     <Calendar className="w-3.5 h-3.5 text-stitch-primary/80 shrink-0" />
-                    <span>{formatDate(note.date)}</span>
+                    <span suppressHydrationWarning>{formatDate(note.date)}</span>
                   </div>
                 )}
 
@@ -559,7 +569,7 @@ export default function NoteClient({
 
                 {/* Read Only Badge */}
                 {note.canEdit === false && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-amber-500/10 text-amber-400 border border-amber-500/20 font-medium">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 font-medium">
                     <Lock className="w-3 h-3" /> View Only
                   </span>
                 )}
@@ -597,7 +607,7 @@ export default function NoteClient({
                 <span className="text-on-surface-variant block mb-1 font-medium">Who can view:</span>
                 {note.visibility === "private" ? (
                   <span className="text-on-surface font-semibold flex items-center gap-1">
-                    <Lock className="w-3 h-3 text-amber-400" /> Only you (Private)
+                    <Lock className="w-3 h-3 text-amber-600 dark:text-amber-400" /> Only you (Private)
                   </span>
                 ) : note.visibility === "restricted" ? (
                   <div>
@@ -626,7 +636,7 @@ export default function NoteClient({
                 <span className="text-on-surface-variant block mb-1 font-medium">Who can edit:</span>
                 {note.editableBy === "creator_only" ? (
                   <span className="text-on-surface font-semibold flex items-center gap-1">
-                    <Shield className="w-3 h-3 text-amber-400" /> Only you & Workspace Admins
+                    <Shield className="w-3 h-3 text-amber-600 dark:text-amber-400" /> Only you & Workspace Admins
                   </span>
                 ) : note.editableBy === "restricted" ? (
                   <div>
@@ -666,9 +676,16 @@ export default function NoteClient({
                     </span>
                     <div className="text-sm text-on-surface break-words">
                       {field.type === "url" && field.value ? (
-                        <a href={field.value} target="_blank" rel="noopener noreferrer" className="text-stitch-primary hover:underline">
-                          {field.value}
-                        </a>
+                        (() => {
+                          const safeUrl = sanitizeHref(String(field.value));
+                          return safeUrl ? (
+                            <a href={safeUrl} target="_blank" rel="noopener noreferrer" className="text-stitch-primary hover:underline">
+                              {field.value}
+                            </a>
+                          ) : (
+                            <span>{field.value}</span>
+                          );
+                        })()
                       ) : field.value ? (
                         <span className="whitespace-pre-wrap">{field.value}</span>
                       ) : (

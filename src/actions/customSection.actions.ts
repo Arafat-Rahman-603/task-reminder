@@ -9,7 +9,76 @@ import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
 import Reminder from "@/models/Reminder";
 import { createReminder, updateReminderTime, deleteRemindersByEntity } from "./reminder.actions";
-import { deleteAttachments } from "./cloudinary.actions";
+import { deleteAttachments, verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { Types } from "mongoose";
+import { z } from "zod";
+
+const createSectionSchema = z.object({
+  name: z.string().trim().min(1, "Name is required").max(120),
+  slug: z.string().trim().min(1).max(120),
+  icon: z.string().max(60).optional(),
+  description: z.string().max(1000).optional(),
+  layout: z.string().max(40).optional(),
+});
+
+const updateSectionSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  icon: z.string().max(60).nullable().optional(),
+  description: z.string().max(1000).nullable().optional(),
+});
+
+const updateSectionAndFieldsSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(1000),
+  fields: z
+    .array(
+      z.object({
+        _id: z.string().optional(),
+        name: z.string().trim().min(1).max(120),
+        type: z.string().trim().min(1).max(40),
+        required: z.boolean(),
+      })
+    )
+    .max(100),
+});
+
+async function sanitizeCustomDataMap(
+  rawData: Record<string, unknown>,
+  userId: string
+): Promise<Map<string, unknown>> {
+  const safeMap = new Map<string, unknown>();
+  if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) {
+    return safeMap;
+  }
+  const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
+  for (const [key, val] of Object.entries(rawData)) {
+    if (
+      !key ||
+      forbiddenKeys.has(key) ||
+      key.startsWith("$") ||
+      key.includes(".") ||
+      key.length > 200
+    ) {
+      throw new Error(`Invalid field key: ${key}`);
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item && typeof item === "object" && "publicId" in item) {
+          const publicId = (item as { publicId?: unknown }).publicId;
+          if (typeof publicId === "string" && publicId.trim()) {
+            const owned = await verifyPublicIdOwnership(userId, publicId);
+            if (!owned) {
+              throw new Error("Unauthorized attachment reference");
+            }
+          }
+        }
+      }
+    }
+    safeMap.set(key, val);
+  }
+  return safeMap;
+}
 
 // 1. Sections
 export async function getCustomSections(includeArchived: boolean = false) {
@@ -18,11 +87,12 @@ export async function getCustomSections(includeArchived: boolean = false) {
     if (!session || !session.user) return { sections: [] };
 
     await dbConnect();
-  const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { sections: [] };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "customSections", "view");
 
     const query: Record<string, unknown> = { workspaceId: activeWorkspace._id };
     if (!includeArchived) {
@@ -49,13 +119,16 @@ export async function createCustomSection(data: {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    const validated = createSectionSchema.parse(data);
 
     await dbConnect();
-  const userId = session.user.id;
+    const userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
 
     // Check plan limits
     const currentSections = await CustomSection.countDocuments({
@@ -78,7 +151,16 @@ export async function createCustomSection(data: {
       throw new Error(`Custom section limit reached for your plan (${currentSections}/${limit} sections used). Free plan allows up to 3 sections. Please upgrade to Pro for more.`);
     }
 
-    const section = await CustomSection.create({ ...data, userId, workspaceId: activeWorkspace._id });
+    const sanitizedSlug = validated.slug.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/(^-|-$)+/g, '') || 'section';
+    const section = await CustomSection.create({
+      name: validated.name,
+      slug: sanitizedSlug,
+      icon: validated.icon,
+      description: validated.description,
+      layout: validated.layout,
+      userId,
+      workspaceId: activeWorkspace._id,
+    });
     
     revalidatePath("/dashboard");
     return { success: true, section: JSON.parse(JSON.stringify(section)) };
@@ -93,13 +175,15 @@ export async function getCustomFields(sectionId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) return { fields: [] };
+    if (!Types.ObjectId.isValid(sectionId)) return { fields: [] };
 
     await dbConnect();
-  const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { fields: [] };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "customSections", "view");
 
     // Verify ownership of the CustomSection first to prevent tenancy leakage
     const section = await CustomSection.findOne({ _id: sectionId, workspaceId: activeWorkspace._id });
@@ -119,13 +203,18 @@ export async function getCustomRecords(sectionId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) return { records: [] };
+    if (!Types.ObjectId.isValid(sectionId)) return { records: [] };
 
     await dbConnect();
-  const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { records: [] };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "customSections", "view");
+
+    const section = await CustomSection.findOne({ _id: sectionId, workspaceId: activeWorkspace._id }).select("_id").lean();
+    if (!section) return { records: [] };
 
     const records = await CustomRecord.find({ sectionId, workspaceId: activeWorkspace._id })
       .sort({ createdAt: -1 })
@@ -149,13 +238,15 @@ export async function getCustomRecordBySlug(sectionId: string, slug: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) return { record: null };
+    if (!Types.ObjectId.isValid(sectionId)) return { record: null };
 
     await dbConnect();
-  const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { record: null };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "customSections", "view");
 
     const record = await CustomRecord.findOne({ sectionId, workspaceId: activeWorkspace._id, slug }).lean();
     if (!record) return { record: null };
@@ -173,13 +264,17 @@ export async function createCustomRecord(sectionId: string, title: string, date:
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(sectionId)) throw new Error("Invalid section ID");
+    const safeTitle = z.string().trim().min(1, "Title is required").max(500).parse(title);
 
     await dbConnect();
-  const userId = session.user.id;
+    const userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
 
     // Verify ownership of the CustomSection to prevent tenancy leakage
     const section = await CustomSection.findOne({ _id: sectionId, workspaceId: activeWorkspace._id });
@@ -187,10 +282,15 @@ export async function createCustomRecord(sectionId: string, title: string, date:
       throw new Error("Unauthorized or Section not found");
     }
 
-    // Convert keys to string for the Map
-    const dataMap = new Map(Object.entries(data));
+    const parsedDate = date ? new Date(date) : undefined;
+    if (parsedDate && Number.isNaN(parsedDate.getTime())) {
+      throw new Error("Invalid date");
+    }
 
-    const baseSlug = (title || 'untitled').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'untitled';
+    // Sanitize keys and verify attachment ownership
+    const dataMap = await sanitizeCustomDataMap(data, userId);
+
+    const baseSlug = safeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'untitled';
     let slug = baseSlug;
     let counter = 1;
     while (await CustomRecord.findOne({ sectionId, workspaceId: activeWorkspace._id, slug })) {
@@ -208,9 +308,9 @@ export async function createCustomRecord(sectionId: string, title: string, date:
         sectionId,
         userId,
         workspaceId: activeWorkspace._id,
-        title,
+        title: safeTitle,
         slug,
-        date,
+        date: parsedDate,
         data: dataMap
       });
     } catch (err: unknown) {
@@ -220,9 +320,9 @@ export async function createCustomRecord(sectionId: string, title: string, date:
           sectionId,
           userId,
           workspaceId: activeWorkspace._id,
-          title,
+          title: safeTitle,
           slug,
-          date,
+          date: parsedDate,
           data: dataMap
         });
       } else {
@@ -253,21 +353,30 @@ export async function updateCustomRecord(recordId: string, title: string, date: 
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(recordId)) throw new Error("Invalid record ID");
+    const safeTitle = z.string().trim().min(1, "Title is required").max(500).parse(title);
 
     await dbConnect();
-  const _userId = session.user.id;
+    const userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    const dataMap = new Map(Object.entries(data));
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
+
+    const parsedDate = date ? new Date(date) : undefined;
+    if (parsedDate && Number.isNaN(parsedDate.getTime())) {
+      throw new Error("Invalid date");
+    }
+
+    const dataMap = await sanitizeCustomDataMap(data, userId);
 
     const oldRecord = await CustomRecord.findOne({ _id: recordId, workspaceId: activeWorkspace._id });
 
     const record = await CustomRecord.findOneAndUpdate(
       { _id: recordId, workspaceId: activeWorkspace._id },
-      { $set: { title, date, data: dataMap } },
+      { $set: { title: safeTitle, date: parsedDate, data: dataMap } },
       { returnDocument: 'after' }
     );
 
@@ -316,13 +425,15 @@ export async function deleteCustomRecord(recordId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(recordId)) throw new Error("Invalid record ID");
 
     await dbConnect();
-  const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
 
     const { moveToTrash } = await import("@/actions/trash.actions");
     await moveToTrash("CustomRecord", recordId);
@@ -341,16 +452,20 @@ export async function updateCustomSection(sectionId: string, data: { name?: stri
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(sectionId)) throw new Error("Invalid section ID");
+    const validated = updateSectionSchema.parse(data);
+
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
+
     const section = await CustomSection.findOneAndUpdate(
       { _id: sectionId, workspaceId: activeWorkspace._id },
-      { $set: data },
+      { $set: validated },
       { returnDocument: 'after' }
     );
     if (!section) throw new Error("Not found");
@@ -370,27 +485,31 @@ export async function updateCustomSectionAndFields(sectionId: string, data: {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(sectionId)) throw new Error("Invalid section ID");
+    const validated = updateSectionAndFieldsSchema.parse(data);
+
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
+
     const section = await CustomSection.findOneAndUpdate(
       { _id: sectionId, workspaceId: activeWorkspace._id },
-      { $set: { name: data.name, description: data.description } },
+      { $set: { name: validated.name, description: validated.description } },
       { returnDocument: 'after' }
     );
     if (!section) throw new Error("Not found");
 
     const currentFields = await CustomField.find({ sectionId });
     const currentFieldIds = currentFields.map(f => f._id.toString());
-    const newFieldIds = data.fields.map(f => f._id).filter(id => id);
+    const newFieldIds = validated.fields.map(f => f._id).filter(Boolean);
     
     const fieldsToDelete = currentFieldIds.filter(id => !newFieldIds.includes(id));
     if (fieldsToDelete.length > 0) {
-      await CustomField.deleteMany({ _id: { $in: fieldsToDelete } });
+      await CustomField.deleteMany({ _id: { $in: fieldsToDelete }, sectionId });
     }
 
     const typeMap: Record<string, string> = {
@@ -401,27 +520,31 @@ export async function updateCustomSectionAndFields(sectionId: string, data: {
       'url': 'url',
       'email': 'email',
       'select': 'select',
-      'longText': 'longText'
+      'longText': 'longText',
+      'checkbox': 'checkbox',
     };
 
-    for (let i = 0; i < data.fields.length; i++) {
-      const f = data.fields[i];
+    for (let i = 0; i < validated.fields.length; i++) {
+      const f = validated.fields[i];
       if (f._id && currentFieldIds.includes(f._id)) {
-        await CustomField.findByIdAndUpdate(f._id, {
-          $set: {
-            name: f.name,
-            type: typeMap[f.type] || f.type,
-            isRequired: f.required,
-            sortOrder: i
+        await CustomField.findOneAndUpdate(
+          { _id: f._id, sectionId },
+          {
+            $set: {
+              name: f.name,
+              type: typeMap[f.type] || 'text',
+              isRequired: f.required,
+              sortOrder: i,
+            },
           }
-        });
+        );
       } else {
         await CustomField.create({
           sectionId,
           name: f.name,
-          type: typeMap[f.type] || f.type,
+          type: typeMap[f.type] || 'text',
           isRequired: f.required,
-          sortOrder: i
+          sortOrder: i,
         });
       }
     }
@@ -438,16 +561,18 @@ export async function setCustomSectionActiveStatus(sectionId: string, isActive: 
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(sectionId)) throw new Error("Invalid section ID");
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
+
     const section = await CustomSection.findOneAndUpdate(
       { _id: sectionId, workspaceId: activeWorkspace._id },
-      { $set: { isActive } },
+      { $set: { isActive: Boolean(isActive) } },
       { returnDocument: 'after' }
     );
     if (!section) throw new Error("Not found");
@@ -463,28 +588,36 @@ export async function deleteCustomSection(sectionId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(sectionId)) throw new Error("Invalid section ID");
     await dbConnect();
-    const userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
 
     const section = await CustomSection.findOne({ _id: sectionId, workspaceId: activeWorkspace._id });
     if (!section) throw new Error("Custom section not found");
 
     const { moveToTrash } = await import("@/actions/trash.actions");
     await moveToTrash("CustomSection", sectionId);
-    // Also delete dashboard blocks
-    // Note: Assuming we have a DashboardBlock model, but we can do that later if needed.
     
-    // Remove from NavGroup
-    import("@/models/NavigationGroup").then(async ({ default: NavigationGroup }) => {
+    // Remove from NavGroup across workspace members
+    const [WorkspaceMembership, NavigationGroup] = await Promise.all([
+      import("@/models/WorkspaceMembership").then((m) => m.default),
+      import("@/models/NavigationGroup").then((m) => m.default),
+    ]);
+    const memberUserIds = await WorkspaceMembership.find({
+      workspaceId: activeWorkspace._id,
+    }).distinct("userId");
+
+    if (memberUserIds.length > 0) {
       await NavigationGroup.updateMany(
-        { userId },
+        { userId: { $in: memberUserIds } },
         { $pull: { items: { id: section.slug } } }
       );
-    });
+    }
 
     revalidatePath("/dashboard");
     return { success: true };

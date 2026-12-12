@@ -4,7 +4,7 @@ export interface IWorkspaceInvitation extends Document {
   workspaceId: mongoose.Types.ObjectId;
   tokenHash: string; // Hashed token for security
   email?: string; // Optional intended recipient email
-  role: 'owner' | 'admin' | 'member' | 'viewer';
+  role: 'admin' | 'member' | 'viewer';
   customRoleId?: mongoose.Types.ObjectId;
   customRoleName?: string;
   permissions?: Record<string, unknown>; // Granular module and action permissions
@@ -41,7 +41,7 @@ const WorkspaceInvitationSchema = new Schema<IWorkspaceInvitation>({
   },
   role: {
     type: String,
-    enum: ['owner', 'admin', 'member', 'viewer'],
+    enum: ['admin', 'member', 'viewer'],
     default: 'member',
   },
   customRoleId: {

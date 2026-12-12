@@ -8,19 +8,15 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { Types } from "mongoose";
 import { IWorkspacePermissions, getDefaultPermissions } from "@/lib/workspacePermissions";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { escapeRegex } from "@/lib/security-utils";
+import { z } from "zod";
+
+const baseRoleSchema = z.enum(["admin", "member", "viewer"]);
 
 export async function getWorkspaceRoles(workspaceId: string) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const currentUserId = session.user.id;
-
+  await verifyWorkspaceAccess(workspaceId, "viewer");
   await dbConnect();
-
-  // Verify caller belongs to this workspace
-  const membership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-  if (!membership) {
-    throw new Error("You are not a member of this workspace");
-  }
 
   const roles = await WorkspaceRole.find({ workspaceId })
     .populate("createdBy", "name email")
@@ -55,17 +51,28 @@ export async function createWorkspaceRole(data: {
   baseRole: "admin" | "member" | "viewer";
   permissions: IWorkspacePermissions;
 }) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const currentUserId = (session.user as any).id;
+  const { membership, user, workspace } = await verifyWorkspaceAccess(
+    data.workspaceId,
+    "admin",
+    "members",
+    "manage"
+  );
+  const currentUserId = user.id;
 
-  await dbConnect();
+  if (workspace.isArchived) {
+    throw new Error("Cannot modify roles in an archived workspace");
+  }
 
-  // Verify caller is owner or admin
-  const membership = await WorkspaceMembership.findOne({ workspaceId: data.workspaceId, userId: currentUserId });
-  if (!membership || !["owner", "admin"].includes(membership.role)) {
-    throw new Error("Unauthorized: Only workspace owners and admins can create custom roles");
+  const parsedBaseRole = baseRoleSchema.safeParse(data.baseRole || "member");
+  if (!parsedBaseRole.success) {
+    throw new Error("Invalid base role");
+  }
+
+  if (membership.role !== "owner" && data.permissions?.settings?.manage === true) {
+    throw new Error("Only the workspace owner can grant settings.manage permission");
+  }
+  if (membership.role !== "owner" && parsedBaseRole.data === "admin") {
+    throw new Error("Only the workspace owner can create admin-tier custom roles");
   }
 
   const trimmedName = data.name.trim();
@@ -76,7 +83,7 @@ export async function createWorkspaceRole(data: {
   // Check name uniqueness in this workspace
   const existing = await WorkspaceRole.findOne({
     workspaceId: data.workspaceId,
-    name: { $regex: new RegExp(`^${trimmedName}$`, "i") }
+    name: { $regex: new RegExp(`^${escapeRegex(trimmedName)}$`, "i") }
   });
   if (existing) {
     throw new Error(`A role named "${trimmedName}" already exists in this workspace`);
@@ -120,21 +127,36 @@ export async function updateWorkspaceRole(data: {
   color?: string;
   permissions: IWorkspacePermissions;
 }) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const currentUserId = (session.user as any).id;
+  if (!Types.ObjectId.isValid(data.roleId)) {
+    throw new Error("Invalid role ID");
+  }
+  const { membership, user, workspace } = await verifyWorkspaceAccess(
+    data.workspaceId,
+    "admin",
+    "members",
+    "manage"
+  );
+  const currentUserId = user.id;
 
-  await dbConnect();
-
-  const membership = await WorkspaceMembership.findOne({ workspaceId: data.workspaceId, userId: currentUserId });
-  if (!membership || !["owner", "admin"].includes(membership.role)) {
-    throw new Error("Unauthorized: Only workspace owners and admins can update custom roles");
+  if (workspace.isArchived) {
+    throw new Error("Cannot modify roles in an archived workspace");
   }
 
   const role = await WorkspaceRole.findOne({ _id: data.roleId, workspaceId: data.workspaceId });
   if (!role) {
     throw new Error("Custom role not found");
+  }
+
+  if (membership.role !== "owner") {
+    if (data.permissions?.settings?.manage === true) {
+      throw new Error("Only the workspace owner can grant settings.manage permission");
+    }
+    if (membership.customRoleId?.equals(role._id)) {
+      throw new Error("You cannot modify the custom role currently assigned to yourself");
+    }
+    if (membership.role === "admin" && role.baseRole === "admin") {
+      throw new Error("Only the workspace owner can modify admin-level custom roles");
+    }
   }
 
   const trimmedName = data.name.trim();
@@ -146,7 +168,7 @@ export async function updateWorkspaceRole(data: {
   if (role.name.toLowerCase() !== trimmedName.toLowerCase()) {
     const existing = await WorkspaceRole.findOne({
       workspaceId: data.workspaceId,
-      name: { $regex: new RegExp(`^${trimmedName}$`, "i") },
+      name: { $regex: new RegExp(`^${escapeRegex(trimmedName)}$`, "i") },
       _id: { $ne: role._id }
     });
     if (existing) {
@@ -190,21 +212,33 @@ export async function updateWorkspaceRole(data: {
 }
 
 export async function deleteWorkspaceRole(workspaceId: string, roleId: string) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const currentUserId = (session.user as any).id;
+  if (!Types.ObjectId.isValid(roleId)) {
+    throw new Error("Invalid role ID");
+  }
+  const { membership, user, workspace } = await verifyWorkspaceAccess(
+    workspaceId,
+    "admin",
+    "members",
+    "manage"
+  );
+  const currentUserId = user.id;
 
-  await dbConnect();
-
-  const membership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-  if (!membership || !["owner", "admin"].includes(membership.role)) {
-    throw new Error("Unauthorized: Only workspace owners and admins can delete custom roles");
+  if (workspace.isArchived) {
+    throw new Error("Cannot delete roles in an archived workspace");
   }
 
   const role = await WorkspaceRole.findOne({ _id: roleId, workspaceId });
   if (!role) {
     throw new Error("Custom role not found");
+  }
+
+  if (membership.role !== "owner") {
+    if (membership.customRoleId?.equals(role._id)) {
+      throw new Error("You cannot delete the custom role currently assigned to yourself");
+    }
+    if (membership.role === "admin" && role.baseRole === "admin") {
+      throw new Error("Only the workspace owner can delete admin-level custom roles");
+    }
   }
 
   // Reassign all members of this custom role back to base role defaults safely

@@ -2,14 +2,21 @@
 
 import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
+import { sanitizeHref } from "@/lib/security-utils";
 
 interface MarkdownRendererProps {
   content: string;
   className?: string;
+  allowExternalImages?: boolean;
 }
 
-export function MarkdownRenderer({ content, className = "" }: MarkdownRendererProps) {
+export function MarkdownRenderer({
+  content,
+  className = "",
+  allowExternalImages = true,
+}: MarkdownRendererProps) {
   if (!content) return null;
+  const imgOpts = { allowExternalImages };
 
   // Split into lines to parse block structures
   const lines = content.split("\n");
@@ -54,7 +61,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
       if (match) {
         const level = match[1].length;
         const text = match[2];
-        const inlineNode = parseInlineMarkdown(text);
+        const inlineNode = parseInlineMarkdown(text, imgOpts);
         if (level === 1) {
           elements.push(
             <h1 key={`h1-${i}`} className="text-2xl sm:text-3xl font-extrabold text-on-surface border-l-4 border-stitch-primary pl-3.5 my-5 leading-tight tracking-tight">
@@ -98,7 +105,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
           className="border-l-4 border-stitch-primary/70 bg-surface-container/40 pl-3.5 py-1.5 my-2.5 rounded-r-lg italic text-on-surface-variant text-sm"
         >
           {quoteLines.map((ql, qIdx) => (
-            <div key={qIdx}>{parseInlineMarkdown(ql)}</div>
+            <div key={qIdx}>{parseInlineMarkdown(ql, imgOpts)}</div>
           ))}
         </blockquote>
       );
@@ -122,7 +129,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
                 className="mt-1 w-4 h-4 rounded text-stitch-primary accent-stitch-primary cursor-default shrink-0"
               />
               <span className={isChecked ? "line-through text-on-surface-variant/70" : "text-on-surface"}>
-                {parseInlineMarkdown(itemText)}
+                {parseInlineMarkdown(itemText, imgOpts)}
               </span>
             </li>
           );
@@ -144,7 +151,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
         const itemText = lines[i].replace(/^[-*]\s+/, "");
         bulletItems.push(
           <li key={`bullet-${i}`} className="text-sm leading-relaxed text-on-surface">
-            {parseInlineMarkdown(itemText)}
+            {parseInlineMarkdown(itemText, imgOpts)}
           </li>
         );
         i++;
@@ -164,7 +171,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
         const itemText = lines[i].replace(/^\d+\.\s+/, "");
         numItems.push(
           <li key={`num-${i}`} className="text-sm leading-relaxed text-on-surface">
-            {parseInlineMarkdown(itemText)}
+            {parseInlineMarkdown(itemText, imgOpts)}
           </li>
         );
         i++;
@@ -187,7 +194,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
     // 9. Standard Paragraph
     elements.push(
       <p key={`p-${i}`} className="text-sm leading-relaxed text-on-surface my-1">
-        {parseInlineMarkdown(line)}
+        {parseInlineMarkdown(line, imgOpts)}
       </p>
     );
     i++;
@@ -199,7 +206,10 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
 /**
  * Parses inline elements: **bold**, *italic*, ~~strikethrough~~, `code`, and [link](url)
  */
-function parseInlineMarkdown(text: string): React.ReactNode {
+function parseInlineMarkdown(
+  text: string,
+  opts: { allowExternalImages?: boolean } = { allowExternalImages: true }
+): React.ReactNode {
   if (!text) return "";
 
   // Regular expression to match markdown inline formats (including images ![alt](url) before links)
@@ -212,10 +222,9 @@ function parseInlineMarkdown(text: string): React.ReactNode {
     if (imageMatch) {
       const altText = imageMatch[1] || "Image";
       const rawImgUrl = imageMatch[2].trim();
-      const isSafeImgUrl =
-        rawImgUrl.startsWith("/api/assets/") ||
-        /^https?:\/\//i.test(rawImgUrl);
-      if (isSafeImgUrl) {
+      const isInternalImg = rawImgUrl.startsWith("/api/assets/");
+      const isExternalHttpImg = /^https?:\/\//i.test(rawImgUrl);
+      if (isInternalImg || (opts.allowExternalImages !== false && isExternalHttpImg)) {
         return (
           <span key={index} className="block my-2">
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -228,12 +237,17 @@ function parseInlineMarkdown(text: string): React.ReactNode {
           </span>
         );
       }
+      return (
+        <span key={index} className="text-xs text-on-surface-variant italic">
+          [{altText}]
+        </span>
+      );
     }
     // Bold: **text**
     if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
       return (
         <strong key={index} className="font-bold text-on-surface">
-          {parseInlineMarkdown(part.slice(2, -2))}
+          {parseInlineMarkdown(part.slice(2, -2), opts)}
         </strong>
       );
     }
@@ -242,7 +256,7 @@ function parseInlineMarkdown(text: string): React.ReactNode {
     if (part.startsWith("*") && part.endsWith("*") && part.length >= 2) {
       return (
         <em key={index} className="italic text-on-surface">
-          {parseInlineMarkdown(part.slice(1, -1))}
+          {parseInlineMarkdown(part.slice(1, -1), opts)}
         </em>
       );
     }
@@ -251,7 +265,7 @@ function parseInlineMarkdown(text: string): React.ReactNode {
     if (part.startsWith("~~") && part.endsWith("~~") && part.length >= 4) {
       return (
         <del key={index} className="line-through text-on-surface-variant/75">
-          {parseInlineMarkdown(part.slice(2, -2))}
+          {parseInlineMarkdown(part.slice(2, -2), opts)}
         </del>
       );
     }
@@ -272,11 +286,14 @@ function parseInlineMarkdown(text: string): React.ReactNode {
     const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
     if (linkMatch) {
       const linkText = linkMatch[1];
-      const linkUrl = linkMatch[2];
+      const safeUrl = sanitizeHref(linkMatch[2]);
+      if (!safeUrl) {
+        return <span key={index}>{linkText}</span>;
+      }
       return (
         <a
           key={index}
-          href={linkUrl}
+          href={safeUrl}
           target="_blank"
           rel="noopener noreferrer"
           className="text-stitch-primary hover:text-stitch-primary/80 underline underline-offset-2 transition-colors inline-flex items-center gap-0.5 [overflow-wrap:anywhere]"
@@ -298,10 +315,13 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(code).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
+    navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      })
+      .catch(() => {});
   };
 
   return (
@@ -318,8 +338,8 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
         >
           {copied ? (
             <>
-              <Check className="w-3.5 h-3.5 text-emerald-400" />
-              <span className="text-emerald-400 font-medium">Copied</span>
+              <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span className="text-emerald-600 dark:text-emerald-400 font-medium">Copied</span>
             </>
           ) : (
             <>

@@ -2,6 +2,7 @@
 
 export interface IRoutineHistory extends Document {
   userId: Types.ObjectId;
+  workspaceId?: Types.ObjectId | null;
   routineId: Types.ObjectId;
   routineName: string;
   occurrenceDate: Date;
@@ -17,6 +18,7 @@ export interface IRoutineHistory extends Document {
 
 const RoutineHistorySchema: Schema = new Schema({
   userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  workspaceId: { type: Schema.Types.ObjectId, ref: "Workspace", default: null, index: true },
   routineId: { type: Schema.Types.ObjectId, ref: "Routine", required: true, index: true },
   routineName: { type: String, required: true },
   occurrenceDate: { type: Date, required: true },

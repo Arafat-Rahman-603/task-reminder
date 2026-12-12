@@ -24,7 +24,8 @@ const geistMono = Geist_Mono({
 
 export async function generateMetadata(): Promise<Metadata> {
   const reqHeaders = await headers();
-  const lang = (reqHeaders.get("x-language") || DEFAULT_LANGUAGE) as "en" | "es";
+  const rawLang = reqHeaders.get("x-language");
+  const lang: "en" | "es" = rawLang === "es" ? "es" : "en";
   // Root layout metadata is just a fallback, specific pages should override it.
   return getLocalizedMetadata({ lang, path: "/" });
 }
@@ -37,16 +38,15 @@ export const viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover", // CRITICAL: enables safe-area-inset-* CSS env vars
-  minimumScale: 1,
-  maximumScale: 1,
-  userScalable: false,
 };
 
 const THEME_INIT_SCRIPT = `(function(){try{var s=localStorage.getItem("color-scheme");var m=document.querySelector('meta[name="color-scheme"]');var tc=document.querySelector('meta[name="theme-color"]:not([media])');var r=document.documentElement;var mode=(s==="light"||s==="dark")?s:((r.dataset.theme==="light"||r.dataset.theme==="dark")?r.dataset.theme:"system");if(s==="light"||s==="dark"){if(m)m.setAttribute("content",s);r.dataset.theme=s;}else{if(m&&!m.getAttribute("content"))m.setAttribute("content","light dark");}var resolved=(mode==="light"||mode==="dark")?mode:(window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");if(resolved==="dark"){r.classList.add("dark");r.classList.remove("light");if(tc)tc.setAttribute("content","#0a0e1a");}else{r.classList.add("light");r.classList.remove("dark");if(tc)tc.setAttribute("content","#f4f7fb");}}catch(e){}})();`;
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const [reqHeaders, cookieStore] = await Promise.all([headers(), cookies()]);
-  const lang = (reqHeaders.get("x-language") || DEFAULT_LANGUAGE) as "en" | "es";
+  const rawLang = reqHeaders.get("x-language");
+  const lang = (rawLang || DEFAULT_LANGUAGE) === "es" ? "es" : "en";
+  const htmlLang = rawLang && /^[a-z]{2}(-[A-Za-z0-9]{2,8})?$/.test(rawLang) ? rawLang : lang;
   const rawThemeCookie = cookieStore.get("manageo_theme")?.value;
   const defaultTheme: ThemeMode =
     rawThemeCookie === "light" || rawThemeCookie === "dark" || rawThemeCookie === "system"
@@ -58,7 +58,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
 
   return (
     <html
-      lang={lang}
+      lang={htmlLang}
       data-theme={defaultTheme}
       className={`${geistSans.variable} ${geistMono.variable}${ssrThemeClass} antialiased`}
       suppressHydrationWarning
@@ -66,8 +66,6 @@ export default async function RootLayout({ children }: { children: React.ReactNo
       <head>
         <meta name="color-scheme" content={ssrMetaColorScheme} />
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
-        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover" />
-        <meta name="theme-color" content={ssrThemeColor} />
         <meta name="msapplication-navbutton-color" content={ssrThemeColor} />
         <link rel="manifest" href="/manifest.json" />
         <link rel="apple-touch-icon" sizes="180x180" href="/apple-icon.png" />

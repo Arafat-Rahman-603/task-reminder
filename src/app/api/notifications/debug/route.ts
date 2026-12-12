@@ -3,6 +3,7 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import dbConnect from "@/lib/db";
 import { NotificationPreference } from "@/models/NotificationPreference";
+import User from "@/models/User";
 import mongoose from "mongoose";
 
 export async function GET() {
@@ -13,8 +14,18 @@ export async function GET() {
     }
 
     await dbConnect();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const userId = new mongoose.Types.ObjectId((session.user as any).id);
+    const userId = new mongoose.Types.ObjectId(session.user.id);
+    const currentUser = await User.findById(userId)
+      .select("isPlatformAdmin isSuspended accountStatus")
+      .lean() as { isPlatformAdmin?: boolean; isSuspended?: boolean; accountStatus?: string } | null;
+
+    if (
+      !currentUser?.isPlatformAdmin ||
+      currentUser.isSuspended ||
+      currentUser.accountStatus === "suspended"
+    ) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
 
     const pref = await NotificationPreference.findOne({ userId });
 

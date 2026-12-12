@@ -117,6 +117,8 @@ export interface IUser extends Document {
   isSuspended?: boolean;
   status?: "active" | "suspended";
   accountType?: "individual" | "team_owner";
+  e2eePublicKey?: string;
+  e2eeKeyUpdatedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -236,7 +238,7 @@ const UserSchema: Schema = new Schema({
         enum: ['manageo_chime', 'classic_ring', 'crystal_marimba', 'soft_piano', 'digital_pulse', 'custom', 'silent'],
         default: 'manageo_chime',
       },
-      ringtoneVolume: { type: Number, default: 0.8 },
+      ringtoneVolume: { type: Number, default: 0.9 },
       muteMessageChime: { type: Boolean, default: false },
       customRingtoneUrl: { type: String },
       customRingtonePublicId: { type: String },
@@ -251,7 +253,9 @@ const UserSchema: Schema = new Schema({
   isPlatformAdmin: { type: Boolean, default: false },
   isSupportTeam: { type: Boolean, default: false },
   isSuspended: { type: Boolean, default: false },
-  status: { type: String, enum: ["active", "suspended"], default: "active" }
+  status: { type: String, enum: ["active", "suspended"], default: "active" },
+  e2eePublicKey: { type: String, default: undefined },
+  e2eeKeyUpdatedAt: { type: Date, default: undefined }
 }, { timestamps: true });
 
 export default mongoose.models.User || mongoose.model<IUser>('User', UserSchema);

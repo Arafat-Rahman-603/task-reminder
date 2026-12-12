@@ -10,6 +10,7 @@ import {
 } from "@/lib/comm/realtime-hub";
 import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import { normalizeGroupPermissions } from "@/lib/comm/permissions";
+import { normalizeChatTheme } from "@/lib/comm/chat-themes";
 import { isVideoAsset } from "@/lib/media-utils";
 import type {
   CommConversationDTO,
@@ -21,7 +22,17 @@ export function isValidObjectId(id: string): boolean {
 }
 
 export function getParticipantEntry(
-  conv: { participants: Array<{ userId: mongoose.Types.ObjectId | string; role: string; lastReadAt: Date; muted?: boolean; pinned?: boolean }> },
+  conv: {
+    participants: Array<{
+      userId: mongoose.Types.ObjectId | string;
+      role: string;
+      lastReadAt: Date;
+      muted?: boolean;
+      pinned?: boolean;
+      archived?: boolean;
+      hiddenAt?: Date | null;
+    }>;
+  },
   userId: string
 ) {
   return conv.participants.find((p) => p.userId.toString() === userId);
@@ -89,7 +100,7 @@ export async function hydrateConversationDTOs(
     User.find({
       _id: { $in: Array.from(allUserIds).map((id) => new mongoose.Types.ObjectId(id)) },
     })
-      .select("name email avatarUrl avatarPublicId")
+      .select("name email avatarUrl avatarPublicId e2eePublicKey")
       .lean(),
     ChatMessage.aggregate<{ _id: mongoose.Types.ObjectId; count: number }>([
       {
@@ -99,6 +110,11 @@ export async function hydrateConversationDTOs(
           deletedForUserIds: { $ne: myObjId },
           senderId: { $ne: myObjId },
           "readBy.userId": { $ne: myObjId },
+          $or: [
+            { expiresAt: null },
+            { expiresAt: { $exists: false } },
+            { expiresAt: { $gt: new Date() } },
+          ],
         },
       },
       { $group: { _id: "$conversationId", count: { $sum: 1 } } },
@@ -124,7 +140,7 @@ export async function hydrateConversationDTOs(
 
   const userMap = new Map<
     string,
-    { id: string; name: string; email: string; avatarUrl: string }
+    { id: string; name: string; email: string; avatarUrl: string; e2eePublicKey?: string }
   >();
   for (const u of users) {
     const id = u._id.toString();
@@ -138,6 +154,7 @@ export async function hydrateConversationDTOs(
         avatarUrl: u.avatarUrl,
         avatarPublicId: u.avatarPublicId,
       }),
+      e2eePublicKey: typeof u.e2eePublicKey === "string" ? u.e2eePublicKey : undefined,
     });
   }
 
@@ -165,6 +182,8 @@ export async function hydrateConversationDTOs(
           lastReadAt?: Date;
           muted?: boolean;
           pinned?: boolean;
+          archived?: boolean;
+          hiddenAt?: Date | null;
         }>)
       : [];
 
@@ -184,6 +203,8 @@ export async function hydrateConversationDTOs(
           : new Date().toISOString(),
         muted: Boolean(p.muted),
         pinned: Boolean(p.pinned),
+        archived: Boolean(p.archived),
+        hiddenAt: p.hiddenAt ? new Date(p.hiddenAt).toISOString() : null,
       };
     });
 
@@ -221,6 +242,7 @@ export async function hydrateConversationDTOs(
       name: displayName,
       description: raw.description ? String(raw.description) : undefined,
       avatarColor: raw.avatarColor ? String(raw.avatarColor) : "#6366f1",
+      chatTheme: normalizeChatTheme(raw.chatTheme),
       workspaceId: raw.workspaceId ? String(raw.workspaceId) : undefined,
       workspaceName: raw.workspaceId
         ? workspaceNameMap.get(String(raw.workspaceId))
@@ -254,6 +276,15 @@ export async function hydrateConversationDTOs(
         : new Date().toISOString(),
       unreadCount: unreadMap.get(id) || 0,
       activeCall: getActiveCallForConversation(id),
+      disappearingMessagesSeconds:
+        typeof raw.disappearingMessagesSeconds === "number"
+          ? raw.disappearingMessagesSeconds
+          : 0,
+      isEncrypted: Boolean(raw.isEncrypted),
+      otherUserPublicKey:
+        type === "direct" && otherParticipant && !isBlockedByMe && !isBlockedByPeer
+          ? userMap.get(otherParticipant.userId)?.e2eePublicKey
+          : undefined,
     };
   });
 }
@@ -425,6 +456,22 @@ export async function serializeMessages(
       viewOnceOpened: isViewOnce && !isDeleted ? viewOnceOpened : undefined,
       viewOnceMediaKind: !isDeleted ? viewOnceMediaKind : undefined,
       isDeleted,
+      expiresAt: d.expiresAt ? new Date(d.expiresAt as Date).toISOString() : null,
+      encryptedContent:
+        !isDeleted && typeof d.encryptedContent === "string"
+          ? d.encryptedContent
+          : undefined,
+      encryption:
+        !isDeleted &&
+        d.encryption &&
+        typeof (d.encryption as { iv?: unknown }).iv === "string"
+          ? (d.encryption as {
+              alg: "ECDH-P256-AES256GCM";
+              iv: string;
+              senderPublicKey: string;
+              keyVersion?: number;
+            })
+          : undefined,
       createdAt: d.createdAt
         ? new Date(d.createdAt as Date).toISOString()
         : new Date().toISOString(),

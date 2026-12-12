@@ -558,20 +558,21 @@ export default function VaultClient({ initialItems, vaultSettings }: { initialIt
   const handleDecryptItem = async (e?: React.FormEvent, itemToDecrypt?: VaultAny, providedVaultKey?: string) => {
     if (e) e.preventDefault();
     if (lockoutEndTime) return;
-    setDecryptError("");
-    setLoading(true);
-    
     const targetItem = itemToDecrypt || activeItem;
     if (!targetItem) return;
+
+    setDecryptError("");
+    setLoading(true);
     
     try {
       let activeVaultKey = providedVaultKey;
 
       if (targetItem.isCustomPassword) {
-        // Verify custom password with server
-        const res = await verifyCustomPassword(targetItem._id, itemPasswordInput);
-        if (!res.success) throw new Error("Incorrect custom password");
-        activeVaultKey = res.vaultKey; 
+        if (!activeVaultKey) {
+          const res = await verifyCustomPassword(targetItem._id, itemPasswordInput);
+          if (!res.success) throw new Error("Incorrect custom password");
+          activeVaultKey = res.vaultKey;
+        }
       } else {
         if (!activeVaultKey) {
           const res = await unlockVault(itemPasswordInput);
@@ -620,7 +621,9 @@ export default function VaultClient({ initialItems, vaultSettings }: { initialIt
       setFailedAttempts(newAttempts);
       
       if (selfDestructAttempts > 0 && newAttempts >= selfDestructAttempts) {
-        await deleteVaultItem(targetItem._id);
+        if (vaultAuthPassword) {
+          await deleteVaultItem(targetItem._id, vaultAuthPassword).catch(() => {});
+        }
         setItems(items.filter(i => i._id !== targetItem._id));
         setActiveItem(null);
         setDecryptError("");
@@ -724,7 +727,7 @@ export default function VaultClient({ initialItems, vaultSettings }: { initialIt
         }
       }
       
-      const res = await deleteVaultItem(itemToDelete._id);
+      const res = await deleteVaultItem(itemToDelete._id, deletePasswordInput);
       if (res.success) {
         setItems(items.filter(i => i._id !== itemToDelete._id));
         if (activeItem?._id === itemToDelete._id) {

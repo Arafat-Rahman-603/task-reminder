@@ -15,9 +15,11 @@ import WorkspaceMembership from "@/models/WorkspaceMembership";
 import { encryptServerSecret, generateMcpToken, hashMcpToken } from "@/lib/server-crypto";
 import {
   DEFAULT_OAUTH_SCOPE,
+  formatOAuthScopes,
   generateOpaqueToken,
   isValidOAuthRedirectUri,
 } from "@/lib/oauth-mcp";
+import { assertSafeOutboundUrl } from "@/lib/security-server";
 import { sanitizePreferencesForClient } from "@/lib/sanitize-preferences";
 import {
   generateAgentTurn,
@@ -28,6 +30,7 @@ import {
 import { z } from "zod";
 import mongoose from "mongoose";
 import { revalidatePath } from "next/cache";
+import { isActiveAiUser } from "@/lib/ai/auth-guard";
 
 const UpdateAiSettingsSchema = z.object({
   useCustomProvider: z.boolean().optional(),
@@ -146,10 +149,10 @@ export async function getAiAndMcpSettings() {
 
   await dbConnect();
   const [user, platformCfg] = await Promise.all([
-    User.findById(session.user.id).select("preferences isPlatformAdmin").lean(),
+    User.findById(session.user.id).select("preferences isPlatformAdmin isSuspended status").lean(),
     PlatformAiConfig.findOne({ key: "default" }).lean(),
   ]);
-  if (!user) return { error: "User not found" };
+  if (!user || user.isSuspended || user.status === "suspended") return { error: "Account is suspended or inactive" };
 
   const safePrefs = sanitizePreferencesForClient(user.preferences);
   const rawAi = (safePrefs.aiSettings as Record<string, unknown>) || {};
@@ -327,6 +330,7 @@ export async function updateAiSettings(input: z.infer<typeof UpdateAiSettingsSch
   if (parsed.data.customBaseUrl && parsed.data.customBaseUrl.trim()) {
     try {
       validateLlmBaseUrl(parsed.data.customBaseUrl);
+      await assertSafeOutboundUrl(parsed.data.customBaseUrl, { allowLocalIfEnv: true });
     } catch (err) {
       return {
         success: false,
@@ -337,7 +341,9 @@ export async function updateAiSettings(input: z.infer<typeof UpdateAiSettingsSch
 
   await dbConnect();
   const user = await User.findById(session.user.id);
-  if (!user) return { success: false, error: "User not found" };
+  if (!user || user.isSuspended || user.status === "suspended") {
+    return { success: false, error: "User not found or suspended" };
+  }
 
   if (!user.preferences) user.preferences = {};
   if (!user.preferences.aiSettings) {
@@ -424,8 +430,10 @@ export async function getPlatformAiConfig() {
   if (!session?.user?.id) return { error: "Unauthorized" };
 
   await dbConnect();
-  const user = await User.findById(session.user.id).select("isPlatformAdmin").lean();
-  if (!user?.isPlatformAdmin) return { error: "Forbidden: Platform Admin access required" };
+  const user = await User.findById(session.user.id).select("isPlatformAdmin isSuspended status").lean();
+  if (!user?.isPlatformAdmin || user.isSuspended || user.status === "suspended") {
+    return { error: "Forbidden: Platform Admin access required" };
+  }
 
   const cfg = await PlatformAiConfig.findOne({ key: "default" }).lean();
   return {
@@ -469,8 +477,8 @@ export async function updatePlatformAiConfig(input: z.infer<typeof UpdatePlatfor
   if (!session?.user?.id) return { success: false, error: "Unauthorized" };
 
   await dbConnect();
-  const user = await User.findById(session.user.id).select("isPlatformAdmin").lean();
-  if (!user?.isPlatformAdmin) {
+  const user = await User.findById(session.user.id).select("isPlatformAdmin isSuspended status").lean();
+  if (!user?.isPlatformAdmin || user.isSuspended || user.status === "suspended") {
     return { success: false, error: "Forbidden: Platform Admin access required" };
   }
 
@@ -482,6 +490,7 @@ export async function updatePlatformAiConfig(input: z.infer<typeof UpdatePlatfor
   if (parsed.data.customBaseUrl && parsed.data.customBaseUrl.trim()) {
     try {
       validateLlmBaseUrl(parsed.data.customBaseUrl);
+      await assertSafeOutboundUrl(parsed.data.customBaseUrl, { allowLocalIfEnv: true });
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : "Invalid Custom URL" };
     }
@@ -545,12 +554,17 @@ export async function testAiProviderConnection(override?: {
   const session = await getServerSession(authOptions);
   if (!session?.user?.id) return { success: false, error: "Unauthorized" };
 
+  await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
+
   try {
     const start = Date.now();
     let candidates: ProviderCandidate[] = [];
 
     if (override?.provider) {
-      const baseUrl =
+      const candidateUrl =
         override.provider === "gemini"
           ? undefined
           : validateLlmBaseUrl(
@@ -565,6 +579,10 @@ export async function testAiProviderConnection(override?: {
                   ? "http://localhost:1234/v1"
                   : "http://localhost:11434/v1")
             );
+      if (candidateUrl) {
+        await assertSafeOutboundUrl(candidateUrl, { allowLocalIfEnv: true });
+      }
+      const baseUrl = candidateUrl;
       candidates = [
         {
           provider: override.provider,
@@ -613,6 +631,9 @@ export async function createMcpApiKey(input: z.infer<typeof CreateMcpKeySchema>)
   }
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
   const membership = await WorkspaceMembership.findOne({
     userId: new mongoose.Types.ObjectId(session.user.id),
     workspaceId: new mongoose.Types.ObjectId(parsed.data.workspaceId),
@@ -660,10 +681,13 @@ export async function toggleMcpApiKeyStatus(keyId: string, isActive: boolean) {
   if (!mongoose.Types.ObjectId.isValid(keyId)) return { success: false, error: "Invalid key ID" };
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
   const updated = await McpApiKey.findOneAndUpdate(
     { _id: keyId, userId: new mongoose.Types.ObjectId(session.user.id) },
     { $set: { isActive } },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
 
   if (!updated) return { success: false, error: "MCP API key not found" };
@@ -679,6 +703,9 @@ export async function updateMcpApiKeyScopes(keyId: string, scopes: IMcpKeyScopes
   const normalizedScopes = normalizeMcpScopes(scopes, Boolean(scopes.finance));
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
   const updated = await McpApiKey.findOneAndUpdate(
     { _id: keyId, userId: new mongoose.Types.ObjectId(session.user.id) },
     {
@@ -686,7 +713,7 @@ export async function updateMcpApiKeyScopes(keyId: string, scopes: IMcpKeyScopes
         scopes: normalizedScopes,
       },
     },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
 
   if (!updated) return { success: false, error: "MCP API key not found" };
@@ -704,13 +731,34 @@ export async function updateUserOAuthSessionScopes(sessionId: string, scopes: IM
   const normalizedScopes = normalizeMcpScopes(scopes, Boolean(scopes.finance));
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
+  const existing = await OAuthAccessToken.findOne({
+    _id: sessionId,
+    userId: new mongoose.Types.ObjectId(session.user.id),
+    revokedAt: null,
+  })
+    .select("scopeString")
+    .lean();
+
+  if (!existing) {
+    return { success: false, error: "Active OAuth connection not found" };
+  }
+
+  const hadOffline = String(existing.scopeString || "").includes("offline_access");
   const updated = await OAuthAccessToken.findOneAndUpdate(
     {
       _id: sessionId,
       userId: new mongoose.Types.ObjectId(session.user.id),
       revokedAt: null,
     },
-    { $set: { scopes: normalizedScopes } },
+    {
+      $set: {
+        scopes: normalizedScopes,
+        scopeString: formatOAuthScopes(normalizedScopes, hadOffline),
+      },
+    },
     { returnDocument: "after" }
   ).lean();
 
@@ -728,6 +776,9 @@ export async function revokeMcpApiKey(keyId: string) {
   if (!mongoose.Types.ObjectId.isValid(keyId)) return { success: false, error: "Invalid key ID" };
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
   const deleted = await McpApiKey.findOneAndDelete({
     _id: keyId,
     userId: new mongoose.Types.ObjectId(session.user.id),
@@ -778,6 +829,9 @@ export async function createUserOAuthClient(
   const tokenEndpointAuthMethod = useSecret ? "client_secret_post" : "none";
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
   const created = await OAuthClient.create({
     clientId,
     clientSecretHash,
@@ -820,6 +874,9 @@ export async function deleteUserOAuthClient(clientRecordId: string) {
   }
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
   const userObjId = new mongoose.Types.ObjectId(session.user.id);
   const deleted = await OAuthClient.findOneAndDelete({
     _id: clientRecordId,
@@ -832,10 +889,10 @@ export async function deleteUserOAuthClient(clientRecordId: string) {
 
   await Promise.all([
     OAuthAccessToken.updateMany(
-      { clientId: deleted.clientId, userId: userObjId },
+      { clientId: deleted.clientId },
       { $set: { revokedAt: new Date() }, $unset: { refreshTokenHash: 1 } }
     ),
-    OAuthAuthCode.deleteMany({ clientId: deleted.clientId, userId: userObjId }),
+    OAuthAuthCode.deleteMany({ clientId: deleted.clientId }),
   ]);
 
   revalidatePath("/dashboard/settings");
@@ -850,6 +907,9 @@ export async function revokeUserOAuthSession(sessionId: string) {
   }
 
   await dbConnect();
+  if (!(await isActiveAiUser(session.user.id))) {
+    return { success: false, error: "Account is suspended or inactive" };
+  }
   const updated = await OAuthAccessToken.findOneAndUpdate(
     {
       _id: sessionId,

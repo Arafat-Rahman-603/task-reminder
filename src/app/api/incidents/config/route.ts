@@ -27,8 +27,22 @@ async function requirePlatformAdmin() {
   const session = await getServerSession(authOptions);
   if (!session?.user?.id) return { ok: false as const, status: 401 };
   await dbConnect();
-  const user = await User.findById(session.user.id).select("isPlatformAdmin").lean();
-  if (!user?.isPlatformAdmin) return { ok: false as const, status: 403 };
+  const user = (await User.findById(session.user.id)
+    .select("isPlatformAdmin isSuspended accountStatus status")
+    .lean()) as {
+    isPlatformAdmin?: boolean;
+    isSuspended?: boolean;
+    accountStatus?: string;
+    status?: string;
+  } | null;
+  if (
+    !user?.isPlatformAdmin ||
+    user.isSuspended ||
+    user.accountStatus === "suspended" ||
+    user.status === "suspended"
+  ) {
+    return { ok: false as const, status: 403 };
+  }
   return { ok: true as const, userId: session.user.id };
 }
 

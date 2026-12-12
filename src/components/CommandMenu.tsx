@@ -6,7 +6,15 @@ import { Search, X, FolderOpen, Sun, Moon, Monitor, Sparkles, MessageSquare, Vid
 import { SYSTEM_MODULES } from "@/config/modules";
 import { useThemeOptional } from "@/context/ThemeContext";
 
-export function CommandMenu({ userModules = {} }: { userModules?: Record<string, boolean> }) {
+export function CommandMenu({
+  userModules = {},
+  isPlatformAdmin = false,
+  isSupportTeam = false,
+}: {
+  userModules?: Record<string, boolean>;
+  isPlatformAdmin?: boolean;
+  isSupportTeam?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const router = useRouter();
@@ -16,14 +24,27 @@ export function CommandMenu({ userModules = {} }: { userModules?: Record<string,
     const down = (e: KeyboardEvent) => {
       if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        setOpen((open) => !open);
+        setOpen((prev) => {
+          if (prev) setSearch("");
+          return !prev;
+        });
+      } else if (e.key === "Escape" && open) {
+        setOpen(false);
+        setSearch("");
       }
     };
     document.addEventListener("keydown", down);
     return () => document.removeEventListener("keydown", down);
-  }, []);
+  }, [open]);
 
   if (!open) return null;
+
+  const isModEnabled = (modId: string) => {
+    const mod = SYSTEM_MODULES[modId];
+    return userModules[modId] !== undefined
+      ? userModules[modId]
+      : (mod?.defaultEnabled ?? true);
+  };
 
   // Generate dynamic actions based on enabled modules
   const actions = Object.values(SYSTEM_MODULES)
@@ -31,13 +52,21 @@ export function CommandMenu({ userModules = {} }: { userModules?: Record<string,
       const isEnabled = userModules[mod.id] !== undefined ? userModules[mod.id] : mod.defaultEnabled;
       return isEnabled && mod.supportsQuickAdd && mod.implemented;
     })
-    .map(mod => ({
-      id: mod.id,
-      name: `Create ${mod.label.slice(0, -1)}`, // naïve singularization e.g., Tasks -> Create Task
-      icon: mod.icon,
-      href: mod.route + "?new=true", // Example standard route for quick creation
-      type: "Action"
-    }));
+    .map(mod => {
+      const label = mod.label || mod.id;
+      const singularLabel = label.endsWith("ies")
+        ? `${label.slice(0, -3)}y`
+        : label.endsWith("s")
+        ? label.slice(0, -1)
+        : label;
+      return {
+        id: mod.id,
+        name: `Create ${singularLabel}`,
+        icon: mod.icon,
+        href: mod.route + "?new=true", // Example standard route for quick creation
+        type: "Action"
+      };
+    });
 
   // Add system actions
   const systemActions = [
@@ -48,13 +77,23 @@ export function CommandMenu({ userModules = {} }: { userModules?: Record<string,
       action: () => window.dispatchEvent(new CustomEvent("manageo:open-ai-assistant")),
       type: "AI",
     },
-    { id: "nav-today", name: "Go to Today", icon: Sun, href: "/dashboard/today", type: "Navigation" },
-    { id: "nav-messages", name: "Open Messages & Meet", icon: MessageSquare, href: "/dashboard/messages", type: "Navigation" },
-    { id: "nav-instant-meet", name: "Start Instant Video Meeting", icon: Video, href: "/dashboard/messages?newMeet=1", type: "Navigation" },
+    ...(isModEnabled("today")
+      ? [{ id: "nav-today", name: "Go to Today", icon: Sun, href: "/dashboard/today", type: "Navigation" }]
+      : []),
+    ...(isModEnabled("messages")
+      ? [
+          { id: "nav-messages", name: "Open Messages & Meet", icon: MessageSquare, href: "/dashboard/messages", type: "Navigation" },
+          { id: "nav-instant-meet", name: "Start Instant Video Meeting", icon: Video, href: "/dashboard/messages?newMeet=1", type: "Navigation" },
+        ]
+      : []),
     { id: "nav-settings", name: "Settings", icon: FolderOpen, href: "/dashboard/settings", type: "Navigation" },
     { id: "nav-support", name: "Support Desk & Tickets", icon: FolderOpen, href: "/dashboard/support", type: "Navigation" },
-    { id: "nav-support-agent", name: "Support Agent Operations Desk", icon: FolderOpen, href: "/dashboard/support/agent", type: "Navigation" },
-    { id: "nav-admin", name: "Platform Admin Panel", icon: FolderOpen, href: "/admin", type: "Navigation" },
+    ...(isSupportTeam || isPlatformAdmin
+      ? [{ id: "nav-support-agent", name: "Support Agent Operations Desk", icon: FolderOpen, href: "/dashboard/support/agent", type: "Navigation" }]
+      : []),
+    ...(isPlatformAdmin
+      ? [{ id: "nav-admin", name: "Platform Admin Panel", icon: FolderOpen, href: "/admin", type: "Navigation" }]
+      : []),
     ...(themeCtx
       ? [
           {
@@ -99,8 +138,20 @@ export function CommandMenu({ userModules = {} }: { userModules?: Record<string,
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center pt-32 sm:pt-48 bg-background/50 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg rounded-xl bg-elevated shadow-2xl ring-1 ring-border overflow-hidden transform transition-all">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command menu"
+      onClick={() => {
+        setOpen(false);
+        setSearch("");
+      }}
+      className="fixed inset-0 z-50 flex items-start justify-center pt-32 sm:pt-48 bg-background/50 backdrop-blur-sm p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg rounded-xl bg-elevated shadow-2xl ring-1 ring-border overflow-hidden transform transition-all"
+      >
         <div className="flex items-center border-b border-border px-4 py-3 gap-3">
           <Search className="h-5 w-5 text-muted-foreground" />
           <input

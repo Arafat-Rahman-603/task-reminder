@@ -25,11 +25,11 @@ export function DashboardNotificationBanner() {
   const [loading, setLoading] = useState(false);
   const [showIOSModal, setShowIOSModal] = useState(false);
   const [showDeniedModal, setShowDeniedModal] = useState(false);
-  const [isBengali, setIsBengali] = useState(() =>
-    typeof window !== "undefined" ? readActiveClientLanguage("en") === "bn" : false
-  );
+  const [mounted, setMounted] = useState(false);
+  const [isBengali, setIsBengali] = useState(false);
 
   useEffect(() => {
+    setMounted(true);
     const sync = () => setIsBengali(readActiveClientLanguage("en") === "bn");
     const onLangUpdate = (ev: Event) => {
       const detail = (ev as CustomEvent<{ lang?: string }>).detail;
@@ -46,13 +46,13 @@ export function DashboardNotificationBanner() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const userId = (session?.user as any)?.id;
 
-  // Do NOT show if still checking, or if notifications are healthy, or unknown initial status
-  if (isChecking || health.status === "HEALTHY" || health.status === "UNKNOWN_ERROR") {
+  // Do NOT show before mount, if still checking, or if notifications are healthy, or unknown initial status
+  if (!mounted || isChecking || health.status === "HEALTHY" || health.status === "UNKNOWN_ERROR") {
     return null;
   }
 
   // If the browser already has notification permission granted, never prompt to enable
-  if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+  if ("Notification" in window && Notification.permission === "granted") {
     return null;
   }
 

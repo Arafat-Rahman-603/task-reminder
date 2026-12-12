@@ -4,15 +4,18 @@ import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import VerificationToken from "@/models/VerificationToken";
 import { sendEmail } from "@/lib/email/resend";
+import { escapeHtml } from "@/lib/security-utils";
+import { generateSecureOtp, hashOtpToken } from "@/lib/security-server";
+import { checkCommRateLimit, getClientIp } from "@/lib/comm/rate-limit";
 
 const sendOtpSchema = z.object({
-  email: z.string().trim().email("Please provide a valid email address"),
-  name: z.string().trim().optional(),
+  email: z.string().trim().email("Please provide a valid email address").max(254),
+  name: z.string().trim().max(100, "Name is too long").optional(),
 });
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
     const parseResult = sendOtpSchema.safeParse(body);
 
     if (!parseResult.success) {
@@ -22,6 +25,15 @@ export async function POST(req: Request) {
 
     const { email, name } = parseResult.data;
     const normalizedEmail = email.toLowerCase().trim();
+    const clientIp = getClientIp(req);
+
+    const ipRate = checkCommRateLimit(`send-otp-ip:${clientIp}`, 10, 15 * 60_000);
+    if (!ipRate.allowed) {
+      return NextResponse.json(
+        { message: `Too many requests. Please wait ${ipRate.retryAfterSeconds}s.` },
+        { status: 429 }
+      );
+    }
 
     await dbConnect();
 
@@ -50,22 +62,23 @@ export async function POST(req: Request) {
       );
     }
 
-    // Generate 6-digit cryptographically random OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    // Generate cryptographically random 6-digit OTP and store HMAC hash
+    const otp = generateSecureOtp();
+    const tokenHash = hashOtpToken(otp, normalizedEmail);
     const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes validity
 
-    // Invalidate any existing verify tokens for this email
     await VerificationToken.deleteMany({ email: normalizedEmail, type: "verify" });
 
-    // Store new token
-    await VerificationToken.create({
+    const createdToken = await VerificationToken.create({
       email: normalizedEmail,
-      token: otp,
+      token: tokenHash,
       type: "verify",
       expires,
+      attempts: 0,
     });
 
-    // Send email with Manageo branded template
+    const safeName = name ? escapeHtml(name) : "";
+
     const emailSent = await sendEmail({
       to: normalizedEmail,
       subject: "Manageo — Email Verification Code",
@@ -77,7 +90,7 @@ export async function POST(req: Request) {
           <div style="background-color: #0c1322; border: 1px solid #1e293b; border-radius: 14px; padding: 28px; text-align: center;">
             <h2 style="color: #ffffff; font-size: 20px; font-weight: 700; margin: 0 0 12px 0;">Verify Your Email Address</h2>
             <p style="color: #94a3b8; font-size: 14px; line-height: 1.5; margin: 0 0 24px 0;">
-              ${name ? `Hello <strong style="color: #ffffff;">${name}</strong>,<br/>` : "Hello,<br/>"}
+              ${safeName ? `Hello <strong style="color: #ffffff;">${safeName}</strong>,<br/>` : "Hello,<br/>"}
               Use the 6-digit verification code below to complete your registration on Manageo.
             </p>
             <div style="background-color: #030712; border: 1px solid #0284c7; border-radius: 12px; padding: 20px; margin-bottom: 20px; display: inline-block; min-width: 240px;">
@@ -112,6 +125,7 @@ export async function POST(req: Request) {
         });
       }
 
+      await VerificationToken.deleteOne({ _id: createdToken._id }).catch(() => {});
       return NextResponse.json(
         { message: "Could not send verification email. Please check your email address or try again later." },
         { status: 500 }

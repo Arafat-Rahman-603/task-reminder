@@ -2,6 +2,7 @@ import { z } from "zod";
 import { getAdminMessaging } from "@/lib/firebaseAdmin";
 import dbConnect from "@/lib/db";
 import { PushRegistration } from "@/models/PushRegistration";
+import { sendPushNotification as sendOneSignalPush } from "@/lib/notifications/onesignal-server";
 import mongoose from "mongoose";
 
 const SendPushSchema = z.object({
@@ -17,6 +18,25 @@ const SendPushSchema = z.object({
 
 export type SendPushInput = z.infer<typeof SendPushSchema>;
 
+const PERMANENT_INVALID_TOKEN_CODES = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+  "messaging/mismatched-credential",
+  "messaging/invalid-argument",
+]);
+
+async function trySendOneSignalFallback(input: SendPushInput) {
+  try {
+    return await sendOneSignalPush(input);
+  } catch (fallbackErr) {
+    console.warn(
+      "[Firebase Server] OneSignal fallback failed or not configured:",
+      fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
+    );
+    return null;
+  }
+}
+
 export async function sendPushNotification(input: SendPushInput) {
   const parsed = SendPushSchema.safeParse(input);
   if (!parsed.success) {
@@ -28,8 +48,8 @@ export async function sendPushNotification(input: SendPushInput) {
 
   const messaging = getAdminMessaging();
   if (!messaging) {
-    console.warn("Firebase Admin messaging is not configured. Skipping push notification.");
-    return null;
+    console.warn("Firebase Admin messaging is not configured. Trying OneSignal fallback.");
+    return trySendOneSignalFallback(parsed.data);
   }
 
   const targetUserIds = Array.isArray(userId) ? userId : [userId];
@@ -43,7 +63,13 @@ export async function sendPushNotification(input: SendPushInput) {
   try {
     await dbConnect();
 
-    const objectIds = targetUserIds.map((id) => new mongoose.Types.ObjectId(id));
+    const objectIds = targetUserIds
+      .filter((id) => mongoose.Types.ObjectId.isValid(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+    if (objectIds.length === 0) {
+      return trySendOneSignalFallback(parsed.data);
+    }
+
     const registrations = await PushRegistration.find({
       userId: { $in: objectIds },
       isActive: true,
@@ -51,7 +77,7 @@ export async function sendPushNotification(input: SendPushInput) {
 
     if (!registrations.length) {
       console.log("[Firebase Server] No active FCM registrations found for users:", targetUserIds);
-      return null;
+      return trySendOneSignalFallback(parsed.data);
     }
 
     const tokens = registrations.map((reg) => reg.fcmToken);
@@ -67,20 +93,29 @@ export async function sendPushNotification(input: SendPushInput) {
     const iconUrl = `${baseUrl}/icon-192x192.png`;
     const badgeUrl = `${baseUrl}/monochrome-icon.png`;
 
-    function getTTLForType(type?: string): string {
-      switch (type) {
+    function getTTLForType(pushType?: string): string {
+      switch (pushType) {
+        case "comm_call":
+          return "120"; // 2 minutes for calls
+        case "comm_message":
+          return "3600"; // 1 hour for chat messages
         case "task_reminder":
         case "routine_reminder":
+        case "TASK_REMINDER":
+        case "ROUTINE_REMINDER":
           return "14400"; // 4 hours
         case "morning_summary":
+        case "MORNING_SUMMARY":
           return "21600"; // 6 hours
         case "daily_overview":
+        case "DAILY_SUMMARY":
           return "43200"; // 12 hours
         default:
           return "86400"; // 24 hours
       }
     }
 
+    const isCall = type === "comm_call";
     const message = {
       tokens,
       notification: {
@@ -97,6 +132,9 @@ export async function sendPushNotification(input: SendPushInput) {
           body,
           icon: iconUrl,
           badge: badgeUrl,
+          tag: collapseId || entityId || type || "manageo-notification",
+          renotify: true,
+          requireInteraction: isCall,
           data: {
             url: finalUrl || `${baseUrl}/dashboard`,
           },
@@ -107,13 +145,13 @@ export async function sendPushNotification(input: SendPushInput) {
       },
       android: {
         priority: "high" as const,
-        ttl: parseInt(getTTLForType(type)) * 1000,
+        ttl: parseInt(getTTLForType(type), 10) * 1000,
         notification: {
           title,
           body,
           priority: "high" as const,
           defaultSound: true,
-          channelId: "manageo-reminders",
+          channelId: isCall ? "manageo-calls" : "manageo-reminders",
         },
       },
       data: {
@@ -141,26 +179,39 @@ export async function sendPushNotification(input: SendPushInput) {
     });
 
     if (response.failureCount > 0) {
-      const failedTokens: string[] = [];
-      response.responses.forEach((resp: { success: boolean; error?: unknown }, idx: number) => {
-        if (!resp.success) {
-          failedTokens.push(tokens[idx]);
-          console.error("[Firebase Server] Error for token", tokens[idx], resp.error);
+      const permanentlyInvalidTokens: string[] = [];
+      response.responses.forEach(
+        (resp: { success: boolean; error?: { code?: string; message?: string } }, idx: number) => {
+          if (!resp.success) {
+            const errCode = resp.error?.code || "";
+            console.error("[Firebase Server] Error for token", tokens[idx], errCode, resp.error);
+            if (PERMANENT_INVALID_TOKEN_CODES.has(errCode)) {
+              permanentlyInvalidTokens.push(tokens[idx]);
+            }
+          }
         }
-      });
+      );
 
-      if (failedTokens.length > 0) {
-        console.log("[Firebase Server] Deactivating", failedTokens.length, "invalid tokens");
+      if (permanentlyInvalidTokens.length > 0) {
+        console.log(
+          "[Firebase Server] Deactivating",
+          permanentlyInvalidTokens.length,
+          "permanently invalid tokens"
+        );
         await PushRegistration.updateMany(
-          { fcmToken: { $in: failedTokens } },
+          { fcmToken: { $in: permanentlyInvalidTokens } },
           { $set: { isActive: false } }
         );
       }
     }
 
+    if (response.successCount === 0) {
+      await trySendOneSignalFallback(parsed.data);
+    }
+
     return response;
   } catch (error) {
     console.error("[Firebase Server] Failed to send push notification:", error);
-    throw error;
+    return trySendOneSignalFallback(parsed.data);
   }
 }

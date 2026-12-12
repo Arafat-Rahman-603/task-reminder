@@ -275,23 +275,25 @@ export function AiAssistantWidget({
     };
     const onOpenEvent = () => setIsOpen(true);
     const onSettingsUpdated = () => {
-      void getAiAndMcpSettings().then((res) => {
-        if ("error" in res && res.error) return;
-        const ai = (res.aiSettings || {}) as {
-          permissionMode?: PermissionMode;
-          voiceAutoSpeak?: boolean;
-          voiceGender?: VoiceGender;
-          voiceTone?: VoiceTone;
-          voiceSpeed?: VoiceSpeed;
-          voiceLang?: "en-US" | "bn-BD";
-        };
-        if (ai.permissionMode) setPermissionMode(ai.permissionMode);
-        if (typeof ai.voiceAutoSpeak === "boolean") setVoiceAutoSpeak(ai.voiceAutoSpeak);
-        if (ai.voiceGender) setVoiceGender(ai.voiceGender);
-        if (ai.voiceTone) setVoiceTone(ai.voiceTone);
-        if (ai.voiceSpeed) setVoiceSpeed(ai.voiceSpeed);
-        if (ai.voiceLang) setSpeechLang(ai.voiceLang);
-      });
+      void getAiAndMcpSettings()
+        .then((res) => {
+          if ("error" in res && res.error) return;
+          const ai = (res.aiSettings || {}) as {
+            permissionMode?: PermissionMode;
+            voiceAutoSpeak?: boolean;
+            voiceGender?: VoiceGender;
+            voiceTone?: VoiceTone;
+            voiceSpeed?: VoiceSpeed;
+            voiceLang?: "en-US" | "bn-BD";
+          };
+          if (ai.permissionMode) setPermissionMode(ai.permissionMode);
+          if (typeof ai.voiceAutoSpeak === "boolean") setVoiceAutoSpeak(ai.voiceAutoSpeak);
+          if (ai.voiceGender) setVoiceGender(ai.voiceGender);
+          if (ai.voiceTone) setVoiceTone(ai.voiceTone);
+          if (ai.voiceSpeed) setVoiceSpeed(ai.voiceSpeed);
+          if (ai.voiceLang) setSpeechLang(ai.voiceLang);
+        })
+        .catch(() => {});
     };
     const onClickOutside = (ev: MouseEvent) => {
       if (permMenuRef.current && !permMenuRef.current.contains(ev.target as Node)) {
@@ -349,26 +351,41 @@ export function AiAssistantWidget({
   const handlePermissionChange = async (next: PermissionMode) => {
     setPermissionMode(next);
     setPermMenuOpen(false);
-    await updateAiSettings({ permissionMode: next });
+    try {
+      await updateAiSettings({ permissionMode: next });
+    } catch {
+      // Ignore transient settings persistence failure
+    }
   };
 
   const handleDeleteConversation = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
-    await fetch(`/api/ai/conversations/${id}`, { method: "DELETE" });
-    setConversations((prev) => prev.filter((c) => c.id !== id));
-    if (activeConversationId === id) {
-      startNewChat();
+    try {
+      const res = await fetch(`/api/ai/conversations/${id}`, { method: "DELETE" });
+      if (!res.ok) return;
+      setConversations((prev) => prev.filter((c) => c.id !== id));
+      if (activeConversationId === id) {
+        startNewChat();
+      }
+    } catch {
+      // Ignore delete error
     }
   };
 
   const handlePinConversation = async (e: React.MouseEvent, item: ConversationListItem) => {
     e.stopPropagation();
-    await fetch(`/api/ai/conversations/${item.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isPinned: !item.isPinned }),
-    });
-    void fetchConversations(historySearch);
+    try {
+      const res = await fetch(`/api/ai/conversations/${item.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isPinned: !item.isPinned }),
+      });
+      if (res.ok) {
+        void fetchConversations(historySearch);
+      }
+    } catch {
+      // Ignore pin error
+    }
   };
 
   const sendMessage = async (textOverride?: string, skipAppendUser = false) => {
@@ -778,27 +795,22 @@ export function AiAssistantWidget({
                       return (
                         <div
                           key={c.id}
-                          onClick={() => void loadConversationById(c.id)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              void loadConversationById(c.id);
-                            }
-                          }}
-                          className={`group flex items-center justify-between gap-2 px-3 py-2 rounded-xl cursor-pointer transition-colors ${
+                          className={`group flex items-center justify-between gap-2 px-3 py-2 rounded-xl transition-colors ${
                             isCurrent
                               ? "bg-stitch-primary/12 text-on-surface"
                               : "hover:bg-surface-container-low text-on-surface"
                           }`}
                         >
-                          <div className="min-w-0 flex-1">
+                          <button
+                            type="button"
+                            onClick={() => void loadConversationById(c.id)}
+                            className="min-w-0 flex-1 text-left cursor-pointer"
+                          >
                             <div className="text-xs font-medium truncate">{c.title}</div>
                             <div className="text-[10px] text-on-surface-variant">
                               {c.messageCount} messages
                             </div>
-                          </div>
+                          </button>
                           <div className="flex items-center gap-0.5 shrink-0 opacity-70 group-hover:opacity-100">
                             <button
                               type="button"
@@ -846,7 +858,7 @@ export function AiAssistantWidget({
                 speechLang={speechLang}
                 onSpeechLangChange={(lang) => {
                   setSpeechLang(lang);
-                  void updateAiSettings({ voiceLang: lang });
+                  void updateAiSettings({ voiceLang: lang }).catch(() => {});
                 }}
                 initialSpeakerMuted={!voiceAutoSpeak}
                 voiceGender={voiceGender}
@@ -920,6 +932,7 @@ export function AiAssistantWidget({
                             <MarkdownRenderer
                               content={m.content}
                               className="text-[13px] leading-relaxed"
+                              allowExternalImages={false}
                             />
                           )}
 

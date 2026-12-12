@@ -19,8 +19,10 @@ export async function getWorkspaceAuditLogs(workspaceId: string, limit = 50) {
       throw new Error("Invalid workspace ID");
     }
 
-    // Verify caller is at least a member with audit log view access, or admin/owner
-    await verifyWorkspaceAccess(workspaceId, "member", "auditLogs", "view");
+    const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
+
+    // Verify caller is an active admin or owner with audit log view access
+    await verifyWorkspaceAccess(workspaceId, "admin", "auditLogs", "view");
 
     await dbConnect();
     void User; // Ensure User schema is registered for populate
@@ -28,7 +30,7 @@ export async function getWorkspaceAuditLogs(workspaceId: string, limit = 50) {
     const logs = await AuditLog.find({ workspaceId: new Types.ObjectId(workspaceId) })
       .populate("userId", "name email image avatarUrl avatarPublicId")
       .sort({ createdAt: -1 })
-      .limit(limit)
+      .limit(safeLimit)
       .lean();
 
     interface AuditLogDoc {

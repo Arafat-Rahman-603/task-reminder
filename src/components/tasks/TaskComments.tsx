@@ -64,12 +64,22 @@ export default function TaskComments({ taskId, currentUserId }: TaskCommentsProp
 
   useEffect(() => {
     let ignore = false;
-    getTaskComments(taskId).then((res) => {
-      if (!ignore && res.success && res.comments) {
-        setComments(res.comments as unknown as TaskCommentItem[]);
-        setLoading(false);
-      }
-    });
+    getTaskComments(taskId)
+      .then((res) => {
+        if (!ignore) {
+          if (res.success && res.comments) {
+            setComments(res.comments as unknown as TaskCommentItem[]);
+          } else if (!res.success && res.error) {
+            setError(res.error);
+          }
+        }
+      })
+      .catch(() => {
+        if (!ignore) setError("Failed to load comments");
+      })
+      .finally(() => {
+        if (!ignore) setLoading(false);
+      });
     return () => {
       ignore = true;
     };
@@ -103,33 +113,43 @@ export default function TaskComments({ taskId, currentUserId }: TaskCommentsProp
     setSubmitting(true);
     setError(null);
 
-    const res = await addTaskComment({
-      taskId,
-      content: content.trim(),
-      attachments: attachments.length > 0 ? attachments : undefined,
-    });
+    try {
+      const res = await addTaskComment({
+        taskId,
+        content: content.trim(),
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
 
-    if (res.success && res.comment) {
-      setComments((prev) => [...prev, res.comment as unknown as TaskCommentItem]);
-      setContent("");
-      setAttachments([]);
-      setShowAttachUpload(false);
-    } else {
-      setError(res.error || "Failed to post comment");
+      if (res.success && res.comment) {
+        setComments((prev) => [...prev, res.comment as unknown as TaskCommentItem]);
+        setContent("");
+        setAttachments([]);
+        setShowAttachUpload(false);
+      } else {
+        setError(res.error || "Failed to post comment");
+      }
+    } catch {
+      setError("Failed to post comment");
+    } finally {
+      setSubmitting(false);
     }
-    setSubmitting(false);
   };
 
   const handleDelete = async (commentId: string) => {
     if (!confirm("Are you sure you want to delete this comment?")) return;
     setDeletingId(commentId);
-    const res = await deleteTaskComment(commentId);
-    if (res.success) {
-      setComments((prev) => prev.filter((c) => c._id !== commentId));
-    } else {
-      alert(res.error || "Failed to delete comment");
+    try {
+      const res = await deleteTaskComment(commentId);
+      if (res.success) {
+        setComments((prev) => prev.filter((c) => c._id !== commentId));
+      } else {
+        alert(res.error || "Failed to delete comment");
+      }
+    } catch {
+      alert("Failed to delete comment");
+    } finally {
+      setDeletingId(null);
     }
-    setDeletingId(null);
   };
 
   return (
@@ -312,7 +332,7 @@ export default function TaskComments({ taskId, currentUserId }: TaskCommentsProp
           <button
             type="submit"
             disabled={!content.trim() || submitting}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-stitch-primary text-black font-semibold text-xs hover:bg-stitch-primary/90 disabled:opacity-50 transition-all shadow-sm"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-stitch-primary text-on-primary font-semibold text-xs hover:bg-stitch-primary/90 disabled:opacity-50 transition-all shadow-sm"
           >
             {submitting ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />

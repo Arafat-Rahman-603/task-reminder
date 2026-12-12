@@ -66,18 +66,21 @@ const STORAGE_KEY = "manageo_comm_settings";
 
 const DEFAULT_CONFIG: RingtoneRuntimeConfig = {
   ringtone: "manageo_chime",
-  ringtoneVolume: 0.8,
+  ringtoneVolume: 0.9,
   muteMessageChime: false,
 };
 
 class CommRingtoneManager {
   private audioCtx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
   private customAudioEl: HTMLAudioElement | null = null;
   private loopTimer: number | null = null;
   private previewTimer: number | null = null;
   private activeMode: "incoming" | "outgoing" | "incident" | null = null;
   private config: RingtoneRuntimeConfig = { ...DEFAULT_CONFIG };
   private hydratedFromStorage = false;
+  private unlockListenersInstalled = false;
 
   private ensureConfigLoaded() {
     if (this.hydratedFromStorage || typeof window === "undefined") return;
@@ -150,6 +153,45 @@ class CommRingtoneManager {
     return this.getConfig();
   }
 
+  installUnlockListeners(): void {
+    if (typeof window === "undefined" || this.unlockListenersInstalled) return;
+    this.unlockListenersInstalled = true;
+    const unlock = () => {
+      const ctx = this.getContext();
+      if (ctx && ctx.state === "suspended") {
+        void ctx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", unlock, { passive: true });
+    window.addEventListener("touchstart", unlock, { passive: true });
+    window.addEventListener("keydown", unlock, { passive: true });
+  }
+
+  private getOutputNode(ctx: AudioContext): AudioNode {
+    if (this.masterGain && this.compressor) {
+      return this.compressor;
+    }
+    try {
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.setValueAtTime(-14, ctx.currentTime);
+      compressor.knee.setValueAtTime(12, ctx.currentTime);
+      compressor.ratio.setValueAtTime(8, ctx.currentTime);
+      compressor.attack.setValueAtTime(0.003, ctx.currentTime);
+      compressor.release.setValueAtTime(0.15, ctx.currentTime);
+
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(1.35, ctx.currentTime);
+
+      compressor.connect(master);
+      master.connect(ctx.destination);
+      this.compressor = compressor;
+      this.masterGain = master;
+      return compressor;
+    } catch {
+      return ctx.destination;
+    }
+  }
+
   private getContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
     try {
@@ -160,6 +202,8 @@ class CommRingtoneManager {
             .webkitAudioContext;
         if (!Ctx) return null;
         this.audioCtx = new Ctx();
+        this.compressor = null;
+        this.masterGain = null;
       }
       if (this.audioCtx.state === "suspended") {
         void this.audioCtx.resume().catch(() => {});
@@ -215,7 +259,7 @@ class CommRingtoneManager {
     type: OscillatorType = "sine"
   ): void {
     const ctx = this.getContext();
-    if (!ctx) return;
+    if (!ctx || ctx.state !== "running") return;
     try {
       const scaledGain = Math.max(0.0005, peakGain);
       const now = ctx.currentTime + delaySec;
@@ -229,7 +273,7 @@ class CommRingtoneManager {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this.getOutputNode(ctx));
 
       osc.start(now);
       osc.stop(now + durationSec + 0.02);
@@ -250,7 +294,7 @@ class CommRingtoneManager {
     const v = Math.min(1, Math.max(0, volume));
     if (preset === "silent" || v <= 0.01) return;
 
-    const amp = 0.1 * v;
+    const amp = 0.65 * v;
     switch (preset) {
       case "classic_ring":
         for (let i = 0; i < 6; i++) {
@@ -324,6 +368,13 @@ class CommRingtoneManager {
     const burst = () => {
       if (this.activeMode !== "incoming") return;
       this.playPresetBurst(this.config.ringtone, this.config.ringtoneVolume);
+      try {
+        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+          navigator.vibrate([400, 200, 400]);
+        }
+      } catch {
+        // Ignore vibration API blocks
+      }
     };
 
     burst();
@@ -337,8 +388,8 @@ class CommRingtoneManager {
     this.stopAllTones();
     this.activeMode = "incident";
 
-    const vol = Math.max(0.45, this.config.ringtoneVolume);
-    const amp = 0.11 * vol;
+    const vol = Math.max(0.55, this.config.ringtoneVolume);
+    const amp = 0.72 * vol;
     const burst = () => {
       if (this.activeMode !== "incident") return;
       this.playTone(740, 0.18, 0, amp, "triangle");
@@ -358,11 +409,11 @@ class CommRingtoneManager {
     this.stopAllTones();
     this.activeMode = "outgoing";
 
-    const vol = Math.max(0.25, this.config.ringtoneVolume);
+    const vol = Math.max(0.35, this.config.ringtoneVolume);
     const burst = () => {
       if (this.activeMode !== "outgoing") return;
-      this.playTone(440, 0.55, 0, 0.05 * vol, "sine");
-      this.playTone(480, 0.55, 0.02, 0.045 * vol, "sine");
+      this.playTone(440, 0.55, 0, 0.32 * vol, "sine");
+      this.playTone(480, 0.55, 0.02, 0.28 * vol, "sine");
     };
 
     burst();
@@ -373,7 +424,7 @@ class CommRingtoneManager {
     if (typeof window === "undefined") return;
     this.ensureConfigLoaded();
     if (this.config.muteMessageChime || this.config.ringtone === "silent") return;
-    const amp = 0.055 * Math.max(0.2, this.config.ringtoneVolume);
+    const amp = 0.38 * Math.max(0.3, this.config.ringtoneVolume);
     this.playTone(659.25, 0.12, 0, amp, "sine");
     this.playTone(880, 0.18, 0.11, amp * 0.9, "sine");
   }
@@ -381,6 +432,13 @@ class CommRingtoneManager {
   stopAllTones(): void {
     this.activeMode = null;
     this.stopCustomAudio();
+    try {
+      if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+        navigator.vibrate(0);
+      }
+    } catch {
+      // Ignore vibration API blocks
+    }
     if (this.previewTimer !== null && typeof window !== "undefined") {
       window.clearTimeout(this.previewTimer);
       this.previewTimer = null;
@@ -389,11 +447,7 @@ class CommRingtoneManager {
       window.clearInterval(this.loopTimer);
       this.loopTimer = null;
     }
-    if (this.audioCtx && this.audioCtx.state !== "closed") {
-      const ctxToClose = this.audioCtx;
-      this.audioCtx = null;
-      void ctxToClose.close().catch(() => {});
-    }
+    // Keep audioCtx unlocked & warm across calls instead of closing it
   }
 }
 

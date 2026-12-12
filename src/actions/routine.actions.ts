@@ -8,6 +8,33 @@ import { authOptions } from "@/lib/auth";
 import Reminder from "@/models/Reminder";
 import { revalidatePath } from "next/cache";
 import { deleteRemindersByEntity } from "./reminder.actions";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { Types } from "mongoose";
+import { z } from "zod";
+
+const routineStepSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  durationMinutes: z.number().finite().min(0).max(1440).optional(),
+  startTime: z.string().max(20).optional(),
+  endTime: z.string().max(20).optional(),
+  isCompleted: z.boolean().optional(),
+  remindAtStart: z.boolean().optional(),
+  remindAtEnd: z.boolean().optional(),
+});
+
+const createRoutineSchema = z.object({
+  name: z.string().trim().min(1, "Name is required").max(200),
+  description: z.string().max(2000).optional(),
+  startDate: z.union([z.string(), z.date()]).optional(),
+  startTime: z.string().max(20).optional(),
+  endTime: z.string().max(20).optional(),
+  reminderTime: z.union([z.string(), z.date()]).nullable().optional(),
+  recurrence: z.string().max(50).optional(),
+  schedule: z.array(z.string().max(50)).optional(),
+  items: z.array(routineStepSchema).max(100).optional(),
+});
+
+const updateRoutineSchema = createRoutineSchema.partial();
 
 export async function getRoutines() {
   try {
@@ -15,11 +42,12 @@ export async function getRoutines() {
     if (!session || !session.user) return { routines: [] };
 
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { routines: [] };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "routines", "view");
 
     const routines = await Routine.find({ workspaceId: activeWorkspace._id }).sort({ createdAt: -1 }).lean();
 
@@ -64,6 +92,7 @@ export async function createRoutine(data: RoutineInput) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    const validated = createRoutineSchema.parse(data);
 
     await dbConnect();
     const userId = session.user.id;
@@ -72,21 +101,35 @@ export async function createRoutine(data: RoutineInput) {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    const insertData = { ...data, userId, workspaceId: activeWorkspace._id };
-    if (data.startDate) {
-      insertData.startDate = new Date(data.startDate);
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "routines", "manage");
+
+    const parsedStartDate = validated.startDate ? new Date(validated.startDate) : undefined;
+    if (parsedStartDate && Number.isNaN(parsedStartDate.getTime())) {
+      throw new Error("Invalid start date");
     }
-    
-    const routine = await Routine.create(insertData);
+
+    const routine = await Routine.create({
+      name: validated.name,
+      description: validated.description,
+      startDate: parsedStartDate,
+      startTime: validated.startTime,
+      endTime: validated.endTime,
+      recurrence: validated.recurrence,
+      schedule: validated.schedule,
+      items: validated.items,
+      userId,
+      workspaceId: activeWorkspace._id,
+    });
 
     const now = new Date();
-    const baseDate = data.startDate ? new Date(data.startDate) : now;
+    const baseDate = parsedStartDate || now;
     let tickTime;
     
-    if (data.reminderTime) {
-      tickTime = new Date(data.reminderTime);
-    } else if (data.startTime) {
-      const [h, m] = data.startTime.split(':').map(Number);
+    if (validated.reminderTime) {
+      tickTime = new Date(validated.reminderTime);
+      if (Number.isNaN(tickTime.getTime())) throw new Error("Invalid reminder time");
+    } else if (validated.startTime) {
+      const [h, m] = validated.startTime.split(':').map(Number);
       tickTime = new Date(baseDate);
       tickTime.setHours(h, m, 0, 0);
       if (tickTime < now) tickTime.setDate(tickTime.getDate() + 1);
@@ -102,14 +145,14 @@ export async function createRoutine(data: RoutineInput) {
       entityId: routine._id.toString(),
       remindAt: tickTime,
       notificationType: 'in-app',
-      metadata: { isMainReminder: true, skipNotification: !data.reminderTime }
+      metadata: { isMainReminder: true, skipNotification: !validated.reminderTime }
     });
 
     // Schedule step reminders
-    if (data.startDate && data.items) {
-      const baseDateStr = new Date(data.startDate).toISOString().split('T')[0];
-      for (let i = 0; i < data.items.length; i++) {
-        const item = data.items[i];
+    if (parsedStartDate && validated.items) {
+      const baseDateStr = parsedStartDate.toISOString().split('T')[0];
+      for (let i = 0; i < validated.items.length; i++) {
+        const item = validated.items[i];
         if (item.remindAtStart && item.startTime) {
           const dt = new Date(`${baseDateStr}T${item.startTime}:00`);
           if (!isNaN(dt.getTime())) {
@@ -156,6 +199,9 @@ export async function updateRoutine(id: string, data: Partial<RoutineInput>) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(id)) throw new Error("Invalid routine ID");
+
+    const validated = updateRoutineSchema.parse(data);
 
     await dbConnect();
     const userId = session.user.id;
@@ -164,23 +210,42 @@ export async function updateRoutine(id: string, data: Partial<RoutineInput>) {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    const updateData = { ...data };
-    if (data.startDate) {
-      updateData.startDate = new Date(data.startDate);
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "routines", "manage");
+
+    const updateData: Record<string, unknown> = {};
+    if (validated.name !== undefined) updateData.name = validated.name;
+    if (validated.description !== undefined) updateData.description = validated.description;
+    if (validated.startTime !== undefined) updateData.startTime = validated.startTime;
+    if (validated.endTime !== undefined) updateData.endTime = validated.endTime;
+    if (validated.recurrence !== undefined) updateData.recurrence = validated.recurrence;
+    if (validated.schedule !== undefined) updateData.schedule = validated.schedule;
+    if (validated.items !== undefined) updateData.items = validated.items;
+
+    let parsedStartDate: Date | undefined;
+    if (validated.startDate) {
+      parsedStartDate = new Date(validated.startDate);
+      if (Number.isNaN(parsedStartDate.getTime())) throw new Error("Invalid start date");
+      updateData.startDate = parsedStartDate;
     }
 
-    const routine = await Routine.findOneAndUpdate({ _id: id, workspaceId: activeWorkspace._id }, updateData, { returnDocument: 'after' });
+    const routine = await Routine.findOneAndUpdate(
+      { _id: id, workspaceId: activeWorkspace._id },
+      { $set: updateData },
+      { returnDocument: 'after' }
+    );
+    if (!routine) throw new Error("Routine not found or access denied");
     
-    await Reminder.deleteMany({ userId, entityType: 'Routine', entityId: routine._id.toString(), status: 'pending' });
+    await Reminder.deleteMany({ entityType: 'Routine', entityId: routine._id.toString(), status: 'pending' });
 
     const now = new Date();
-    const baseDate = data.startDate ? new Date(data.startDate) : now;
+    const baseDate = parsedStartDate || now;
     let tickTime;
     
-    if (data.reminderTime) {
-      tickTime = new Date(data.reminderTime);
-    } else if (data.startTime) {
-      const [h, m] = data.startTime.split(':').map(Number);
+    if (validated.reminderTime) {
+      tickTime = new Date(validated.reminderTime);
+      if (Number.isNaN(tickTime.getTime())) throw new Error("Invalid reminder time");
+    } else if (validated.startTime) {
+      const [h, m] = validated.startTime.split(':').map(Number);
       tickTime = new Date(baseDate);
       tickTime.setHours(h, m, 0, 0);
       if (tickTime < now) tickTime.setDate(tickTime.getDate() + 1);
@@ -196,13 +261,13 @@ export async function updateRoutine(id: string, data: Partial<RoutineInput>) {
       entityId: routine._id.toString(),
       remindAt: tickTime,
       notificationType: 'in-app',
-      metadata: { isMainReminder: true, skipNotification: !data.reminderTime }
+      metadata: { isMainReminder: true, skipNotification: !validated.reminderTime }
     });
     
-    if (data.startDate && data.items) {
-      const baseDateStr = new Date(data.startDate).toISOString().split('T')[0];
-      for (let i = 0; i < data.items.length; i++) {
-        const item = data.items[i];
+    if (parsedStartDate && validated.items) {
+      const baseDateStr = parsedStartDate.toISOString().split('T')[0];
+      for (let i = 0; i < validated.items.length; i++) {
+        const item = validated.items[i];
         if (item.remindAtStart && item.startTime) {
           const dt = new Date(`${baseDateStr}T${item.startTime}:00`);
           if (!isNaN(dt.getTime())) {
@@ -249,20 +314,24 @@ export async function toggleRoutineItem(routineId: string, itemIndex: number, is
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(routineId)) throw new Error("Invalid routine ID");
 
     await dbConnect();
-    const _userId = session.user.id;
+    const userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "routines", "manage");
+
     const routine = await Routine.findOne({ _id: routineId, workspaceId: activeWorkspace._id });
     if (!routine) throw new Error("Routine not found");
 
     if (routine.items && routine.items[itemIndex]) {
-      routine.items[itemIndex].isCompleted = isCompleted;
+      routine.items[itemIndex].isCompleted = Boolean(isCompleted);
       await routine.save();
+      await _syncRoutineHistory(routine, userId);
     }
     const routineObj = routine.toObject();
     const reminder = await Reminder.findOne({ entityType: 'Routine', entityId: routine._id.toString(), status: 'pending', 'metadata.isMainReminder': true }).lean();
@@ -281,13 +350,15 @@ export async function deleteRoutine(id: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(id)) throw new Error("Invalid routine ID");
 
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "routines", "manage");
 
     const { moveToTrash } = await import("@/actions/trash.actions");
     await moveToTrash("Routine", id);
@@ -308,12 +379,14 @@ export async function getRoutineHistory(routineId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) return { history: [] };
+    if (!Types.ObjectId.isValid(routineId)) return { history: [] };
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { history: [] };
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "routines", "view");
 
     // Verify routine belongs to the active workspace
     const routine = await Routine.findOne({ _id: routineId, workspaceId: activeWorkspace._id });
@@ -331,23 +404,44 @@ export async function getRoutineHistory(routineId: string) {
 
 
 
-async function _syncRoutineHistory(routine: { _id: unknown; name: string; startTime?: string | null; items?: Array<{ title: string; isCompleted?: boolean }> }, userId: string) {
+async function _syncRoutineHistory(
+  routine: {
+    _id: unknown;
+    workspaceId?: unknown;
+    name: string;
+    startTime?: string | null;
+    items?: Array<{ title: string; isCompleted?: boolean }>;
+  },
+  userId: string
+) {
   try {
     const startOfDay = new Date();
     startOfDay.setUTCHours(0, 0, 0, 0);
-    
-    const allCompleted = routine.items && routine.items.length > 0 && routine.items.every((i: { isCompleted?: boolean }) => i.isCompleted);
+
+    const allCompleted =
+      routine.items &&
+      routine.items.length > 0 &&
+      routine.items.every((i: { isCompleted?: boolean }) => i.isCompleted);
     const status = allCompleted ? "Completed" : "Scheduled";
-    
+
     await RoutineHistory.findOneAndUpdate(
-      { routineId: routine._id, userId, occurrenceDate: startOfDay },
+      { routineId: routine._id, occurrenceDate: startOfDay },
       {
-        routineName: routine.name,
-        scheduledTime: routine.startTime || null,
-        status,
-        completedAt: allCompleted ? new Date() : null,
-        items: routine.items ? routine.items.map((i: { title: string; isCompleted?: boolean }) => ({ title: i.title, isCompleted: i.isCompleted })) : [],
-        timestamp: new Date()
+        $set: {
+          userId,
+          workspaceId: routine.workspaceId || null,
+          routineName: routine.name,
+          scheduledTime: routine.startTime || null,
+          status,
+          completedAt: allCompleted ? new Date() : null,
+          items: routine.items
+            ? routine.items.map((i: { title: string; isCompleted?: boolean }) => ({
+                title: i.title,
+                isCompleted: i.isCompleted,
+              }))
+            : [],
+          timestamp: new Date(),
+        },
       },
       { upsert: true }
     );
@@ -361,12 +455,14 @@ export async function getRoutineById(id: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) return null;
+    if (!Types.ObjectId.isValid(id)) return null;
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return null;
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "routines", "view");
 
     const routine = await Routine.findOne({ _id: id, workspaceId: activeWorkspace._id }).lean();
     if (!routine) return null;
@@ -379,12 +475,14 @@ export async function getRoutineStats(routineId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) return null;
+    if (!Types.ObjectId.isValid(routineId)) return null;
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return null;
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "routines", "view");
 
     // Verify routine belongs to active workspace first
     const routine = await Routine.findOne({ _id: routineId, workspaceId: activeWorkspace._id });
@@ -394,7 +492,12 @@ export async function getRoutineStats(routineId: string) {
     const history = await RoutineHistory.find({ routineId }).sort({ occurrenceDate: 1 }).lean();
     
     interface RoutineHistoryDoc { status: string; occurrenceDate: Date | string; [key: string]: unknown; }
-    const typedHistory = history as unknown as RoutineHistoryDoc[];
+    const dedupMap = new Map<string, RoutineHistoryDoc>();
+    for (const h of history as unknown as RoutineHistoryDoc[]) {
+      const dayKey = new Date(h.occurrenceDate).toISOString().slice(0, 10);
+      dedupMap.set(dayKey, h);
+    }
+    const typedHistory = Array.from(dedupMap.values());
     const total = typedHistory.length;
     const completed = typedHistory.filter((h) => h.status === "Completed").length;
     const missed = typedHistory.filter((h) => h.status === "Missed").length;

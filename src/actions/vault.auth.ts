@@ -5,10 +5,12 @@ import User from "@/models/User";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import bcrypt from "bcryptjs";
-import crypto from "crypto";
+import mongoose from "mongoose";
 import { revalidatePath } from "next/cache";
-import { deriveVaultKey } from "@/lib/vault-key";
+import { deriveVaultKey, deriveCustomItemKey } from "@/lib/vault-key";
 import { z } from "zod";
+import { generateSecureOtp, hashOtpToken, verifyOtpToken } from "@/lib/security-server";
+import { deleteAttachments, deleteVaultImage } from "@/lib/cloudinary-server";
 
 export type VaultAuthResult = { success: true; vaultKey: string } | { success: false; error: string };
 
@@ -91,29 +93,48 @@ export async function unlockVault(password: string): Promise<VaultAuthResult> {
 
     const isValid = await bcrypt.compare(password, settings.vaultPasswordHash);
     if (!isValid) {
-      const currentFailed = (settings.failedAttempts || 0) + 1;
+      const updatedUser = (await User.findOneAndUpdate(
+        { _id: userId },
+        { $inc: { "preferences.vaultSettings.failedAttempts": 1 } },
+        { returnDocument: "after" }
+      )
+        .select("preferences.vaultSettings.failedAttempts")
+        .lean()) as { preferences?: { vaultSettings?: { failedAttempts?: number } } } | null;
+
+      const currentFailed = updatedUser?.preferences?.vaultSettings?.failedAttempts || 1;
       const maxAttempts = settings.maxFailedAttempts || 3;
       const lockoutSeconds = settings.lockoutDurationSeconds || 30;
+      const selfDestructLimit = settings.selfDestructAttempts || 0;
+
+      if (selfDestructLimit > 0 && currentFailed >= selfDestructLimit) {
+        const { default: VaultItem } = await import("@/models/VaultItem");
+        const doomedItems = await VaultItem.find({ userId }).lean();
+        for (const doomed of doomedItems) {
+          if (doomed.imagePublicId) {
+            await deleteVaultImage(doomed.imagePublicId).catch(() => {});
+          }
+          if (doomed.attachments && doomed.attachments.length > 0) {
+            await deleteAttachments(doomed.attachments).catch(() => {});
+          }
+        }
+        await VaultItem.deleteMany({ userId });
+      }
 
       if (currentFailed >= maxAttempts) {
         const lockedUntil = new Date(Date.now() + lockoutSeconds * 1000);
         await User.updateOne(
           { _id: userId },
-          { 
-            $set: { 
+          {
+            $set: {
               "preferences.vaultSettings.failedAttempts": 0,
-              "preferences.vaultSettings.lockedUntil": lockedUntil 
-            } 
+              "preferences.vaultSettings.lockedUntil": lockedUntil,
+            },
           }
         );
         return { success: false, error: `Too many failed attempts. Vault locked for ${lockoutSeconds} seconds.` };
-      } else {
-        await User.updateOne(
-          { _id: userId },
-          { $set: { "preferences.vaultSettings.failedAttempts": currentFailed } }
-        );
-        return { success: false, error: `Incorrect password. ${maxAttempts - currentFailed} attempts remaining.` };
       }
+
+      return { success: false, error: `Incorrect password. ${maxAttempts - currentFailed} attempts remaining.` };
     }
 
     // Success: Reset failed attempts & lockout
@@ -155,54 +176,79 @@ export async function verifyCustomPassword(itemId: string, customPassword: strin
       return { success: false, error: `Account locked. Please wait ${remainingSeconds}s.` };
     }
 
+    if (!mongoose.Types.ObjectId.isValid(itemId)) {
+      return { success: false, error: "Invalid vault item ID" };
+    }
+
     const { default: VaultItem } = await import("@/models/VaultItem");
     const item = await VaultItem.findOne({ _id: itemId, userId });
-    
+
     if (!item || !item.customPasswordHash) {
       return { success: false, error: "Invalid item or not a custom password item" };
     }
 
     const isValid = await bcrypt.compare(customPassword, item.customPasswordHash);
     if (!isValid) {
-      const currentFailed = (settings?.failedAttempts || 0) + 1;
+      const updatedUser = (await User.findOneAndUpdate(
+        { _id: userId },
+        { $inc: { "preferences.vaultSettings.failedAttempts": 1 } },
+        { returnDocument: "after" }
+      )
+        .select("preferences.vaultSettings.failedAttempts")
+        .lean()) as { preferences?: { vaultSettings?: { failedAttempts?: number } } } | null;
+
+      const currentFailed = updatedUser?.preferences?.vaultSettings?.failedAttempts || 1;
       const maxAttempts = settings?.maxFailedAttempts || 3;
       const lockoutSeconds = settings?.lockoutDurationSeconds || 30;
+      const selfDestructLimit = settings?.selfDestructAttempts || 0;
+
+      if (selfDestructLimit > 0 && currentFailed >= selfDestructLimit) {
+        if (item.imagePublicId) {
+          await deleteVaultImage(item.imagePublicId).catch(() => {});
+        }
+        if (item.attachments && item.attachments.length > 0) {
+          await deleteAttachments(item.attachments).catch(() => {});
+        }
+        await VaultItem.deleteOne({ _id: item._id, userId });
+        return {
+          success: false,
+          error: "Too many failed attempts. This custom-protected item has self-destructed.",
+        };
+      }
 
       if (currentFailed >= maxAttempts) {
         const lockedUntil = new Date(Date.now() + lockoutSeconds * 1000);
         await User.updateOne(
           { _id: userId },
-          { 
-            $set: { 
+          {
+            $set: {
               "preferences.vaultSettings.failedAttempts": 0,
-              "preferences.vaultSettings.lockedUntil": lockedUntil 
-            } 
+              "preferences.vaultSettings.lockedUntil": lockedUntil,
+            },
           }
         );
         return { success: false, error: `Too many failed attempts. Vault locked for ${lockoutSeconds} seconds.` };
-      } else {
-        await User.updateOne(
-          { _id: userId },
-          { $set: { "preferences.vaultSettings.failedAttempts": currentFailed } }
-        );
-        return { success: false, error: `Incorrect custom password. ${maxAttempts - currentFailed} attempts remaining.` };
       }
+
+      return { success: false, error: `Incorrect custom password. ${maxAttempts - currentFailed} attempts remaining.` };
     }
 
-    // Success: Reset failed attempts & lockout
-    if (settings?.failedAttempts || settings?.lockedUntil) {
+    // Success: only clear failedAttempts counter (never reset active lockout unless non-v2 unlocked cleanly)
+    if (settings?.failedAttempts) {
       await User.updateOne(
         { _id: userId },
-        { 
-          $set: { 
+        {
+          $set: {
             "preferences.vaultSettings.failedAttempts": 0,
-            "preferences.vaultSettings.lockedUntil": null 
-          } 
+          },
         }
       );
     }
 
-    const vaultKey = deriveVaultKey(userId);
+    const vaultKey =
+      item.keyVersion === 2
+        ? deriveCustomItemKey(userId, item._id.toString())
+        : deriveVaultKey(userId);
 
     revalidatePath("/dashboard/vault");
     revalidatePath("/dashboard/settings");
@@ -223,8 +269,9 @@ export async function sendVaultResetOTP(): Promise<{ success: boolean; error?: s
     const user = await User.findById(userId);
     if (!user || !user.email) return { success: false, error: "User email not found" };
 
-    // Generate cryptographically random 6-digit OTP
-    const otp = crypto.randomInt(100000, 999999).toString();
+    const normalizedEmail = user.email.toLowerCase().trim();
+    const otp = generateSecureOtp();
+    const tokenHash = hashOtpToken(otp, normalizedEmail);
     const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
 
     const { default: VerificationToken } = await import("@/models/VerificationToken");
@@ -232,7 +279,7 @@ export async function sendVaultResetOTP(): Promise<{ success: boolean; error?: s
 
     // Anti-spam / flood protection: 60-second cooldown
     const existingRecentToken = await VerificationToken.findOne({
-      email: user.email.toLowerCase().trim(),
+      email: normalizedEmail,
       type: "vault_reset",
       createdAt: { $gt: new Date(Date.now() - 60 * 1000) }
     });
@@ -240,13 +287,11 @@ export async function sendVaultResetOTP(): Promise<{ success: boolean; error?: s
       return { success: false, error: "Please wait 60 seconds before requesting another verification code." };
     }
 
-    // Remove any previous unconsumed vault_reset tokens for this email
-    await VerificationToken.deleteMany({ email: user.email.toLowerCase().trim(), type: "vault_reset" });
+    await VerificationToken.deleteMany({ email: normalizedEmail, type: "vault_reset" });
 
-    // Store new token
-    await VerificationToken.create({
-      email: user.email.toLowerCase().trim(),
-      token: otp,
+    const createdToken = await VerificationToken.create({
+      email: normalizedEmail,
+      token: tokenHash,
       type: "vault_reset",
       expires,
       attempts: 0
@@ -284,6 +329,7 @@ export async function sendVaultResetOTP(): Promise<{ success: boolean; error?: s
     });
 
     if (!emailSent) {
+      await VerificationToken.deleteOne({ _id: createdToken._id }).catch(() => {});
       return { success: false, error: "Failed to deliver OTP to your email. Please try again later." };
     }
 
@@ -298,6 +344,10 @@ export async function sendVaultResetOTP(): Promise<{ success: boolean; error?: s
 export async function resetCustomPassword(itemId: string, otp: string, accountPassword: string, newCustomPassword: string): Promise<VaultAuthResult> {
   try {
     if (!otp || typeof otp !== "string") return { success: false, error: "OTP code is required" };
+    if (!mongoose.Types.ObjectId.isValid(itemId)) return { success: false, error: "Invalid vault item ID" };
+    if (!newCustomPassword || newCustomPassword.length < 6 || newCustomPassword.length > 128) {
+      return { success: false, error: "New password must be between 6 and 128 characters." };
+    }
 
     await dbConnect();
     const session = await getServerSession(authOptions);
@@ -308,10 +358,10 @@ export async function resetCustomPassword(itemId: string, otp: string, accountPa
     if (!user || !user.email) return { success: false, error: "User not found" };
     if (!user.passwordHash) return { success: false, error: "Website account password not set" };
 
-    // Validate real OTP against VerificationToken
+    const normalizedEmail = user.email.toLowerCase().trim();
     const { default: VerificationToken } = await import("@/models/VerificationToken");
     const tokenRecord = await VerificationToken.findOne({
-      email: user.email.toLowerCase().trim(),
+      email: normalizedEmail,
       type: "vault_reset",
       expires: { $gt: new Date() },
     });
@@ -320,34 +370,54 @@ export async function resetCustomPassword(itemId: string, otp: string, accountPa
       return { success: false, error: "Invalid or expired OTP code. Please request a new code." };
     }
 
-    if (tokenRecord.token !== otp.trim()) {
-      const attempts = (tokenRecord.attempts || 0) + 1;
+    if (!verifyOtpToken(otp, normalizedEmail, tokenRecord.token)) {
+      const updated = await VerificationToken.findByIdAndUpdate(
+        tokenRecord._id,
+        { $inc: { attempts: 1 } },
+        { returnDocument: "after" }
+      );
+      const attempts = updated?.attempts || 1;
       if (attempts >= 5) {
         await VerificationToken.deleteOne({ _id: tokenRecord._id });
         return { success: false, error: "Too many incorrect OTP attempts. Code has been invalidated." };
       }
-      await VerificationToken.updateOne({ _id: tokenRecord._id }, { $set: { attempts } });
       return { success: false, error: `Invalid OTP code. ${5 - attempts} attempts remaining.` };
     }
 
     const isAccountValid = await bcrypt.compare(accountPassword, user.passwordHash);
-    if (!isAccountValid) return { success: false, error: "Incorrect website account password" };
+    if (!isAccountValid) {
+      const updated = await VerificationToken.findByIdAndUpdate(
+        tokenRecord._id,
+        { $inc: { attempts: 1 } },
+        { returnDocument: "after" }
+      );
+      if (updated && (updated.attempts || 0) >= 5) {
+        await VerificationToken.deleteOne({ _id: tokenRecord._id });
+      }
+      return { success: false, error: "Incorrect website account password" };
+    }
 
     const { default: VaultItem } = await import("@/models/VaultItem");
     
     const salt = await bcrypt.genSalt(10);
     const hash = await bcrypt.hash(newCustomPassword, salt);
     
-    await VaultItem.findOneAndUpdate(
+    const updatedItem = await VaultItem.findOneAndUpdate(
       { _id: itemId, userId },
       { $set: { customPasswordHash: hash } },
       { returnDocument: "after" }
-    );
+    ).lean() as { _id: mongoose.Types.ObjectId; keyVersion?: number } | null;
 
-    // Consume the token after successful reset
-    await VerificationToken.deleteMany({ email: user.email.toLowerCase().trim(), type: "vault_reset" });
+    if (!updatedItem) {
+      return { success: false, error: "Vault item not found" };
+    }
 
-    const vaultKey = deriveVaultKey(userId);
+    await VerificationToken.deleteMany({ email: normalizedEmail, type: "vault_reset" });
+
+    const vaultKey =
+      updatedItem.keyVersion === 2
+        ? deriveCustomItemKey(userId, updatedItem._id.toString())
+        : deriveVaultKey(userId);
 
     revalidatePath("/dashboard/vault");
     revalidatePath("/dashboard/settings");
@@ -361,6 +431,9 @@ export async function resetCustomPassword(itemId: string, otp: string, accountPa
 export async function resetVaultPassword(otp: string, accountPassword: string, newVaultPassword: string): Promise<VaultAuthResult> {
   try {
     if (!otp || typeof otp !== "string") return { success: false, error: "OTP code is required" };
+    if (!newVaultPassword || newVaultPassword.length < 6 || newVaultPassword.length > 128) {
+      return { success: false, error: "New vault password must be between 6 and 128 characters." };
+    }
 
     await dbConnect();
     const session = await getServerSession(authOptions);
@@ -371,10 +444,10 @@ export async function resetVaultPassword(otp: string, accountPassword: string, n
     if (!user || !user.email) return { success: false, error: "User not found" };
     if (!user.passwordHash) return { success: false, error: "Website account password not set" };
 
-    // Validate real OTP against VerificationToken
+    const normalizedEmail = user.email.toLowerCase().trim();
     const { default: VerificationToken } = await import("@/models/VerificationToken");
     const tokenRecord = await VerificationToken.findOne({
-      email: user.email.toLowerCase().trim(),
+      email: normalizedEmail,
       type: "vault_reset",
       expires: { $gt: new Date() },
     });
@@ -383,18 +456,32 @@ export async function resetVaultPassword(otp: string, accountPassword: string, n
       return { success: false, error: "Invalid or expired OTP code. Please request a new code." };
     }
 
-    if (tokenRecord.token !== otp.trim()) {
-      const attempts = (tokenRecord.attempts || 0) + 1;
+    if (!verifyOtpToken(otp, normalizedEmail, tokenRecord.token)) {
+      const updated = await VerificationToken.findByIdAndUpdate(
+        tokenRecord._id,
+        { $inc: { attempts: 1 } },
+        { returnDocument: "after" }
+      );
+      const attempts = updated?.attempts || 1;
       if (attempts >= 5) {
         await VerificationToken.deleteOne({ _id: tokenRecord._id });
         return { success: false, error: "Too many incorrect OTP attempts. Code has been invalidated." };
       }
-      await VerificationToken.updateOne({ _id: tokenRecord._id }, { $set: { attempts } });
       return { success: false, error: `Invalid OTP code. ${5 - attempts} attempts remaining.` };
     }
 
     const isAccountValid = await bcrypt.compare(accountPassword, user.passwordHash);
-    if (!isAccountValid) return { success: false, error: "Incorrect website account password" };
+    if (!isAccountValid) {
+      const updated = await VerificationToken.findByIdAndUpdate(
+        tokenRecord._id,
+        { $inc: { attempts: 1 } },
+        { returnDocument: "after" }
+      );
+      if (updated && (updated.attempts || 0) >= 5) {
+        await VerificationToken.deleteOne({ _id: tokenRecord._id });
+      }
+      return { success: false, error: "Incorrect website account password" };
+    }
     
     const salt = await bcrypt.genSalt(10);
     const hash = await bcrypt.hash(newVaultPassword, salt);
@@ -404,8 +491,7 @@ export async function resetVaultPassword(otp: string, accountPassword: string, n
       { $set: { "preferences.vaultSettings.vaultPasswordHash": hash, "preferences.vaultSettings.failedAttempts": 0, "preferences.vaultSettings.lockedUntil": null } }
     );
 
-    // Consume the token after successful reset
-    await VerificationToken.deleteMany({ email: user.email.toLowerCase().trim(), type: "vault_reset" });
+    await VerificationToken.deleteMany({ email: normalizedEmail, type: "vault_reset" });
 
     const vaultKey = deriveVaultKey(userId);
 
@@ -486,7 +572,15 @@ export async function updateVaultSecuritySettings(input: {
     if (settings?.isInitialized && settings?.vaultPasswordHash) {
       const isValid = await bcrypt.compare(parsed.data.password, settings.vaultPasswordHash);
       if (!isValid) {
-        const currentFailed = (settings.failedAttempts || 0) + 1;
+        const updatedUser = (await User.findOneAndUpdate(
+          { _id: userId },
+          { $inc: { "preferences.vaultSettings.failedAttempts": 1 } },
+          { returnDocument: "after" }
+        )
+          .select("preferences.vaultSettings.failedAttempts")
+          .lean()) as { preferences?: { vaultSettings?: { failedAttempts?: number } } } | null;
+
+        const currentFailed = updatedUser?.preferences?.vaultSettings?.failedAttempts || 1;
         const maxAttempts = settings.maxFailedAttempts || 3;
         const lockoutSeconds = settings.lockoutDurationSeconds || 30;
 
@@ -503,10 +597,6 @@ export async function updateVaultSecuritySettings(input: {
           );
           return { success: false, error: `Too many failed attempts. Vault locked for ${lockoutSeconds} seconds.` };
         }
-        await User.updateOne(
-          { _id: userId },
-          { $set: { "preferences.vaultSettings.failedAttempts": currentFailed } }
-        );
         return { success: false, error: `Incorrect vault password. ${maxAttempts - currentFailed} attempts remaining.` };
       }
     } else if (user.passwordHash) {

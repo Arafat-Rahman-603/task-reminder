@@ -8,6 +8,7 @@ import ChatConversation from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
 import User from "@/models/User";
 import {
+  getBlockRelation,
   getParticipantUserIds,
   isValidObjectId,
   serializeMessages,
@@ -117,7 +118,7 @@ async function syncLinkedCallMessage(
           : {}),
       },
     },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
 
   if (msg && audienceUserIds.length > 0) {
@@ -154,6 +155,12 @@ export async function GET(
     const { allowed } = await resolveAuthorizedAudience(callSession, session.user.id);
     if (!allowed) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    const isKicked = (callSession.kickedUserIds || []).some(
+      (kid: mongoose.Types.ObjectId) => kid.toString() === session.user.id
+    );
+    if (isKicked) {
+      return NextResponse.json({ error: "Removed from this call" }, { status: 403 });
     }
 
     return NextResponse.json({
@@ -227,6 +234,35 @@ export async function POST(
         return NextResponse.json({ error: "This call has already ended" }, { status: 410 });
       }
 
+      const isKicked = (callSession.kickedUserIds || []).some(
+        (kid: mongoose.Types.ObjectId) => kid.toString() === userId
+      );
+      if (isKicked) {
+        return NextResponse.json(
+          { error: "You were removed from this meeting by the host" },
+          { status: 403 }
+        );
+      }
+
+      const peerIdsToCheck = new Set<string>();
+      if (callSession.hostId.toString() !== userId) {
+        peerIdsToCheck.add(callSession.hostId.toString());
+      }
+      if (room?.participants) {
+        for (const p of room.participants) {
+          if (p.userId && p.userId !== userId) peerIdsToCheck.add(p.userId);
+        }
+      }
+      for (const peerId of peerIdsToCheck) {
+        const block = await getBlockRelation(userId, peerId);
+        if (block.anyBlocked) {
+          return NextResponse.json(
+            { error: "Cannot join call due to a user block" },
+            { status: 403 }
+          );
+        }
+      }
+
       const isHostOrInvited =
         callSession.hostId.toString() === userId ||
         callSession.invitedUserIds.some(
@@ -256,6 +292,28 @@ export async function POST(
         const hostDoc = await User.findById(callSession.hostId)
           .select("name avatarUrl avatarPublicId")
           .lean();
+        const invitedIds = (callSession.invitedUserIds as mongoose.Types.ObjectId[]).map(
+          (id) => id.toString()
+        );
+        let peerUserId: string | undefined;
+        let peerAvatarUrl: string | undefined;
+        if (!callSession.isGroup && invitedIds.length > 0) {
+          const directPeerId = invitedIds.find(
+            (id) => id !== callSession.hostId.toString()
+          );
+          if (directPeerId) {
+            const peerDoc = await User.findById(directPeerId)
+              .select("name avatarUrl avatarPublicId")
+              .lean();
+            peerUserId = directPeerId;
+            peerAvatarUrl = resolveUserAvatarUrl({
+              id: directPeerId,
+              name: peerDoc?.name,
+              avatarUrl: peerDoc?.avatarUrl,
+              avatarPublicId: peerDoc?.avatarPublicId,
+            });
+          }
+        }
         room = createCallRoom({
           callId: resolvedCallId,
           roomCode: callSession.roomCode,
@@ -274,9 +332,9 @@ export async function POST(
             avatarUrl: hostDoc?.avatarUrl,
             avatarPublicId: hostDoc?.avatarPublicId,
           }),
-          invitedUserIds: (callSession.invitedUserIds as mongoose.Types.ObjectId[]).map((id) =>
-            id.toString()
-          ),
+          peerUserId,
+          peerAvatarUrl,
+          invitedUserIds: invitedIds,
           isLocked: Boolean(callSession.isLocked),
           emptyHost: true,
         });
@@ -631,13 +689,6 @@ export async function POST(
       };
       broadcastCallReaction(resolvedCallId, burst);
 
-      const recipients = room.participants.map((p) => p.userId);
-      await publishCommEventToMany(recipients, {
-        type: "call:reaction",
-        callId: resolvedCallId,
-        reaction: burst,
-      });
-
       return NextResponse.json({ reaction: burst });
     }
 
@@ -676,6 +727,14 @@ export async function POST(
       }
       const kicked = kickCallParticipant(resolvedCallId, targetUserId);
       const now = new Date();
+      const targetObjId = new mongoose.Types.ObjectId(targetUserId);
+      if (
+        !(callSession.kickedUserIds || []).some(
+          (kid: mongoose.Types.ObjectId) => kid.toString() === targetUserId
+        )
+      ) {
+        callSession.kickedUserIds = [...(callSession.kickedUserIds || []), targetObjId];
+      }
       for (const log of callSession.participantLogs) {
         if (log.userId.toString() === targetUserId && !log.leftAt) {
           log.leftAt = now;

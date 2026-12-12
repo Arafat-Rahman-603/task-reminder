@@ -17,8 +17,8 @@ import {
   getTrashItems,
   restoreFromTrash,
   permanentlyDeleteTrashItem,
-  purgeExpiredTrash,
 } from '@/actions/trash.actions';
+import { purgeExpiredTrash } from '@/lib/trash-service';
 import { createTask } from '@/actions/task.actions';
 import { createTransaction } from '@/actions/transaction.actions';
 
@@ -656,7 +656,7 @@ describe('7-Day Recovery Trash Lifecycle & Accounting Tests', () => {
 
   describe('12. Cross-Model Shared Asset Retention across Collections', () => {
     it('detects shared assets across models and retains them without deleting from Cloudinary', async () => {
-      const { isAssetReferencedAcrossModels } = await import('@/actions/trash.actions');
+      const { isAssetReferencedAcrossModels } = await import('@/lib/trash-service');
       const TaskComment = (await import('@/models/TaskComment')).default;
 
       const sharedPublicId = 'manageo/shared-asset-999';

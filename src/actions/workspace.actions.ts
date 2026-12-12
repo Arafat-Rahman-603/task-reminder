@@ -4,8 +4,10 @@ import { cookies } from "next/headers";
 import dbConnect from "@/lib/db";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
 import Workspace from "@/models/Workspace";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
+import { z } from "zod";
 
 export async function setActiveWorkspace(workspaceId: string) {
   const session = await getServerSession(authOptions);
@@ -14,10 +16,14 @@ export async function setActiveWorkspace(workspaceId: string) {
 
   await dbConnect();
   
-  // Verify membership
-  const membership = await WorkspaceMembership.findOne({ workspaceId, userId });
+  // Verify active (non-suspended) membership
+  const membership = await WorkspaceMembership.findOne({
+    workspaceId,
+    userId,
+    status: { $ne: "suspended" },
+  });
   if (!membership) {
-    throw new Error("Not a member of this workspace");
+    throw new Error("Not an active member of this workspace");
   }
 
   (await cookies()).set("activeWorkspaceId", workspaceId, { path: "/", httpOnly: true, sameSite: "lax" });
@@ -30,14 +36,24 @@ export async function getActiveWorkspaceInfo() {
   const userId = session.user.id;
 
   await dbConnect();
-  
-  // Get all memberships
-  let memberships = await WorkspaceMembership.find({ userId }).populate("workspaceId").lean();
-  
+
+  // Get all active (non-suspended) memberships
+  let memberships = await WorkspaceMembership.find({
+    userId,
+    status: { $ne: "suspended" },
+  })
+    .populate("workspaceId")
+    .lean();
+
   if (!memberships.some((m: { workspaceId?: { _id: { toString(): string }; name: string; type: string; isArchived?: boolean; subscription?: Record<string, unknown> } | null; role: string }) => m.workspaceId?.type === "personal")) {
     const { ensurePersonalWorkspace } = await import('@/lib/workspace');
     await ensurePersonalWorkspace(userId);
-    memberships = await WorkspaceMembership.find({ userId }).populate("workspaceId").lean();
+    memberships = await WorkspaceMembership.find({
+      userId,
+      status: { $ne: "suspended" },
+    })
+      .populate("workspaceId")
+      .lean();
   }
   
   interface WsDoc {
@@ -108,23 +124,14 @@ export async function createWorkspace(data: { name: string; description?: string
 }
 
 export async function renameWorkspace(workspaceId: string, newName: string) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const userId = session.user.id;
-
   const trimmed = newName?.trim();
   if (!trimmed || trimmed.length < 2 || trimmed.length > 60) {
     throw new Error("Workspace name must be between 2 and 60 characters.");
   }
 
-  await dbConnect();
-  const workspace = await Workspace.findById(workspaceId);
-  if (!workspace) throw new Error("Workspace not found.");
-
-  // Check permission: Must be owner
-  const membership = await WorkspaceMembership.findOne({ workspaceId, userId });
-  if (!membership || membership.role !== "owner") {
-    throw new Error("Only the workspace owner can rename this workspace.");
+  const { workspace } = await verifyWorkspaceAccess(workspaceId, "owner");
+  if (workspace.isArchived) {
+    throw new Error("Archived workspace cannot be renamed.");
   }
 
   workspace.name = trimmed;
@@ -182,10 +189,87 @@ export async function deleteWorkspace(workspaceId: string) {
     throw new Error("Only the workspace owner can delete this workspace.");
   }
 
-  // Delete memberships and invitations for this workspace
-  await WorkspaceMembership.deleteMany({ workspaceId });
-  const WorkspaceInvitation = (await import("@/models/WorkspaceInvitation")).default;
-  await WorkspaceInvitation.deleteMany({ workspaceId });
+  // Delete memberships, invitations, custom roles, and collaborative workspace data + Cloudinary assets
+  const [
+    WorkspaceInvitation,
+    WorkspaceRole,
+    Task,
+    Note,
+    NoteGroup,
+    Idea,
+    Routine,
+    CustomSection,
+    CustomField,
+    CustomRecord,
+    AuditLog,
+    TaskHistory,
+    RoutineHistory,
+    TaskComment,
+    DashboardBlock,
+  ] = await Promise.all([
+    import("@/models/WorkspaceInvitation").then((m) => m.default),
+    import("@/models/WorkspaceRole").then((m) => m.default),
+    import("@/models/Task").then((m) => m.default),
+    import("@/models/Note").then((m) => m.default),
+    import("@/models/NoteGroup").then((m) => m.default),
+    import("@/models/Idea").then((m) => m.default),
+    import("@/models/Routine").then((m) => m.default),
+    import("@/models/custom/CustomSection").then((m) => m.default),
+    import("@/models/custom/CustomField").then((m) => m.default),
+    import("@/models/custom/CustomRecord").then((m) => m.default),
+    import("@/models/AuditLog").then((m) => m.default),
+    import("@/models/TaskHistory").then((m) => m.default),
+    import("@/models/RoutineHistory").then((m) => m.default),
+    import("@/models/TaskComment").then((m) => m.default),
+    import("@/models/custom/DashboardBlock").then((m) => m.default),
+  ]);
+
+  const { deleteAttachments } = await import("@/lib/cloudinary-server");
+  const allAttachments: { publicId: string; resourceType?: string }[] = [];
+  const collectFromDocs = (docs: Array<{ attachments?: Array<{ publicId?: string; resourceType?: string }> }>) => {
+    for (const d of docs) {
+      if (Array.isArray(d.attachments)) {
+        for (const att of d.attachments) {
+          if (att?.publicId) {
+            allAttachments.push({ publicId: att.publicId, resourceType: att.resourceType });
+          }
+        }
+      }
+    }
+  };
+
+  const [wsTasks, wsNotes, wsIdeas] = await Promise.all([
+    Task.find({ workspaceId }).setOptions({ includeDeleted: true }).select("_id attachments").lean(),
+    Note.find({ workspaceId }).setOptions({ includeDeleted: true }).select("attachments").lean(),
+    Idea.find({ workspaceId }).setOptions({ includeDeleted: true }).select("attachments").lean(),
+  ]);
+  collectFromDocs(wsTasks as Array<{ attachments?: Array<{ publicId?: string; resourceType?: string }> }>);
+  collectFromDocs(wsNotes as Array<{ attachments?: Array<{ publicId?: string; resourceType?: string }> }>);
+  collectFromDocs(wsIdeas as Array<{ attachments?: Array<{ publicId?: string; resourceType?: string }> }>);
+  const taskIds = (wsTasks as Array<{ _id: unknown }>).map((t) => t._id);
+
+  await Promise.all([
+    WorkspaceMembership.deleteMany({ workspaceId }),
+    WorkspaceInvitation.deleteMany({ workspaceId }),
+    WorkspaceRole.deleteMany({ workspaceId }),
+    Task.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    Note.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    NoteGroup.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    Idea.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    Routine.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    CustomSection.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    CustomField.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    CustomRecord.deleteMany({ workspaceId }).setOptions({ includeDeleted: true }),
+    DashboardBlock.deleteMany({ workspaceId }),
+    AuditLog.deleteMany({ workspaceId }),
+    TaskHistory.deleteMany({ workspaceId }),
+    RoutineHistory.deleteMany({ workspaceId }),
+    taskIds.length > 0 ? TaskComment.deleteMany({ taskId: { $in: taskIds } }) : Promise.resolve(),
+  ]);
+
+  if (allAttachments.length > 0) {
+    deleteAttachments(allAttachments).catch(console.error);
+  }
 
   // Delete workspace
   await Workspace.findByIdAndDelete(workspaceId);
@@ -202,15 +286,13 @@ export async function deleteWorkspace(workspaceId: string) {
 }
 
 export async function requestUpgrade(workspaceId: string, plan: string) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const userId = session.user.id;
-
-  await dbConnect();
-  const WorkspaceMembership = (await import("@/models/WorkspaceMembership")).default;
-  const membership = await WorkspaceMembership.findOne({ workspaceId, userId });
-  if (!membership || membership.role !== "owner") {
-    throw new Error("Only the workspace owner can request an upgrade");
+  const parsedPlan = z.string().trim().min(1, "Plan is required").max(40).safeParse(plan);
+  if (!parsedPlan.success) {
+    throw new Error("Invalid plan requested");
+  }
+  const { user, workspace } = await verifyWorkspaceAccess(workspaceId, "owner");
+  if (workspace.isArchived) {
+    throw new Error("Archived workspace cannot request an upgrade");
   }
 
   const UpgradeRequest = (await import("@/models/UpgradeRequest")).default;
@@ -221,8 +303,8 @@ export async function requestUpgrade(workspaceId: string, plan: string) {
 
   await UpgradeRequest.create({
     workspaceId,
-    requestedBy: userId,
-    requestedPlan: plan,
+    requestedBy: user.id,
+    requestedPlan: parsedPlan.data,
   });
 
   return { success: true };

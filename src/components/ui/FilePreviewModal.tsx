@@ -29,6 +29,7 @@ import {
 import { cn } from "@/lib/utils";
 import { formatDate } from "@/lib/dateUtils";
 import { isAudioAsset, stripUrlParams } from "@/lib/media-utils";
+import { sanitizeHref } from "@/lib/security-utils";
 
 export interface PreviewableFile {
   title: string;
@@ -258,7 +259,10 @@ export function FilePreviewModal({
       document.body.removeChild(link);
       window.URL.revokeObjectURL(blobUrl);
     } catch {
-      window.open(activeFile.fallbackUrl || activeFile.url, "_blank");
+      const safeTarget = sanitizeHref(activeFile.fallbackUrl || activeFile.url);
+      if (safeTarget) {
+        window.open(safeTarget, "_blank", "noopener,noreferrer");
+      }
     } finally {
       setIsDownloading(false);
     }
@@ -269,10 +273,13 @@ export function FilePreviewModal({
     const fullUrl = activeFile.url.startsWith("http")
       ? activeFile.url
       : window.location.origin + activeFile.url;
-    navigator.clipboard.writeText(fullUrl).then(() => {
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
-    });
+    navigator.clipboard
+      .writeText(fullUrl)
+      .then(() => {
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 2000);
+      })
+      .catch(() => {});
   };
 
   // Keyboard navigation & body scroll lock
@@ -503,7 +510,7 @@ export function FilePreviewModal({
                       Retry
                     </button>
                     <a
-                      href={activeFile.fallbackUrl || activeFile.url}
+                      href={sanitizeHref(activeFile.fallbackUrl || activeFile.url) || "#"}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-sky-300 hover:underline"
@@ -579,7 +586,7 @@ export function FilePreviewModal({
                       Retry
                     </button>
                     <a
-                      href={activeFile.fallbackUrl || activeFile.url}
+                      href={sanitizeHref(activeFile.fallbackUrl || activeFile.url) || "#"}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-sky-300 hover:underline"
@@ -864,11 +871,11 @@ export function FilePreviewModal({
           )}
 
           {/* PDF PREVIEW */}
-          {fileType === "pdf" && (
+          {fileType === "pdf" && sanitizeHref(activeFile.url) && (
             <div className="w-full h-full flex flex-col p-3">
               <div className="w-full h-full rounded-xl overflow-hidden bg-white shadow-xl border border-outline-variant/40">
                 <iframe
-                  src={`${activeFile.url}#toolbar=1&navpanes=1`}
+                  src={`${sanitizeHref(activeFile.url)}#toolbar=1&navpanes=1`}
                   title={activeFile.title}
                   className="w-full h-full border-0"
                 />
@@ -932,7 +939,7 @@ export function FilePreviewModal({
                 </p>
                 <div className="flex items-center gap-3 pt-2">
                   <a
-                    href={activeFile.fallbackUrl || activeFile.url}
+                    href={sanitizeHref(activeFile.fallbackUrl || activeFile.url) || "#"}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="px-4 py-2 rounded-xl bg-surface-container-high hover:bg-surface-container-highest text-xs font-semibold text-on-surface transition-colors flex items-center gap-1.5 border border-outline-variant/50"

@@ -2,6 +2,7 @@
 
 import os from "os";
 import mongoose, { Types } from "mongoose";
+import { z } from "zod";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import Workspace from "@/models/Workspace";
@@ -25,15 +26,52 @@ import { PLAN_LIMITS } from "@/config/plans";
 import { formatDate } from "@/lib/dateUtils";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
+import { escapeHtml, escapeRegex, sanitizeEmailSubject } from "@/lib/security-utils";
+import { calculateNewBalance } from "@/lib/finance";
+
+function isAdminSuspended(user: { isSuspended?: boolean; accountStatus?: string; status?: string } | null | undefined): boolean {
+  if (!user) return true;
+  return Boolean(
+    user.isSuspended ||
+      user.accountStatus === "suspended" ||
+      user.status === "suspended"
+  );
+}
+
+const customPlanSchema = z.object({
+  slug: z.string().trim().min(1).max(80).regex(/^[a-z0-9-]+$/).optional(),
+  name: z.string().trim().min(1).max(100),
+  price: z.string().trim().min(1).max(40),
+  priceNum: z.number().finite().min(0).max(1000000),
+  period: z.string().trim().max(30),
+  description: z.string().trim().max(500),
+  target: z.enum(["individual", "team", "enterprise"]),
+  maxMembers: z.number().int().finite().min(1).max(1000000),
+  maxCustomSections: z.number().int().finite().min(1).max(1000000),
+  maxStorageMB: z.number().finite().min(1).max(100000000),
+  featureLabels: z.array(z.string().trim().max(200)).max(30),
+  isActive: z.boolean().optional(),
+});
+
+const customizerConfigSchema = z.object({
+  basePrice: z.number().finite().min(0).max(100000),
+  baseIncludedSections: z.number().int().finite().min(0).max(10000),
+  pricePerSection: z.number().finite().min(0).max(10000),
+  baseIncludedMembers: z.number().int().finite().min(0).max(10000),
+  pricePerMember: z.number().finite().min(0).max(10000),
+  baseIncludedStorageGB: z.number().finite().min(0).max(100000),
+  pricePerGBStorage: z.number().finite().min(0).max(10000),
+});
 
 export async function checkAdmin() {
   const session = await getServerSession(authOptions);
   if (!session || !session.user) return false;
   // @ts-ignore
   const userId = session.user.id;
+  if (!userId || !Types.ObjectId.isValid(userId)) return false;
   await dbConnect();
   const user = await User.findById(userId);
-  if (!user || !user.isPlatformAdmin) return false;
+  if (!user || !user.isPlatformAdmin || isAdminSuspended(user)) return false;
   return true;
 }
 
@@ -44,16 +82,19 @@ async function requireAdminSession() {
   }
   // @ts-ignore
   const userId = session.user.id;
+  if (!userId || !Types.ObjectId.isValid(userId)) {
+    throw new Error("Unauthorized: Invalid session");
+  }
   await dbConnect();
   const user = await User.findById(userId);
-  if (!user || !user.isPlatformAdmin) {
+  if (!user || !user.isPlatformAdmin || isAdminSuspended(user)) {
     throw new Error("Unauthorized: Platform Admin access required");
   }
   return { session, user };
 }
 
 // Ensure default plans exist in DB
-export async function ensureDefaultPlans() {
+async function ensureDefaultPlans() {
   await dbConnect();
   const count = await PlatformPlan.countDocuments();
   if (count === 0) {
@@ -225,7 +266,7 @@ export async function getAdminUsers(filters?: {
   const query: Record<string, unknown> = {};
 
   if (filters?.search && filters.search.trim()) {
-    const s = filters.search.trim();
+    const s = escapeRegex(filters.search.trim());
     query.$or = [
       { name: { $regex: s, $options: "i" } },
       { email: { $regex: s, $options: "i" } },
@@ -412,6 +453,10 @@ export async function updateUpgradeRequestStatus(
       : maybeOverrides;
 
   const { user: currentAdmin } = await requireAdminSession();
+  if (!Types.ObjectId.isValid(requestId)) {
+    throw new Error("Invalid request ID");
+  }
+  const validStatus = z.enum(["approved", "rejected"]).parse(status);
   await dbConnect();
 
   const request = await UpgradeRequest.findById(requestId)
@@ -419,27 +464,38 @@ export async function updateUpgradeRequestStatus(
     .populate("requestedBy", "name email");
   if (!request) throw new Error("Request not found");
 
-  request.status = status;
-  if (adminNotes !== undefined) request.adminNotes = adminNotes;
-  if (overrides?.plan) request.requestedPlan = overrides.plan;
-  if (overrides?.priceNum !== undefined) request.priceNum = overrides.priceNum;
+  request.status = validStatus;
+  if (adminNotes !== undefined) request.adminNotes = String(adminNotes).slice(0, 2000);
+  if (overrides?.plan) request.requestedPlan = String(overrides.plan).trim().slice(0, 100);
+  if (overrides?.priceNum !== undefined) {
+    const pNum = Number(overrides.priceNum);
+    if (!Number.isFinite(pNum) || pNum < 0) {
+      throw new Error("Invalid price override");
+    }
+    request.priceNum = pNum;
+  }
   await request.save();
 
-  if (status === "approved") {
-    const days = overrides?.durationDays || 30;
+  if (validStatus === "approved") {
+    const rawDays = overrides?.durationDays ?? 30;
+    const days = Number.isFinite(Number(rawDays))
+      ? Math.min(Math.max(Math.round(Number(rawDays)), 1), 3650)
+      : 30;
     const periodEnd = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
     const assignedPlan = overrides?.plan || request.requestedPlan;
 
     // Determine price amount
-    let amountNum = overrides?.priceNum ?? request.priceNum ?? 0;
+    let amountNum = Number(overrides?.priceNum ?? request.priceNum ?? 0);
+    if (!Number.isFinite(amountNum) || amountNum < 0) amountNum = 0;
     if (!amountNum) {
       const pLow = assignedPlan.toLowerCase();
       if (pLow.includes("pro") || pLow.includes("professional")) amountNum = 3.69;
       else if (pLow.includes("enterprise")) amountNum = 49.00;
       else if (assignedPlan.includes("$")) {
-        const match = assignedPlan.match(/\$([0-9.]+)/);
+        const match = assignedPlan.match(/\$([0-9]+(?:\.[0-9]+)?)/);
         if (match) amountNum = parseFloat(match[1]);
       }
+      if (!Number.isFinite(amountNum) || amountNum < 0) amountNum = 0;
     }
 
     const wsId = request.workspaceId?._id || request.workspaceId;
@@ -464,21 +520,28 @@ export async function updateUpgradeRequestStatus(
       });
     }
 
-    // Auto-create Income Transaction in platform accounts
+    // Auto-create Income Transaction in platform admin's revenue ledger account
     if (amountNum > 0) {
       try {
-        let account = await Account.findOne({ userId: currentAdmin._id });
+        let account = await Account.findOne({
+          userId: currentAdmin._id,
+          name: "Platform Subscription Revenue",
+        });
         if (!account) {
-          account =
-            (await Account.findOne()) ||
-            (await Account.create({
-              userId: currentAdmin._id,
-              name: "Platform Subscription Revenue",
-              type: "revenue",
-              currency: "USD",
-              balance: Types.Decimal128.fromString("0"),
-            }));
+          account = await Account.create({
+            userId: currentAdmin._id,
+            name: "Platform Subscription Revenue",
+            type: "checking",
+            currency: "USD",
+            balance: Types.Decimal128.fromString("0"),
+          });
         }
+
+        const currBal = parseFloat(account.balance?.toString() || "0") || 0;
+        const nextBal = calculateNewBalance(currBal, amountNum, "income");
+        await Account.findByIdAndUpdate(account._id, {
+          $set: { balance: Types.Decimal128.fromString(nextBal.toFixed(2)) },
+        });
 
         await Transaction.create({
           userId: currentAdmin._id,
@@ -533,6 +596,9 @@ export async function togglePlatformAdmin(
   makeAdmin: boolean
 ) {
   const { user: currentAdmin } = await requireAdminSession();
+  if (!Types.ObjectId.isValid(targetUserId)) {
+    throw new Error("Invalid user ID");
+  }
   await dbConnect();
 
   if (currentAdmin._id.toString() === targetUserId && !makeAdmin) {
@@ -566,6 +632,12 @@ export async function updateUserPlan(
   durationDays: number = 30
 ) {
   const { user: currentAdmin } = await requireAdminSession();
+  if (!Types.ObjectId.isValid(targetUserId)) {
+    throw new Error("Invalid user ID");
+  }
+  const safeDays = Number.isFinite(Number(durationDays))
+    ? Math.min(Math.max(Math.round(Number(durationDays)), 1), 3650)
+    : 30;
   await dbConnect();
 
   const target = await User.findById(targetUserId);
@@ -574,7 +646,7 @@ export async function updateUserPlan(
   const expiryDate =
     plan === "free"
       ? undefined
-      : new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
+      : new Date(Date.now() + safeDays * 24 * 60 * 60 * 1000);
 
   target.subscription = {
     plan,
@@ -616,6 +688,9 @@ export async function updateUserPlan(
 
 export async function deleteUserAccount(targetUserId: string) {
   const { user: currentAdmin } = await requireAdminSession();
+  if (!Types.ObjectId.isValid(targetUserId)) {
+    throw new Error("Invalid user ID");
+  }
   await dbConnect();
 
   if (currentAdmin._id.toString() === targetUserId) {
@@ -658,6 +733,9 @@ export async function suspendUserAccount(
   reason?: string
 ) {
   const { user: currentAdmin } = await requireAdminSession();
+  if (!Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
   await dbConnect();
 
   if (currentAdmin._id.toString() === userId && isSuspended) {
@@ -693,6 +771,9 @@ export async function suspendUserAccount(
 // Toggle Support Team Role for User
 export async function toggleSupportTeamRole(userId: string, isSupportTeam: boolean) {
   const { user: currentAdmin } = await requireAdminSession();
+  if (!Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
   await dbConnect();
 
   const target = await User.findById(userId);
@@ -740,14 +821,31 @@ export async function sendTargetedAdminMessage(params: {
   } = params;
 
   let query: Record<string, unknown> = {};
-  if (targetType === "single" && targetIds.length > 0) {
-    query._id = targetIds[0];
-  } else if (targetType === "selected" && targetIds.length > 0) {
-    query._id = { $in: targetIds };
-  } else if (targetType === "plan" && planFilter) {
-    query["subscription.plan"] = planFilter.toLowerCase();
+  if (targetType === "single") {
+    const validIds = targetIds.filter((id) => Types.ObjectId.isValid(id));
+    if (validIds.length === 0) {
+      throw new Error("A valid target user ID is required for single targeting");
+    }
+    query._id = validIds[0];
+  } else if (targetType === "selected") {
+    const validIds = targetIds.filter((id) => Types.ObjectId.isValid(id));
+    if (validIds.length === 0) {
+      throw new Error("At least one valid user ID is required for selected targeting");
+    }
+    query._id = { $in: validIds };
+  } else if (targetType === "plan") {
+    if (!planFilter || !planFilter.trim()) {
+      throw new Error("Plan filter is required for plan targeting");
+    }
+    query["subscription.plan"] = planFilter.trim().toLowerCase();
   } else if (targetType === "all") {
     query = {};
+  } else {
+    throw new Error("Invalid targetType");
+  }
+
+  if (!subject || !subject.trim() || !message || !message.trim()) {
+    throw new Error("Subject and message are required");
   }
 
   const recipients = await User.find(query).select("_id email name").lean();
@@ -810,14 +908,17 @@ export async function sendTargetedAdminMessage(params: {
 
     if (sendEmailToUsers && u.email) {
       try {
+        const safeSubj = escapeHtml(subject);
+        const safeUser = escapeHtml(u.name || "User");
+        const safeMsg = escapeHtml(message);
         await sendEmail({
           to: u.email,
-          subject: subject,
+          subject: sanitizeEmailSubject(subject),
           htmlContent: `<div style="font-family: sans-serif; padding: 20px; color: #1e293b;">
-            <h2>${subject}</h2>
-            <p>Hello ${u.name || "User"},</p>
+            <h2>${safeSubj}</h2>
+            <p>Hello ${safeUser},</p>
             <div style="background: #f8fafc; border-left: 4px solid #0284c7; padding: 16px; margin: 16px 0; border-radius: 4px;">
-              <p style="white-space: pre-wrap; margin: 0;">${message}</p>
+              <p style="white-space: pre-wrap; margin: 0;">${safeMsg}</p>
             </div>
             <p style="font-size: 12px; color: #64748b;">Notice from Manageo Platform Administration</p>
           </div>`,
@@ -900,6 +1001,17 @@ export async function recordManualRenewalPayment(params: {
   await dbConnect();
 
   const { userId, plan, amount, durationDays = 30 } = params;
+  if (!Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
+  const amountNum = Number(amount);
+  if (!Number.isFinite(amountNum) || amountNum < 0) {
+    throw new Error("Invalid payment amount");
+  }
+  const safeDays = Number.isFinite(Number(durationDays))
+    ? Math.min(Math.max(Math.round(Number(durationDays)), 1), 3650)
+    : 30;
+
   const user = await User.findById(userId);
   if (!user) throw new Error("User not found");
 
@@ -910,7 +1022,7 @@ export async function recordManualRenewalPayment(params: {
         ? new Date(user.subscription.currentPeriodEnd).getTime()
         : Date.now()
     ) +
-      durationDays * 24 * 60 * 60 * 1000
+      safeDays * 24 * 60 * 60 * 1000
   );
 
   user.subscription = {
@@ -920,23 +1032,30 @@ export async function recordManualRenewalPayment(params: {
   };
   await user.save();
 
-  // Create Income transaction
-  let account = await Account.findOne({ userId: currentAdmin._id });
+  // Create Income transaction on platform admin's revenue ledger account
+  let account = await Account.findOne({
+    userId: currentAdmin._id,
+    name: "Platform Subscription Revenue",
+  });
   if (!account) {
-    account =
-      (await Account.findOne()) ||
-      (await Account.create({
-        userId: currentAdmin._id,
-        name: "Platform Subscription Revenue",
-        type: "revenue",
-        currency: "USD",
-        balance: Types.Decimal128.fromString("0"),
-      }));
+    account = await Account.create({
+      userId: currentAdmin._id,
+      name: "Platform Subscription Revenue",
+      type: "checking",
+      currency: "USD",
+      balance: Types.Decimal128.fromString("0"),
+    });
   }
+
+  const currBal = parseFloat(account.balance?.toString() || "0") || 0;
+  const nextBal = calculateNewBalance(currBal, amountNum, "income");
+  await Account.findByIdAndUpdate(account._id, {
+    $set: { balance: Types.Decimal128.fromString(nextBal.toFixed(2)) },
+  });
 
   await Transaction.create({
     userId: currentAdmin._id,
-    amount: Types.Decimal128.fromString(Number(amount).toFixed(2)),
+    amount: Types.Decimal128.fromString(amountNum.toFixed(2)),
     currency: "USD",
     date: new Date(),
     accountId: account._id,
@@ -951,7 +1070,7 @@ export async function recordManualRenewalPayment(params: {
       userId: user._id,
       type: "SYSTEM_ALERT",
       title: "Subscription Payment Recorded",
-      message: `Your payment of $${Number(amount).toFixed(2)} has been recorded. Your ${user.subscription.plan.toUpperCase()} access is renewed until ${formatDate(newPeriodEnd)}.`,
+      message: `Your payment of $${amountNum.toFixed(2)} has been recorded. Your ${user.subscription.plan.toUpperCase()} access is renewed until ${formatDate(newPeriodEnd)}.`,
       link: "/dashboard/profile",
       isRead: false,
     });
@@ -975,8 +1094,8 @@ export async function sendDirectUserMessage({
   sendNotificationToUser?: boolean;
 }) {
   const { user: currentAdmin } = await requireAdminSession();
-  if (!userId || !subject || !message) {
-    throw new Error("User ID, subject, and message are required");
+  if (!userId || !Types.ObjectId.isValid(userId) || !subject?.trim() || !message?.trim()) {
+    throw new Error("Valid user ID, subject, and message are required");
   }
 
   await dbConnect();
@@ -1038,15 +1157,17 @@ export async function sendDirectUserMessage({
   }
 
   // 2. Direct Email via Resend
-  if (sendEmailToUser) {
+  if (sendEmailToUser && targetUser.email) {
+    const safeSubj = escapeHtml(subject);
+    const safeMsg = escapeHtml(message);
     const htmlContent = `
       <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 500px; margin: 0 auto; background: #030712; color: #e2e8f0; padding: 32px 24px; border-radius: 16px; border: 1px solid #1e293b;">
         <div style="margin-bottom: 20px;">
           <span style="color: #7dd3fc; font-size: 18px; font-weight: 800; letter-spacing: 2px;">MANAGEO SUPPORT</span>
         </div>
-        <h2 style="color: #ffffff; font-size: 20px; font-weight: 700; margin-bottom: 12px;">${subject}</h2>
+        <h2 style="color: #ffffff; font-size: 20px; font-weight: 700; margin-bottom: 12px;">${safeSubj}</h2>
         <div style="background: #0c1322; border: 1px solid #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 20px;">
-          <p style="color: #cbd5e1; font-size: 14px; line-height: 1.6; margin: 0; white-space: pre-wrap;">${message}</p>
+          <p style="color: #cbd5e1; font-size: 14px; line-height: 1.6; margin: 0; white-space: pre-wrap;">${safeMsg}</p>
         </div>
         <p style="color: #64748b; font-size: 12px; margin: 0;">This message was dispatched directly by Platform Administration.</p>
       </div>
@@ -1054,7 +1175,7 @@ export async function sendDirectUserMessage({
 
     emailSent = await sendEmail({
       to: targetUser.email,
-      subject: `Manageo: ${subject}`,
+      subject: sanitizeEmailSubject(`Manageo: ${subject}`),
       htmlContent,
     }).catch((err) => {
       console.error("Failed to deliver direct email to user:", err);
@@ -1095,24 +1216,46 @@ export async function getAdminTransactions(filters?: {
   const query: Record<string, unknown> = {};
 
   if (filters?.type && filters.type !== "all") {
-    query.type = filters.type;
+    const t = filters.type.toLowerCase();
+    if (t === "income") query.type = { $in: ["income", "Income"] };
+    else if (t === "expense") query.type = { $in: ["expense", "Expense"] };
+    else query.type = filters.type;
   }
 
-  const transactions = await Transaction.find(query)
+  if (filters?.search && filters.search.trim()) {
+    const s = escapeRegex(filters.search.trim());
+    query.$or = [
+      { description: { $regex: s, $options: "i" } },
+      { tags: { $regex: s, $options: "i" } },
+      { category: { $regex: s, $options: "i" } },
+    ];
+  }
+
+  const page = Math.max(1, Number.isFinite(Number(filters?.page)) ? Math.round(Number(filters?.page)) : 1);
+  const limit = Math.min(200, Math.max(1, Number.isFinite(Number(filters?.limit)) ? Math.round(Number(filters?.limit)) : 100));
+  const skip = (page - 1) * limit;
+
+  const rawTransactions = await Transaction.find(query)
     .populate("userId", "name email")
     .sort({ date: -1, createdAt: -1 })
-    .limit(filters?.limit || 100)
+    .skip(skip)
+    .limit(limit)
     .lean()
     .catch(() => []);
 
+  const transactions = rawTransactions.map((tx: Record<string, unknown>) => ({
+    ...tx,
+    amount: tx.amount != null ? parseFloat(tx.amount.toString()) || 0 : 0,
+  }));
+
   // Summary Volume Metrics
   const incomeAgg = await Transaction.aggregate([
-    { $match: { type: "Income" } },
+    { $match: { type: { $in: ["income", "Income"] } } },
     { $group: { _id: null, total: { $sum: { $toDouble: "$amount" } } } },
   ]).catch(() => []);
 
   const expenseAgg = await Transaction.aggregate([
-    { $match: { type: "Expense" } },
+    { $match: { type: { $in: ["expense", "Expense"] } } },
     { $group: { _id: null, total: { $sum: { $toDouble: "$amount" } } } },
   ]).catch(() => []);
 
@@ -1123,8 +1266,8 @@ export async function getAdminTransactions(filters?: {
     .lean()
     .catch(() => []);
 
-  const totalIncome = incomeAgg[0]?.total || 0;
-  const totalExpense = expenseAgg[0]?.total || 0;
+  const totalIncome = Number(incomeAgg[0]?.total) || 0;
+  const totalExpense = Number(expenseAgg[0]?.total) || 0;
 
   return JSON.parse(
     JSON.stringify({
@@ -1160,14 +1303,18 @@ export async function updateContactMessageStatus(
   replyNotes?: string
 ) {
   await requireAdminSession();
+  if (!Types.ObjectId.isValid(messageId)) {
+    throw new Error("Invalid message ID");
+  }
+  const validStatus = z.enum(["read", "unread", "replied"]).parse(status);
   await dbConnect();
 
   const msg = await ContactMessage.findById(messageId);
   if (!msg) throw new Error("Message not found");
 
-  msg.status = status;
-  if (replyNotes !== undefined) msg.adminReplyNotes = replyNotes;
-  if (status === "replied") msg.repliedAt = new Date();
+  msg.status = validStatus;
+  if (replyNotes !== undefined) msg.adminReplyNotes = String(replyNotes).slice(0, 5000);
+  if (validStatus === "replied") msg.repliedAt = new Date();
   await msg.save();
 
   return { success: true };
@@ -1178,26 +1325,33 @@ export async function replyToContactMessage(
   replyText: string
 ) {
   await requireAdminSession();
+  if (!Types.ObjectId.isValid(messageId) || !replyText?.trim()) {
+    throw new Error("Invalid message ID or empty reply");
+  }
   await dbConnect();
 
   const msg = await ContactMessage.findById(messageId);
   if (!msg) throw new Error("Message not found");
 
+  const safeName = escapeHtml(msg.name || "there");
+  const safeReply = escapeHtml(replyText.trim());
+  const safeOriginal = escapeHtml(msg.message || "");
+
   const emailSent = await sendEmail({
     to: msg.email,
-    subject: `Re: ${msg.subject || "Your message to Manageo"}`,
+    subject: sanitizeEmailSubject(`Re: ${msg.subject || "Your message to Manageo"}`),
     htmlContent: `
       <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 520px; margin: 0 auto; background: #030712; color: #e2e8f0; padding: 32px 24px; border-radius: 16px; border: 1px solid #1e293b;">
         <div style="margin-bottom: 20px;">
           <span style="color: #7dd3fc; font-size: 18px; font-weight: 800; letter-spacing: 2px;">MANAGEO SUPPORT</span>
         </div>
-        <p style="color: #94a3b8; font-size: 14px; margin: 0 0 16px 0;">Hi <strong>${msg.name}</strong>,</p>
+        <p style="color: #94a3b8; font-size: 14px; margin: 0 0 16px 0;">Hi <strong>${safeName}</strong>,</p>
         <div style="background: #0c1322; border: 1px solid #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 20px;">
-          <p style="color: #ffffff; font-size: 14px; line-height: 1.6; margin: 0; white-space: pre-wrap;">${replyText}</p>
+          <p style="color: #ffffff; font-size: 14px; line-height: 1.6; margin: 0; white-space: pre-wrap;">${safeReply}</p>
         </div>
         <div style="border-top: 1px solid #1e293b; padding-top: 16px; margin-top: 20px;">
           <p style="color: #64748b; font-size: 12px; margin: 0 0 6px 0;"><strong>Original Inquiry:</strong></p>
-          <p style="color: #64748b; font-size: 12px; margin: 0; font-style: italic;">"${msg.message}"</p>
+          <p style="color: #64748b; font-size: 12px; margin: 0; font-style: italic;">"${safeOriginal}"</p>
         </div>
       </div>
     `,
@@ -1205,7 +1359,7 @@ export async function replyToContactMessage(
 
   msg.status = "replied";
   msg.repliedAt = new Date();
-  msg.adminReplyNotes = replyText;
+  msg.adminReplyNotes = replyText.trim();
   await msg.save();
 
   return { success: true, emailSent };
@@ -1250,36 +1404,41 @@ export async function createOrUpdateCustomPlan(planData: {
   isActive?: boolean;
 }) {
   const { user: currentAdmin } = await requireAdminSession();
+  const parsed = customPlanSchema.parse(planData);
   await dbConnect();
 
   const slug =
-    planData.slug ||
-    planData.name
+    parsed.slug ||
+    parsed.name
       .toLowerCase()
       .trim()
-      .replace(/[^a-z0-9]+/g, "-");
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  if (!slug) {
+    throw new Error("Invalid plan slug");
+  }
 
   const existing = await PlatformPlan.findOne({ slug });
 
   if (existing) {
-    existing.name = planData.name;
-    existing.price = planData.price;
-    existing.priceNum = planData.priceNum;
-    existing.period = planData.period;
-    existing.description = planData.description;
-    existing.target = planData.target;
-    existing.maxMembers = planData.maxMembers;
-    existing.maxCustomSections = planData.maxCustomSections;
-    existing.maxStorageMB = planData.maxStorageMB;
-    existing.featureLabels = planData.featureLabels;
-    if (planData.isActive !== undefined) existing.isActive = planData.isActive;
+    existing.name = parsed.name;
+    existing.price = parsed.price;
+    existing.priceNum = parsed.priceNum;
+    existing.period = parsed.period;
+    existing.description = parsed.description;
+    existing.target = parsed.target;
+    existing.maxMembers = parsed.maxMembers;
+    existing.maxCustomSections = parsed.maxCustomSections;
+    existing.maxStorageMB = parsed.maxStorageMB;
+    existing.featureLabels = parsed.featureLabels;
+    if (parsed.isActive !== undefined) existing.isActive = parsed.isActive;
     await existing.save();
   } else {
     await PlatformPlan.create({
+      ...parsed,
       slug,
-      ...planData,
       isCustom: true,
-      isActive: true,
+      isActive: parsed.isActive ?? true,
       sortOrder: (await PlatformPlan.countDocuments()) + 1,
     });
   }
@@ -1289,7 +1448,7 @@ export async function createOrUpdateCustomPlan(planData: {
       userId: currentAdmin._id,
       action: existing ? "UPDATE" : "CREATE",
       entityType: "PlatformPlan",
-      details: { slug, name: planData.name },
+      details: { slug, name: parsed.name },
     });
   } catch {
     // Non-blocking
@@ -1339,22 +1498,23 @@ export async function updateCustomizerConfig(rates: {
   pricePerGBStorage: number;
 }) {
   const { user: currentAdmin } = await requireAdminSession();
+  const parsed = customizerConfigSchema.parse({
+    basePrice: Number(rates.basePrice),
+    baseIncludedSections: Number(rates.baseIncludedSections),
+    pricePerSection: Number(rates.pricePerSection),
+    baseIncludedMembers: Number(rates.baseIncludedMembers),
+    pricePerMember: Number(rates.pricePerMember),
+    baseIncludedStorageGB: Number(rates.baseIncludedStorageGB),
+    pricePerGBStorage: Number(rates.pricePerGBStorage),
+  });
   await dbConnect();
 
   const config = await CustomizerConfig.findOneAndUpdate(
     { key: "default" },
     {
-      $set: {
-        basePrice: Number(rates.basePrice) ?? 4.99,
-        baseIncludedSections: Number(rates.baseIncludedSections) ?? 3,
-        pricePerSection: Number(rates.pricePerSection) ?? 0.40,
-        baseIncludedMembers: Number(rates.baseIncludedMembers) ?? 1,
-        pricePerMember: Number(rates.pricePerMember) ?? 1.50,
-        baseIncludedStorageGB: Number(rates.baseIncludedStorageGB) ?? 1,
-        pricePerGBStorage: Number(rates.pricePerGBStorage) ?? 0.25,
-      },
+      $set: parsed,
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   ).lean();
 
   try {
@@ -1589,9 +1749,16 @@ export async function getAdminStats() {
 // 12. Detailed Admin User View (Profile, Workspaces, Upgrades, Audit, Transactions)
 export async function getAdminUserDetails(userId: string) {
   await requireAdminSession();
+  if (!Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
   await dbConnect();
 
-  const user = await User.findById(userId).lean();
+  const user = await User.findById(userId)
+    .select(
+      "-passwordHash -vaultPasswordHash -vaultOtp -vaultOtpExpiry -resetPasswordToken -resetPasswordExpires -emailVerificationOtp -biometricChallenge -biometricCredentials -preferences.vaultSettings.vaultPasswordHash -preferences.vaultSettings.vaultOtp -preferences.sectionSecurity.passwordHash -preferences.sectionSecurity.resetOtp -preferences.appLockSettings.appLockPinHash -preferences.biometricSettings.credentials -preferences.biometricSettings.challenge -preferences.aiSettings.encryptedCustomApiKey -preferences.aiSettings.encryptedGeminiApiKey -preferences.aiSettings.encryptedOpenaiApiKey -preferences.aiSettings.encryptedGroqApiKey"
+    )
+    .lean();
   if (!user) throw new Error("User not found");
 
   // Get memberships
@@ -1653,6 +1820,9 @@ export async function getAdminUserDetails(userId: string) {
 // 13. Detailed Admin Workspace View (Roster, Permissions, Resources, Upgrade History)
 export async function getAdminWorkspaceDetails(workspaceId: string) {
   await requireAdminSession();
+  if (!Types.ObjectId.isValid(workspaceId)) {
+    throw new Error("Invalid workspace ID");
+  }
   await dbConnect();
 
   const workspace = await Workspace.findById(workspaceId)
@@ -1668,6 +1838,7 @@ export async function getAdminWorkspaceDetails(workspaceId: string) {
 
   // Get invitations
   const invitations = await WorkspaceInvitation.find({ workspaceId })
+    .select("-tokenHash")
     .populate("invitedBy", "name email")
     .sort({ createdAt: -1 })
     .lean()
@@ -1704,6 +1875,12 @@ export async function updateWorkspaceSubscriptionPlan(
   validUntilDays: number = 30
 ) {
   const { user: currentAdmin } = await requireAdminSession();
+  if (!Types.ObjectId.isValid(workspaceId)) {
+    throw new Error("Invalid workspace ID");
+  }
+  const safeDays = Number.isFinite(Number(validUntilDays))
+    ? Math.min(Math.max(Math.round(Number(validUntilDays)), 1), 3650)
+    : 30;
   await dbConnect();
 
   const workspace = await Workspace.findById(workspaceId);
@@ -1712,7 +1889,7 @@ export async function updateWorkspaceSubscriptionPlan(
   const expiryDate =
     plan === "free"
       ? undefined
-      : new Date(Date.now() + validUntilDays * 24 * 60 * 60 * 1000);
+      : new Date(Date.now() + safeDays * 24 * 60 * 60 * 1000);
 
   workspace.subscription = {
     plan,

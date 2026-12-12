@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition, useMemo, useRef, useId } from "react";
+import { useState, useTransition, useMemo, useRef, useId, useEffect } from "react";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -288,9 +288,25 @@ export default function MoneyClient({
   const [transactions, setTransactions] = useState(initialTransactions);
   const [accounts, setAccounts] = useState(initialAccounts);
   const [investments, setInvestments] = useState<AnalyticsInvestment[]>(initialInvestments);
-  const [investmentTxs] = useState<AnalyticsInvestmentTx[]>(initialInvestmentTxs);
+  const [investmentTxs, setInvestmentTxs] = useState<AnalyticsInvestmentTx[]>(initialInvestmentTxs);
   const [previewFile, setPreviewFile] = useState<PreviewableFile | null>(null);
   const [pending, startTransition] = useTransition();
+
+  useEffect(() => {
+    setTransactions(initialTransactions);
+  }, [initialTransactions]);
+
+  useEffect(() => {
+    setAccounts(initialAccounts);
+  }, [initialAccounts]);
+
+  useEffect(() => {
+    setInvestments(initialInvestments);
+  }, [initialInvestments]);
+
+  useEffect(() => {
+    setInvestmentTxs(initialInvestmentTxs);
+  }, [initialInvestmentTxs]);
 
   // Add Holding form state
   const [showAddHolding, setShowAddHolding] = useState(false);

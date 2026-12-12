@@ -32,11 +32,21 @@ export interface IChatCallMetadata {
   participantCount?: number;
 }
 
+export interface IChatMessageEncryption {
+  alg: "ECDH-P256-AES256GCM";
+  iv: string;
+  senderPublicKey: string;
+  keyVersion?: number;
+}
+
 export interface IChatMessage extends Document {
   conversationId: Types.ObjectId;
   senderId: Types.ObjectId;
   type: "text" | "attachment" | "call" | "system";
   content: string;
+  encryptedContent?: string;
+  encryption?: IChatMessageEncryption;
+  expiresAt?: Date | null;
   attachments: IChatAttachment[];
   replyTo?: IChatReplyPreview;
   reactions: IChatReaction[];
@@ -120,6 +130,18 @@ const ChatMessageSchema = new Schema<IChatMessage>(
       default: "text",
     },
     content: { type: String, default: "", maxlength: 5000 },
+    encryptedContent: { type: String, default: undefined, maxlength: 16000 },
+    encryption: {
+      type: {
+        alg: { type: String, enum: ["ECDH-P256-AES256GCM"] },
+        iv: { type: String },
+        senderPublicKey: { type: String },
+        keyVersion: { type: Number, default: 1 },
+      },
+      default: undefined,
+      _id: false,
+    },
+    expiresAt: { type: Date, default: null },
     attachments: { type: [ChatAttachmentSchema], default: [] },
     replyTo: { type: ChatReplyPreviewSchema, default: undefined },
     reactions: { type: [ChatReactionSchema], default: [] },
@@ -146,6 +168,7 @@ const ChatMessageSchema = new Schema<IChatMessage>(
 ChatMessageSchema.index({ conversationId: 1, createdAt: -1 });
 ChatMessageSchema.index({ conversationId: 1, pinnedAt: -1 });
 ChatMessageSchema.index({ "callMetadata.callId": 1 }, { sparse: true });
+ChatMessageSchema.index({ expiresAt: 1 }, { sparse: true });
 
 export default mongoose.models.ChatMessage ||
   mongoose.model<IChatMessage>("ChatMessage", ChatMessageSchema);

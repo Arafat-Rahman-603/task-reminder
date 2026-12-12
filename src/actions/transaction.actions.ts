@@ -1,18 +1,31 @@
 "use server";
 
 import dbConnect from "@/lib/db";
+import mongoose from "mongoose";
 import Transaction from "@/models/Transaction";
 import Account from "@/models/Account";
+import Category from "@/models/Category";
+import { executeInTransaction } from "@/lib/db-transaction";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
 import { calculateNewBalance, toCents, toDecimal } from "@/lib/finance";
 import { z } from "zod";
-import { deleteAttachments, deleteImage } from "./cloudinary.actions";
-import { checkAccountLowBalance } from "./financialReminder.actions";
+import { deleteAttachments, deleteImage, verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import { checkAccountLowBalance } from "@/lib/finance-alerts";
+import { isValidPublicId } from "@/lib/security-utils";
+
+const attachmentItemSchema = z.object({
+  url: z.string(),
+  publicId: z.string(),
+  resourceType: z.string().optional(),
+  originalFilename: z.string().optional(),
+});
+
+const updateAttachmentsSchema = z.array(attachmentItemSchema).max(20);
 
 const createTransactionSchema = z.object({
-  amount: z.number().positive("Amount must be positive"),
+  amount: z.number().finite("Amount must be finite").positive("Amount must be positive").max(1_000_000_000_000),
   currency: z.string().optional(),
   date: z.string().min(1, "Date is required"),
   accountId: z.string().min(1, "Account is required"),
@@ -63,72 +76,127 @@ export async function createTransaction(data: {
     }
 
     const validated = createTransactionSchema.parse(data);
+    const parsedDate = new Date(validated.date);
+    if (isNaN(parsedDate.getTime())) {
+      throw new Error("Invalid transaction date");
+    }
+
     await dbConnect();
     const userId = session.user.id;
 
-    // Validate source account belongs to user
-    const account = await Account.findOne({ _id: validated.accountId, userId });
-    if (!account) {
+    if (validated.receiptPublicId) {
+      if (!isValidPublicId(validated.receiptPublicId) || !(await verifyPublicIdOwnership(userId, validated.receiptPublicId))) {
+        throw new Error("Forbidden: invalid or unowned receiptPublicId");
+      }
+    }
+    if (validated.attachments?.length) {
+      for (const att of validated.attachments) {
+        if (!isValidPublicId(att.publicId) || !(await verifyPublicIdOwnership(userId, att.publicId))) {
+          throw new Error("Forbidden: invalid or unowned attachment publicId");
+        }
+      }
+    }
+
+    // Validate source account & optional category belong to user
+    if (!mongoose.Types.ObjectId.isValid(validated.accountId)) {
+      throw new Error("Invalid account ID");
+    }
+    if (validated.categoryId) {
+      if (!mongoose.Types.ObjectId.isValid(validated.categoryId)) {
+        throw new Error("Invalid category ID");
+      }
+      const cat = await Category.findOne({ _id: validated.categoryId, userId }).select("_id").lean();
+      if (!cat) {
+        throw new Error("Category not found or access denied");
+      }
+    }
+    const accountCheck = await Account.findOne({ _id: validated.accountId, userId }).select("_id type").lean();
+    if (!accountCheck) {
       throw new Error("Account not found or access denied");
     }
 
-    const currentBalance = parseFloat(account.balance.toString());
-
     if (validated.type === "transfer") {
-      // Transfer: requires toAccountId
-      if (!validated.toAccountId) {
-        throw new Error("toAccountId is required for transfer");
+      if (!validated.toAccountId || !mongoose.Types.ObjectId.isValid(validated.toAccountId)) {
+        throw new Error("Valid toAccountId is required for transfer");
       }
       if (validated.toAccountId === validated.accountId) {
         throw new Error("Source and destination accounts must be different");
       }
-      const toAccount = await Account.findOne({ _id: validated.toAccountId, userId });
-      if (!toAccount) {
+      const toAccountCheck = await Account.findOne({ _id: validated.toAccountId, userId }).select("_id").lean();
+      if (!toAccountCheck) {
         throw new Error("Destination account not found or access denied");
       }
 
-      const toBalance = parseFloat(toAccount.balance.toString());
+      const { txOut, senderBalance } = await executeInTransaction(
+        async (dbSession) => {
+          const sOpts = dbSession ? { session: dbSession } : undefined;
+          const accQ = Account.findOne({ _id: validated.accountId, userId });
+          const toAccQ = Account.findOne({ _id: validated.toAccountId, userId });
+          if (dbSession) {
+            accQ.session(dbSession);
+            toAccQ.session(dbSession);
+          }
+          const [account, toAccount] = await Promise.all([accQ, toAccQ]);
+          if (!account || !toAccount) {
+            throw new Error("Source or destination account not found");
+          }
+          const currentBalance = parseFloat(account.balance.toString());
+          const toBalance = parseFloat(toAccount.balance.toString());
+          const nextFromBal = calculateNewBalance(currentBalance, validated.amount, "expense");
+          const nextToBal = calculateNewBalance(toBalance, validated.amount, "income");
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          account.balance = nextFromBal.toString() as any;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          toAccount.balance = nextToBal.toString() as any;
 
-      // Deduct from source
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      account.balance = calculateNewBalance(currentBalance, validated.amount, "expense").toString() as any;
-      // Add to destination
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      toAccount.balance = calculateNewBalance(toBalance, validated.amount, "income").toString() as any;
-
-      // Create two linked transaction records
-      const [txOut] = await Promise.all([
-        Transaction.create({
-          userId,
-          amount: validated.amount.toString(),
-          currency: validated.currency || account.currency,
-          date: new Date(validated.date),
-          accountId: validated.accountId,
-          toAccountId: validated.toAccountId,
-          categoryId: validated.categoryId,
-          description: validated.description,
-          type: "transfer",
-          tags: validated.tags || [],
-        }),
-      ]);
-      const txIn = await Transaction.create({
-        userId,
-        amount: validated.amount.toString(),
-        currency: validated.currency || toAccount.currency,
-        date: new Date(validated.date),
-        accountId: validated.toAccountId,
-        toAccountId: validated.accountId,
-        description: `Transfer from: ${validated.description}`,
-        type: "transfer",
-        transferId: txOut._id,
-        tags: validated.tags || [],
-      });
-      // Link them
-      txOut.transferId = txIn._id;
-      await Promise.all([account.save(), toAccount.save(), txOut.save()]);
+          const [createdOut] = await Transaction.create(
+            [
+              {
+                userId,
+                amount: validated.amount.toString(),
+                currency: validated.currency || account.currency,
+                date: parsedDate,
+                accountId: validated.accountId,
+                toAccountId: validated.toAccountId,
+                categoryId: validated.categoryId,
+                description: validated.description,
+                type: "transfer",
+                transferDirection: "out",
+                tags: validated.tags || [],
+                receiptUrl: validated.receiptUrl,
+                receiptPublicId: validated.receiptPublicId,
+                attachments: validated.attachments,
+              },
+            ],
+            sOpts
+          );
+          const [createdIn] = await Transaction.create(
+            [
+              {
+                userId,
+                amount: validated.amount.toString(),
+                currency: validated.currency || toAccount.currency,
+                date: parsedDate,
+                accountId: validated.toAccountId,
+                toAccountId: validated.accountId,
+                description: `Transfer from: ${validated.description}`,
+                type: "transfer",
+                transferDirection: "in",
+                transferId: createdOut._id,
+                tags: validated.tags || [],
+              },
+            ],
+            sOpts
+          );
+          createdOut.transferId = createdIn._id;
+          await Promise.all([account.save(sOpts), toAccount.save(sOpts), createdOut.save(sOpts)]);
+          return { txOut: createdOut, senderBalance: nextFromBal };
+        },
+        { requireTransactions: false }
+      );
 
       // Low balance check on sender account
-      await checkAccountLowBalance(userId, account._id.toString(), parseFloat(account.balance.toString()));
+      await checkAccountLowBalance(userId, validated.accountId, senderBalance);
 
       revalidatePath("/dashboard/money");
       revalidatePath(`/dashboard/money/accounts/${validated.accountId}`);
@@ -140,7 +208,7 @@ export async function createTransaction(data: {
     // Normalize investmentAction for investment accounts so balance math aligns
     let resolvedType: "income" | "expense" = validated.type as "income" | "expense";
     let resolvedInvestmentAction = validated.investmentAction;
-    if (account.type === "investment") {
+    if (accountCheck.type === "investment") {
       if (resolvedInvestmentAction === "deposit" || resolvedInvestmentAction === "return") {
         resolvedType = "income";
       } else if (resolvedInvestmentAction === "withdraw" || resolvedInvestmentAction === "loss") {
@@ -150,31 +218,48 @@ export async function createTransaction(data: {
       }
     }
 
-    // Income or Expense
-    const newBalance = calculateNewBalance(currentBalance, validated.amount, resolvedType);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    account.balance = newBalance.toString() as any;
+    const { transaction, newBalance } = await executeInTransaction(
+      async (dbSession) => {
+        const sOpts = dbSession ? { session: dbSession } : undefined;
+        const accQ = Account.findOne({ _id: validated.accountId, userId });
+        if (dbSession) accQ.session(dbSession);
+        const account = await accQ;
+        if (!account) {
+          throw new Error("Account not found or access denied");
+        }
+        const currentBalance = parseFloat(account.balance.toString());
+        const nextBal = calculateNewBalance(currentBalance, validated.amount, resolvedType);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        account.balance = nextBal.toString() as any;
 
-    const transaction = await Transaction.create({
-      userId,
-      amount: validated.amount.toString(),
-      currency: validated.currency || account.currency,
-      date: new Date(validated.date),
-      accountId: validated.accountId,
-      categoryId: validated.categoryId,
-      description: validated.description,
-      type: resolvedType,
-      ...(resolvedInvestmentAction ? { investmentAction: resolvedInvestmentAction } : {}),
-      ...(validated.tags ? { tags: validated.tags } : {}),
-      receiptUrl: validated.receiptUrl,
-      receiptPublicId: validated.receiptPublicId,
-      attachments: validated.attachments,
-    });
-
-    await account.save();
+        const [createdTx] = await Transaction.create(
+          [
+            {
+              userId,
+              amount: validated.amount.toString(),
+              currency: validated.currency || account.currency,
+              date: parsedDate,
+              accountId: validated.accountId,
+              categoryId: validated.categoryId,
+              description: validated.description,
+              type: resolvedType,
+              ...(resolvedInvestmentAction ? { investmentAction: resolvedInvestmentAction } : {}),
+              ...(validated.tags ? { tags: validated.tags } : {}),
+              receiptUrl: validated.receiptUrl,
+              receiptPublicId: validated.receiptPublicId,
+              attachments: validated.attachments,
+            },
+          ],
+          sOpts
+        );
+        await account.save(sOpts);
+        return { transaction: createdTx, newBalance: nextBal };
+      },
+      { requireTransactions: false }
+    );
 
     if (resolvedType === "expense") {
-      await checkAccountLowBalance(userId, account._id.toString(), newBalance);
+      await checkAccountLowBalance(userId, validated.accountId, newBalance);
     }
 
     revalidatePath("/dashboard/money");
@@ -189,7 +274,7 @@ export async function createTransaction(data: {
 
 const revalueInvestmentSchema = z.object({
   accountId: z.string().min(1, "Account is required"),
-  newValue: z.number().min(0, "Current value cannot be negative"),
+  newValue: z.number().finite("Value must be finite").min(0, "Current value cannot be negative").max(1_000_000_000_000),
   date: z.string().min(1, "Date is required"),
   note: z.string().max(300).optional(),
 });
@@ -311,59 +396,87 @@ export async function deleteTransaction(transactionId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!mongoose.Types.ObjectId.isValid(transactionId)) {
+      throw new Error("Invalid transaction ID");
+    }
     await dbConnect();
     const userId = session.user.id;
 
-    const transaction = await Transaction.findOne({ _id: transactionId, userId });
-    if (!transaction) throw new Error("Transaction not found");
+    const transaction = await executeInTransaction(
+      async (dbSession) => {
+        const sOpts = dbSession ? { session: dbSession } : undefined;
+        const delTx = await Transaction.findOneAndDelete({ _id: transactionId, userId }, sOpts);
+        if (!delTx) throw new Error("Transaction not found");
 
-    if (transaction.type === "transfer") {
-      let linkedTx = null;
-      if (transaction.transferId) {
-        linkedTx = await Transaction.findOne({ _id: transaction.transferId, userId });
-      } else {
-        linkedTx = await Transaction.findOne({ transferId: transaction._id, userId });
-      }
+        if (delTx.type === "transfer") {
+          const linkedTx = delTx.transferId
+            ? await Transaction.findOneAndDelete({ _id: delTx.transferId, userId }, sOpts)
+            : await Transaction.findOneAndDelete({ transferId: delTx._id, userId }, sOpts);
 
-      const txAmount = parseFloat(transaction.amount.toString());
+          const txAmount = parseFloat(delTx.amount.toString());
+          const isCurrentTxSender =
+            delTx.transferDirection === "out"
+              ? true
+              : delTx.transferDirection === "in"
+                ? false
+                : !delTx.description.startsWith("Transfer from:");
 
-      if (linkedTx) {
-        const isCurrentTxSender = !transaction.description.startsWith("Transfer from:");
-        const senderTx = isCurrentTxSender ? transaction : linkedTx;
-        const receiverTx = isCurrentTxSender ? linkedTx : transaction;
+          if (linkedTx) {
+            const senderTx = isCurrentTxSender ? delTx : linkedTx;
+            const receiverTx = isCurrentTxSender ? linkedTx : delTx;
 
-        const senderAccount = await Account.findOne({ _id: senderTx.accountId, userId });
-        const receiverAccount = await Account.findOne({ _id: receiverTx.accountId, userId });
+            const sAccQ = Account.findOne({ _id: senderTx.accountId, userId });
+            const rAccQ = Account.findOne({ _id: receiverTx.accountId, userId });
+            if (dbSession) {
+              sAccQ.session(dbSession);
+              rAccQ.session(dbSession);
+            }
+            const [senderAccount, receiverAccount] = await Promise.all([sAccQ, rAccQ]);
 
-        if (senderAccount) {
-          const curBal = parseFloat(senderAccount.balance.toString());
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          senderAccount.balance = calculateNewBalance(curBal, txAmount, "income").toString() as any;
-          await senderAccount.save();
+            if (senderAccount) {
+              const curBal = parseFloat(senderAccount.balance.toString());
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              senderAccount.balance = calculateNewBalance(curBal, txAmount, "income").toString() as any;
+              await senderAccount.save(sOpts);
+            }
+
+            if (receiverAccount) {
+              const curBal = parseFloat(receiverAccount.balance.toString());
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              receiverAccount.balance = calculateNewBalance(curBal, txAmount, "expense").toString() as any;
+              await receiverAccount.save(sOpts);
+            }
+          } else {
+            // Reverse at least the deleted transfer leg's account if peer leg is missing
+            const legAccQ = Account.findOne({ _id: delTx.accountId, userId });
+            if (dbSession) legAccQ.session(dbSession);
+            const legAccount = await legAccQ;
+            if (legAccount) {
+              const curBal = parseFloat(legAccount.balance.toString());
+              const reverseDir = isCurrentTxSender ? "income" : "expense";
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              legAccount.balance = calculateNewBalance(curBal, txAmount, reverseDir).toString() as any;
+              await legAccount.save(sOpts);
+            }
+          }
+        } else {
+          const accQ = Account.findOne({ _id: delTx.accountId, userId });
+          if (dbSession) accQ.session(dbSession);
+          const account = await accQ;
+          if (account) {
+            const currentBalance = parseFloat(account.balance.toString());
+            const txAmount = parseFloat(delTx.amount.toString());
+            const reverseType = delTx.type === "income" ? "expense" : "income";
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            account.balance = calculateNewBalance(currentBalance, txAmount, reverseType).toString() as any;
+            await account.save(sOpts);
+          }
         }
 
-        if (receiverAccount) {
-          const curBal = parseFloat(receiverAccount.balance.toString());
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          receiverAccount.balance = calculateNewBalance(curBal, txAmount, "expense").toString() as any;
-          await receiverAccount.save();
-        }
-
-        await Transaction.deleteOne({ _id: linkedTx._id, userId });
-      }
-    } else {
-      const account = await Account.findOne({ _id: transaction.accountId, userId });
-      if (account) {
-        const currentBalance = parseFloat(account.balance.toString());
-        const txAmount = parseFloat(transaction.amount.toString());
-        const reverseType = transaction.type === "income" ? "expense" : "income";
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        account.balance = calculateNewBalance(currentBalance, txAmount, reverseType).toString() as any;
-        await account.save();
-      }
-    }
-
-    await Transaction.deleteOne({ _id: transactionId, userId });
+        return delTx;
+      },
+      { requireTransactions: false }
+    );
 
     if (transaction.attachments?.length > 0) deleteAttachments(transaction.attachments).catch(console.error);
     if (transaction.receiptPublicId) deleteImage(transaction.receiptPublicId).catch(console.error);
@@ -381,14 +494,29 @@ export async function updateTransactionAttachments(transactionId: string, attach
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!mongoose.Types.ObjectId.isValid(transactionId)) {
+      throw new Error("Invalid transaction ID");
+    }
+    const validatedAttachments = updateAttachmentsSchema.parse(attachments);
     await dbConnect();
     const userId = session.user.id;
 
     const oldTx = await Transaction.findOne({ _id: transactionId, userId });
+    if (!oldTx) throw new Error("Transaction not found");
+
+    const oldAttIds = new Set(((oldTx.attachments || []) as Array<{ publicId: string }>).map((a) => a.publicId));
+    for (const att of validatedAttachments) {
+      if (
+        !oldAttIds.has(att.publicId) &&
+        (!isValidPublicId(att.publicId) || !(await verifyPublicIdOwnership(userId, att.publicId)))
+      ) {
+        throw new Error("Forbidden: invalid or unowned attachment publicId");
+      }
+    }
 
     const transaction = await Transaction.findOneAndUpdate(
       { _id: transactionId, userId },
-      { $set: { attachments } },
+      { $set: { attachments: validatedAttachments } },
       { returnDocument: 'after' }
     );
     if (!transaction) throw new Error("Transaction not found");

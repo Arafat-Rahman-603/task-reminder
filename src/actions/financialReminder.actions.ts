@@ -11,13 +11,12 @@ import Account from "@/models/Account";
 import Investment from "@/models/Investment";
 import Debt from "@/models/Debt";
 import Goal from "@/models/Goal";
-import { Notification } from "@/models/Notification";
+import Transaction from "@/models/Transaction";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import mongoose from "mongoose";
-import { notifyUserViaSSE } from "@/lib/notifications/sse-service";
 import { createTransaction } from "./transaction.actions";
 
 // Validation schema for creating/updating a financial reminder
@@ -49,7 +48,7 @@ const financialReminderSchema = z.object({
     "custom",
   ]),
   subCategory: z.string().optional(),
-  amount: z.number().nonnegative().optional(),
+  amount: z.number().finite().nonnegative().max(1_000_000_000_000).optional(),
   isEstimatedAmount: z.boolean().optional(),
   currency: z.string().default("BDT"),
   dueDate: z.string().min(1, "Due date is required"),
@@ -330,6 +329,12 @@ export async function createFinancialReminder(rawInput: Record<string, unknown>)
           linkedObjId = item._id;
           break;
         }
+        case "Transaction": {
+          const item = await Transaction.findOne({ _id: validated.linkedEntityId, userId });
+          if (!item) return { success: false, error: "Unauthorized linked transaction", reminder: null as unknown as SerializedFinancialReminder };
+          linkedObjId = item._id;
+          break;
+        }
         default:
           break;
       }
@@ -469,6 +474,19 @@ export interface CompleteReminderOptions {
   notes?: string;
 }
 
+const completeOccurrenceOptionsSchema = z
+  .object({
+    amountPaid: z.number().finite().nonnegative().optional(),
+    actualAmount: z.number().finite().nonnegative().optional(),
+    paidDate: z.string().optional(),
+    notes: z.string().max(1000).optional(),
+    createTransactionRecord: z.boolean().optional(),
+    recordTransaction: z.boolean().optional(),
+    transactionAccountId: z.string().optional(),
+    accountId: z.string().optional(),
+  })
+  .optional();
+
 export async function completeFinancialReminderOccurrence(
   reminderId: string,
   options: CompleteReminderOptions = {}
@@ -478,6 +496,14 @@ export async function completeFinancialReminderOccurrence(
     if (!session || !session.user) {
       return { success: false, error: "Unauthorized", reminder: null as unknown as SerializedFinancialReminder };
     }
+    if (!mongoose.Types.ObjectId.isValid(reminderId)) {
+      return { success: false, error: "Invalid reminder ID", reminder: null as unknown as SerializedFinancialReminder };
+    }
+    const parsedOptions = completeOccurrenceOptionsSchema.safeParse(options);
+    if (!parsedOptions.success) {
+      return { success: false, error: "Invalid occurrence options", reminder: null as unknown as SerializedFinancialReminder };
+    }
+    const opts = parsedOptions.data || {};
 
     await dbConnect();
     const userId = new mongoose.Types.ObjectId(session.user.id);
@@ -489,12 +515,12 @@ export async function completeFinancialReminderOccurrence(
 
     let createdTransactionId: mongoose.Types.ObjectId | undefined;
 
-    const shouldCreateTx = options.createTransactionRecord ?? options.recordTransaction ?? false;
-    const targetAccountId = options.transactionAccountId || options.accountId;
-    const paymentAmount = options.amountPaid != null
-      ? options.amountPaid
-      : options.actualAmount != null
-      ? options.actualAmount
+    const shouldCreateTx = opts.createTransactionRecord ?? opts.recordTransaction ?? false;
+    const targetAccountId = opts.transactionAccountId || opts.accountId;
+    const paymentAmount = opts.amountPaid != null
+      ? opts.amountPaid
+      : opts.actualAmount != null
+      ? opts.actualAmount
       : reminder.amount
       ? parseFloat(reminder.amount.toString())
       : 0;
@@ -507,7 +533,14 @@ export async function completeFinancialReminderOccurrence(
       }
 
       if (paymentAmount > 0) {
-        const txType = reminder.category === "income" ? "income" : "expense";
+        const incomeCategories = new Set([
+          "income",
+          "salary_income",
+          "dividend",
+          "dividend_interest",
+          "receivable_followup",
+        ]);
+        const txType = incomeCategories.has(reminder.category) ? "income" : "expense";
         const txRes = await createTransaction({
           amount: paymentAmount,
           currency: reminder.currency || "BDT",
@@ -517,9 +550,14 @@ export async function completeFinancialReminderOccurrence(
           type: txType,
         });
 
-        if (txRes.success && txRes.transaction?._id) {
-          createdTransactionId = new mongoose.Types.ObjectId(txRes.transaction._id);
+        if (!txRes.success || !txRes.transaction?._id) {
+          return {
+            success: false,
+            error: txRes.error || "Failed to record linked transaction",
+            reminder: null as unknown as SerializedFinancialReminder,
+          };
         }
+        createdTransactionId = new mongoose.Types.ObjectId(txRes.transaction._id);
       }
     }
 
@@ -614,8 +652,11 @@ export async function snoozeFinancialReminder(
     let newNextDate: Date;
     if (untilDate) {
       newNextDate = new Date(untilDate);
+      if (isNaN(newNextDate.getTime())) {
+        return { success: false, error: "Invalid snooze date", reminder: null as unknown as SerializedFinancialReminder };
+      }
     } else {
-      const days = daysToSnooze && daysToSnooze > 0 ? daysToSnooze : 1;
+      const days = daysToSnooze && daysToSnooze > 0 && Number.isFinite(daysToSnooze) ? daysToSnooze : 1;
       newNextDate = new Date(reminder.nextDueDate.getTime() + days * 24 * 60 * 60 * 1000);
     }
 
@@ -696,14 +737,22 @@ export async function togglePauseFinancialReminder(reminderId: string) {
       });
     } else if (reminder.status === "paused") {
       reminder.status = "active";
-      // If nextDueDate is in the past, advance it to future or today
+      // If nextDueDate is in the past, advance it to future or today with bounded iterations
       const now = new Date();
-      while (reminder.nextDueDate.getTime() < now.getTime() && reminder.recurrence !== "none") {
-        reminder.nextDueDate = calculateNextDueDate(
+      let iterations = 0;
+      while (reminder.nextDueDate.getTime() < now.getTime() && reminder.recurrence !== "none" && iterations < 500) {
+        const prevMs = reminder.nextDueDate.getTime();
+        const advanced = calculateNextDueDate(
           reminder.nextDueDate,
           reminder.recurrence,
           reminder.recurrenceInterval || 1
         );
+        if (advanced.getTime() <= prevMs) break;
+        reminder.nextDueDate = advanced;
+        iterations++;
+      }
+      if (reminder.nextDueDate.getTime() < now.getTime() && reminder.recurrence !== "none") {
+        reminder.nextDueDate = now;
       }
       await reminder.save();
       await syncScheduledReminders(reminder);
@@ -739,6 +788,18 @@ export async function updateFinancialReminder(reminderId: string, rawInput: Reco
       normalized.notificationChannels = channels;
     }
 
+    if (rawInput.recurrenceEnd && typeof rawInput.recurrenceEnd === "object") {
+      const re = rawInput.recurrenceEnd as Record<string, unknown>;
+      normalized.recurrenceEndType = (re.type as string) || "never";
+      normalized.recurrenceEndOccurrences = re.occurrences;
+      normalized.recurrenceEndDate = re.endDate;
+    }
+    if (rawInput.linkedEntity && typeof rawInput.linkedEntity === "object") {
+      const le = rawInput.linkedEntity as Record<string, unknown>;
+      normalized.linkedEntityType = le.entityType;
+      normalized.linkedEntityId = le.entityId;
+    }
+
     const validated = financialReminderSchema.partial().parse(normalized);
 
     if (validated.accountId) {
@@ -749,8 +810,41 @@ export async function updateFinancialReminder(reminderId: string, rawInput: Reco
       reminder.accountId = undefined;
     }
 
+    if (validated.linkedEntityId && validated.linkedEntityType) {
+      let validLinkedId: mongoose.Types.ObjectId | undefined;
+      if (validated.linkedEntityType === "Account") {
+        const item = await Account.findOne({ _id: validated.linkedEntityId, userId });
+        if (!item) return { success: false, error: "Unauthorized linked account", reminder: null as unknown as SerializedFinancialReminder };
+        validLinkedId = item._id;
+      } else if (validated.linkedEntityType === "Investment") {
+        const item = await Investment.findOne({ _id: validated.linkedEntityId, userId });
+        if (!item) return { success: false, error: "Unauthorized linked investment", reminder: null as unknown as SerializedFinancialReminder };
+        validLinkedId = item._id;
+      } else if (validated.linkedEntityType === "Debt") {
+        const item = await Debt.findOne({ _id: validated.linkedEntityId, userId });
+        if (!item) return { success: false, error: "Unauthorized linked debt", reminder: null as unknown as SerializedFinancialReminder };
+        validLinkedId = item._id;
+      } else if (validated.linkedEntityType === "Goal") {
+        const item = await Goal.findOne({ _id: validated.linkedEntityId, userId });
+        if (!item) return { success: false, error: "Unauthorized linked goal", reminder: null as unknown as SerializedFinancialReminder };
+        validLinkedId = item._id;
+      } else if (validated.linkedEntityType === "Transaction") {
+        const item = await Transaction.findOne({ _id: validated.linkedEntityId, userId });
+        if (!item) return { success: false, error: "Unauthorized linked transaction", reminder: null as unknown as SerializedFinancialReminder };
+        validLinkedId = item._id;
+      }
+      reminder.linkedEntityType = validated.linkedEntityType;
+      reminder.linkedEntityId = validLinkedId;
+    } else if (rawInput.linkedEntity === null || validated.linkedEntityId === "") {
+      reminder.linkedEntityType = undefined;
+      reminder.linkedEntityId = undefined;
+    }
+
     if (validated.dueDate) {
       const dueDate = new Date(validated.dueDate);
+      if (isNaN(dueDate.getTime())) {
+        return { success: false, error: "Invalid due date", reminder: null as unknown as SerializedFinancialReminder };
+      }
       const timeStr = validated.dueTime || reminder.dueTime;
       if (timeStr) {
         const [hours, minutes] = timeStr.split(":").map(Number);
@@ -771,6 +865,13 @@ export async function updateFinancialReminder(reminderId: string, rawInput: Reco
     if (validated.dueTime !== undefined) reminder.dueTime = validated.dueTime || undefined;
     if (validated.recurrence !== undefined) reminder.recurrence = validated.recurrence;
     if (validated.recurrenceInterval !== undefined) reminder.recurrenceInterval = validated.recurrenceInterval;
+    if (validated.recurrenceEndType !== undefined) {
+      reminder.recurrenceEnd = {
+        type: validated.recurrenceEndType,
+        occurrences: validated.recurrenceEndOccurrences,
+        endDate: validated.recurrenceEndDate ? new Date(validated.recurrenceEndDate) : undefined,
+      };
+    }
     if (validated.advanceDays !== undefined) reminder.advanceDays = validated.advanceDays;
     if (validated.notificationChannels !== undefined) reminder.notificationChannels = validated.notificationChannels;
     if (validated.notes !== undefined) reminder.notes = validated.notes;
@@ -812,57 +913,5 @@ export async function deleteFinancialReminder(reminderId: string) {
   } catch (error: unknown) {
     const err = error as Error;
     return { success: false, error: err.message, reminder: null as unknown as SerializedFinancialReminder };
-  }
-}
-
-// 9. EVENT-BASED BUDGET & BALANCE THRESHOLD CHECKS
-export async function checkAccountLowBalance(
-  userId: mongoose.Types.ObjectId | string,
-  accountId: string,
-  currentBalance: number
-) {
-  try {
-    const acc = await Account.findOne({ _id: accountId, userId });
-    if (!acc || acc.lowBalanceThreshold == null) return;
-
-    const threshold = parseFloat(acc.lowBalanceThreshold.toString());
-    if (isNaN(threshold) || threshold <= 0) return;
-
-    if (currentBalance <= threshold) {
-      const todayDateStr = new Date().toISOString().split("T")[0];
-      const idempotencyKey = `low_balance_${accountId}_${todayDateStr}`;
-
-      const existingAlert = await Notification.findOne({
-        userId,
-        "metadata.idempotencyKey": idempotencyKey,
-      });
-
-      if (!existingAlert) {
-        const notif = await Notification.create({
-          userId,
-          type: "BUDGET_ALERT",
-          title: "Low Balance Warning ⚠️",
-          body: `Your account “${acc.name}” balance (${acc.currency} ${currentBalance.toLocaleString()}) has fallen below your threshold of ${acc.currency} ${threshold.toLocaleString()}.`,
-          url: "/dashboard/money",
-          entityType: "BUDGET",
-          entityId: accountId,
-          status: "SENT",
-          sentAt: new Date(),
-          metadata: {
-            idempotencyKey,
-            accountId,
-            currentBalance,
-            threshold,
-          },
-        });
-
-        notifyUserViaSSE(userId.toString(), {
-          type: "NOTIFICATION_CREATED",
-          notificationId: notif._id.toString(),
-        });
-      }
-    }
-  } catch (err) {
-    console.error("[LowBalanceCheck] Error:", err);
   }
 }

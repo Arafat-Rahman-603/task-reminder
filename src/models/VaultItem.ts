@@ -10,6 +10,7 @@ export interface IVaultItem extends Document {
   salt: string;
   isCustomPassword?: boolean;
   customPasswordHash?: string;
+  keyVersion?: number;
   imageUrl?: string;
   imageId?: string;
   attachments?: {
@@ -39,6 +40,7 @@ const VaultItemSchema = new Schema<IVaultItem>({
   salt: { type: String, required: true },
   isCustomPassword: { type: Boolean, default: false },
   customPasswordHash: { type: String },
+  keyVersion: { type: Number, default: 1 },
   imageUrl: { type: String },
   imageId: { type: String },
   attachments: [{

@@ -119,6 +119,7 @@ export function AppLockProvider({
             if (appLockSettings.timeoutMinutes === 0 || isNaN(timeSinceUnlock) || timeSinceUnlock > maxIdleMs) {
               setIsLocked(true);
             } else {
+              lastActiveRef.current = parseInt(lastUnlock, 10) || Date.now();
               setIsLocked(false);
             }
           }

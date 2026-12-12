@@ -1,25 +1,56 @@
 export const dynamic = 'force-dynamic';
 import { NextResponse } from "next/server";
-import { purgeExpiredTrash } from "@/actions/trash.actions";
+import dbConnect from "@/lib/db";
+import ChatConversation from "@/models/ChatConversation";
+import ChatMessage from "@/models/ChatMessage";
+import { destroyCloudinaryAttachments } from "@/lib/comm/cloudinary-cleanup";
+import { purgeExpiredTrash } from "@/lib/trash-service";
+import { verifyCronSecret } from "@/lib/security-server";
 
 export async function GET(req: Request) {
   try {
-    const cronSecret = process.env.CRON_SECRET;
-    if (!cronSecret) {
-      console.error("[Trash Purge Cron] CRON_SECRET is not configured on server.");
-      return NextResponse.json({ error: "Server misconfiguration: CRON_SECRET missing" }, { status: 500 });
+    const authError = verifyCronSecret(req);
+    if (authError) {
+      return authError;
     }
 
-    const authHeader = req.headers.get("authorization");
-    if (authHeader !== `Bearer ${cronSecret}`) {
-      return NextResponse.json({ error: "Unauthorized: Invalid or missing bearer token" }, { status: 401 });
-    }
+    const result = await purgeExpiredTrash(100, process.env.CRON_SECRET);
 
-    const result = await purgeExpiredTrash(100, cronSecret);
+    // Also purge expired 24-hour disappearing chat messages & clean up their Cloudinary attachments
+    let expiredMessagesPurged = 0;
+    try {
+      await dbConnect();
+      const now = new Date();
+      const expiredMsgs = await ChatMessage.find({
+        expiresAt: { $ne: null, $lte: now },
+      })
+        .select("_id attachments")
+        .limit(200)
+        .lean();
+
+      if (expiredMsgs.length > 0) {
+        const atts = expiredMsgs.flatMap((m) => m.attachments || []);
+        if (atts.length > 0) {
+          await destroyCloudinaryAttachments(atts).catch(() => {});
+        }
+        const expiredIds = expiredMsgs.map((m) => m._id);
+        await ChatConversation.updateMany(
+          { "lastMessage.messageId": { $in: expiredIds } },
+          { $set: { "lastMessage.text": "Disappearing message expired" } }
+        ).catch(() => {});
+        const delRes = await ChatMessage.deleteMany({
+          _id: { $in: expiredIds },
+        });
+        expiredMessagesPurged = delRes.deletedCount || 0;
+      }
+    } catch (msgErr) {
+      console.warn("Disappearing message purge warning:", msgErr);
+    }
 
     return NextResponse.json({
       success: result.success,
       purgedCount: result.purgedCount,
+      expiredMessagesPurged,
       errors: result.errors,
       timestamp: new Date().toISOString(),
     });

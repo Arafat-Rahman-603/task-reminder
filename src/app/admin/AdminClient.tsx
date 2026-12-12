@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useState, useEffect, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -66,6 +66,7 @@ import {
   replyToSupportTicket,
 } from "@/actions/ticket.actions";
 import { formatDate, formatDateTime, formatTime } from "@/lib/dateUtils";
+import { sanitizeHref } from "@/lib/security-utils";
 import MemberAvatar from "@/components/workspace/MemberAvatar";
 import PlatformAiConfigCard from "@/components/admin/PlatformAiConfigCard";
 import { AiIncidentWatchdogCard } from "@/components/admin/AiIncidentWatchdogCard";
@@ -297,6 +298,10 @@ export default function AdminClient({
 }) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
+  const [nowMs, setNowMs] = useState<number>(0);
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, []);
 
   const [activeTab, setActiveTab] = useState<Tab>("overview");
   const [overview, _setOverview] = useState(initialOverview);
@@ -989,10 +994,13 @@ export default function AdminClient({
     const matchesSearch =
       !s ||
       tx.notes?.toLowerCase().includes(s) ||
+      tx.description?.toLowerCase().includes(s) ||
       tx.category?.toLowerCase().includes(s) ||
       tx.userId?.name?.toLowerCase().includes(s) ||
       tx.userId?.email?.toLowerCase().includes(s);
-    const matchesType = txTypeFilter === "all" || tx.type === txTypeFilter;
+    const matchesType =
+      txTypeFilter === "all" ||
+      String(tx.type || "").toLowerCase() === txTypeFilter.toLowerCase();
     return matchesSearch && matchesType;
   });
 
@@ -2099,7 +2107,7 @@ export default function AdminClient({
                         <td className="px-6 py-4">
                           <span
                             className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                              tx.type === "Income"
+                              String(tx.type || "").toLowerCase() === "income"
                                 ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/30"
                                 : "bg-rose-500/10 text-rose-400 border border-rose-500/30"
                             }`}
@@ -2116,10 +2124,10 @@ export default function AdminClient({
                         <td className="px-6 py-4 text-right font-mono font-bold text-sm">
                           <span
                             className={
-                              tx.type === "Income" ? "text-emerald-400" : "text-rose-400"
+                              String(tx.type || "").toLowerCase() === "income" ? "text-emerald-400" : "text-rose-400"
                             }
                           >
-                            {tx.type === "Income" ? "+" : "-"}${Number(tx.amount || 0).toFixed(2)}
+                            {String(tx.type || "").toLowerCase() === "income" ? "+" : "-"}${Number(tx.amount || 0).toFixed(2)}
                           </span>
                         </td>
                       </tr>
@@ -2260,9 +2268,10 @@ export default function AdminClient({
                     }
 
                     return list.map((item: AdminAny, idx: number) => {
+                      const periodEndMs = item.currentPeriodEnd ? new Date(item.currentPeriodEnd).getTime() : 0;
                       const isOverdue =
                         billingOverview.overdue?.some((o: AdminAny) => o.id === item.id) ||
-                        (item.currentPeriodEnd && new Date(item.currentPeriodEnd) < new Date());
+                        (nowMs > 0 && periodEndMs > 0 && periodEndMs < nowMs);
                       const isDueSoon =
                         !isOverdue &&
                         billingOverview.dueSoon?.some((d: AdminAny) => d.id === item.id);
@@ -2334,17 +2343,19 @@ export default function AdminClient({
                                       : "text-slate-400"
                                   }`}
                                 >
-                                  {isOverdue
+                                  {nowMs === 0
+                                    ? "—"
+                                    : isOverdue
                                     ? `Expired ${Math.abs(
                                         Math.round(
-                                          (Date.now() - new Date(item.currentPeriodEnd).getTime()) /
+                                          (nowMs - new Date(item.currentPeriodEnd).getTime()) /
                                             (1000 * 60 * 60 * 24)
                                         )
                                       )}d ago`
                                     : `In ${Math.max(
                                         0,
                                         Math.round(
-                                          (new Date(item.currentPeriodEnd).getTime() - Date.now()) /
+                                          (new Date(item.currentPeriodEnd).getTime() - nowMs) /
                                             (1000 * 60 * 60 * 24)
                                         )
                                       )} days`}
@@ -2873,7 +2884,7 @@ export default function AdminClient({
                 <LifeBuoy className="w-4 h-4 text-stitch-primary" />
               </div>
               <span className="text-3xl font-extrabold text-white">
-                {supportStats.totalCount || supportTickets.length}
+                {supportStats.metrics?.total ?? supportStats.totalCount ?? supportTickets.length}
               </span>
               <p className="mt-2 text-[11px] text-slate-400">All customer inquiries submitted</p>
             </div>
@@ -3509,7 +3520,9 @@ export default function AdminClient({
                     <div className="flex justify-between">
                       <span>Server Clock:</span>
                       <span className="font-mono text-slate-300" suppressHydrationWarning>
-                        {diag?.timestamp ? formatTime(diag.timestamp) : "Live"} (UTC)
+                        {(diag?.environment?.serverTime || diag?.timestamp)
+                          ? formatTime(diag.environment?.serverTime || diag.timestamp)
+                          : "Live"} (UTC)
                       </span>
                     </div>
                   </div>
@@ -4447,7 +4460,7 @@ export default function AdminClient({
                           {msg.attachments.map((att: AdminAny, attIdx: number) => (
                             <a
                               key={attIdx}
-                              href={att.url}
+                              href={sanitizeHref(att.url) || "#"}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/40 border border-white/10 text-stitch-primary hover:underline text-[10px]"

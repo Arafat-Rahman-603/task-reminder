@@ -16,7 +16,7 @@ export function getVaultSecret(): string {
 /**
  * Derives the deterministic Vault master key for a user:
  * sha256(userId + NEXTAUTH_SECRET)
- * Strictly preserves backward compatibility with all existing encrypted records.
+ * Strictly preserves backward compatibility with standard vault records.
  * Fails closed if NEXTAUTH_SECRET is missing or empty.
  */
 export function deriveVaultKey(userId: string): string {
@@ -25,4 +25,19 @@ export function deriveVaultKey(userId: string): string {
   }
   const secret = getVaultSecret();
   return crypto.createHash("sha256").update(userId + secret).digest("hex");
+}
+
+/**
+ * Derives an isolated per-item cryptographic key for `isCustomPassword` items (keyVersion: 2).
+ * Prevents a custom-password unlock grant from decrypting global Vault items or other custom items.
+ */
+export function deriveCustomItemKey(userId: string, itemId: string): string {
+  if (!userId || !itemId || typeof userId !== "string" || typeof itemId !== "string") {
+    throw new Error("Custom vault item key derivation requires valid userId and itemId");
+  }
+  const secret = getVaultSecret();
+  return crypto
+    .createHmac("sha256", secret)
+    .update(`vault-custom-v2:${userId}:${itemId}`)
+    .digest("hex");
 }

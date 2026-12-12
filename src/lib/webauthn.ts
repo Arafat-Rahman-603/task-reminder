@@ -189,8 +189,18 @@ export function verifyWebAuthnSignature(
  * Cryptographically signed short-lived Authorization Grant Token.
  * Prevents client boolean spoofing.
  */
+function getAuthGrantSecret(): string {
+  const secret = (process.env.NEXTAUTH_SECRET || "").trim();
+  if (!secret) {
+    throw new Error(
+      "CRITICAL SECURITY ERROR: NEXTAUTH_SECRET is required for authorization grant signing."
+    );
+  }
+  return secret;
+}
+
 export function signAuthGrant(userId: string, scope: string, ttlMs: number = 5 * 60 * 1000): string {
-  const secret = process.env.NEXTAUTH_SECRET || "fallback-secret-manageo-app-lock";
+  const secret = getAuthGrantSecret();
   const exp = Date.now() + ttlMs;
   const payload = `${userId}:${scope}:${exp}`;
   const hmac = crypto.createHmac("sha256", secret).update(payload).digest("hex");
@@ -201,6 +211,7 @@ export function verifyAuthGrant(token: string, userId: string, expectedScope: st
   try {
     if (!token || !token.includes(".")) return false;
     const [payloadB64, hmac] = token.split(".");
+    if (!payloadB64 || !hmac) return false;
     const payload = Buffer.from(payloadB64, "base64url").toString("utf8");
     const [tokenUserId, tokenScope, expStr] = payload.split(":");
 
@@ -210,10 +221,16 @@ export function verifyAuthGrant(token: string, userId: string, expectedScope: st
     const exp = parseInt(expStr, 10);
     if (isNaN(exp) || Date.now() > exp) return false;
 
-    const secret = process.env.NEXTAUTH_SECRET || "fallback-secret-manageo-app-lock";
+    const secret = getAuthGrantSecret();
     const expectedHmac = crypto.createHmac("sha256", secret).update(payload).digest("hex");
 
-    return crypto.timingSafeEqual(Buffer.from(hmac, "hex"), Buffer.from(expectedHmac, "hex"));
+    const hmacBuf = Buffer.from(hmac, "hex");
+    const expectedBuf = Buffer.from(expectedHmac, "hex");
+    if (hmacBuf.length === 0 || hmacBuf.length !== expectedBuf.length) {
+      return false;
+    }
+
+    return crypto.timingSafeEqual(hmacBuf, expectedBuf);
   } catch {
     return false;
   }

@@ -21,8 +21,20 @@ export async function GET(req: NextRequest) {
       const session = await getServerSession(authOptions);
       if (session?.user?.id) {
         await dbConnect();
-        const u = await User.findById(session.user.id).select("isPlatformAdmin").lean();
-        isAdmin = Boolean(u?.isPlatformAdmin);
+        const u = (await User.findById(session.user.id)
+          .select("isPlatformAdmin isSuspended accountStatus status")
+          .lean()) as {
+          isPlatformAdmin?: boolean;
+          isSuspended?: boolean;
+          accountStatus?: string;
+          status?: string;
+        } | null;
+        isAdmin = Boolean(
+          u?.isPlatformAdmin &&
+            !u.isSuspended &&
+            u.accountStatus !== "suspended" &&
+            u.status !== "suspended"
+        );
       }
     }
 

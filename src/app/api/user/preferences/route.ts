@@ -12,7 +12,13 @@ const preferencesUpdateSchema = z.object({
   theme: z.enum(["light", "dark", "system"]).optional(),
   currency: z.string().trim().min(1).max(16).optional(),
   timezone: z.string().trim().min(1).max(64).optional(),
-  modules: z.record(z.string(), z.boolean()).optional(),
+  modules: z
+    .record(
+      z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/, "Invalid module key"),
+      z.boolean()
+    )
+    .refine((obj) => Object.keys(obj).length <= 50, "Too many module keys")
+    .optional(),
 });
 
 export async function GET() {
@@ -24,10 +30,22 @@ export async function GET() {
 
     await dbConnect();
     const userId = session.user.id;
-    const user = await User.findById(userId).select("preferences").lean();
+    const user = (await User.findById(userId)
+      .select("preferences isSuspended accountStatus status")
+      .lean()) as {
+      preferences?: Record<string, unknown>;
+      isSuspended?: boolean;
+      accountStatus?: string;
+      status?: string;
+    } | null;
 
-    if (!user) {
-      return NextResponse.json({ message: "User not found" }, { status: 404 });
+    if (
+      !user ||
+      user.isSuspended ||
+      user.accountStatus === "suspended" ||
+      user.status === "suspended"
+    ) {
+      return NextResponse.json({ message: "Account suspended or unavailable" }, { status: 403 });
     }
 
     const preferences = user.preferences as Record<string, unknown> | undefined;
@@ -74,8 +92,13 @@ export async function POST(req: Request) {
     const userId = (session.user as any).id;
     const user = await User.findById(userId);
 
-    if (!user) {
-      return NextResponse.json({ message: "User not found" }, { status: 404 });
+    if (
+      !user ||
+      user.isSuspended ||
+      user.accountStatus === "suspended" ||
+      user.status === "suspended"
+    ) {
+      return NextResponse.json({ message: "Account suspended or unavailable" }, { status: 403 });
     }
 
     if (data.theme !== undefined) user.preferences.theme = data.theme;

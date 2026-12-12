@@ -1,22 +1,58 @@
 import { NextResponse } from "next/server";
 import { getToken } from "next-auth/jwt";
 import type { NextRequest } from "next/server";
+import { isSupportedLanguage } from "@/lib/client-language";
 
 export async function proxy(req: NextRequest) {
-  // Fast path: Only decrypt/verify JWT if NextAuth session cookies are present
-  const hasSessionCookie = 
-    req.cookies.has("next-auth.session-token") || 
-    req.cookies.has("__Secure-next-auth.session-token");
+  // Fast path: Only decrypt/verify JWT if NextAuth session cookies (including chunked .0/.1) are present
+  const hasSessionCookie = req.cookies
+    .getAll()
+    .some(
+      (c) =>
+        c.name === "next-auth.session-token" ||
+        c.name.startsWith("next-auth.session-token.") ||
+        c.name === "__Secure-next-auth.session-token" ||
+        c.name.startsWith("__Secure-next-auth.session-token.")
+    );
 
-  const token = hasSessionCookie 
-    ? await getToken({ req, secret: process.env.NEXTAUTH_SECRET }) 
+  const token = hasSessionCookie
+    ? await getToken({ req, secret: process.env.NEXTAUTH_SECRET })
     : null;
 
-  const { pathname } = req.nextUrl;
-  
+  const { pathname, search } = req.nextUrl;
+
+  // Protected authenticated route trees (defense-in-depth alongside Server Component checks)
+  const isProtectedPath =
+    pathname === "/dashboard" ||
+    pathname.startsWith("/dashboard/") ||
+    pathname === "/admin" ||
+    pathname.startsWith("/admin/") ||
+    pathname === "/workspaces" ||
+    pathname.startsWith("/workspaces/");
+
+  if (isProtectedPath && !token) {
+    const loginUrl = new URL("/login", req.url);
+    const fullTarget = `${pathname}${search}`;
+    if (fullTarget.startsWith("/") && !fullTarget.startsWith("//")) {
+      loginUrl.searchParams.set("callbackUrl", fullTarget);
+    }
+    return NextResponse.redirect(loginUrl);
+  }
+
   // Public routes that should redirect to dashboard if authenticated
-  const publicAuthRoutes = ["/", "/login", "/register", "/forgot-password", "/reset-password", "/en", "/en/login", "/en/register"];
-  
+  const publicAuthRoutes = [
+    "/",
+    "/login",
+    "/register",
+    "/forgot-password",
+    "/reset-password",
+    "/en",
+    "/en/login",
+    "/en/register",
+    "/en/forgot-password",
+    "/en/reset-password",
+  ];
+
   if (token && publicAuthRoutes.includes(pathname)) {
     return NextResponse.redirect(new URL("/dashboard", req.url));
   }
@@ -34,22 +70,26 @@ export async function proxy(req: NextRequest) {
     isRewrite = true;
   }
 
-  // An explicit /en URL always renders English so both language versions stay
-  // distinct for search engines. Otherwise the cookie is the source of truth and,
-  // for authenticated users, the session token wins.
-  let lang = isEnglishPath ? "en" : req.cookies.get("NEXT_LOCALE")?.value || "en";
+  // Validate cookie/token language against supported languages so malformed/non-EN cookies
+  // never break downstream headers or metadata lookup.
+  const rawCookieLang = req.cookies.get("NEXT_LOCALE")?.value;
+  let lang: string = isEnglishPath
+    ? "en"
+    : isSupportedLanguage(rawCookieLang)
+      ? rawCookieLang
+      : "en";
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  if (!isEnglishPath && token && (token as any).language) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    lang = (token as any).language;
+  const tokenLang = (token as any)?.language;
+  if (!isEnglishPath && token && isSupportedLanguage(tokenLang)) {
+    lang = tokenLang;
   }
 
   const requestHeaders = new Headers(req.headers);
-  requestHeaders.set('x-language', lang);
+  requestHeaders.set("x-language", lang);
   // Internal (rewritten) path so server components can build canonical URLs and
   // structured data without re-deriving the /en prefix.
-  requestHeaders.set('x-pathname', rewriteUrl.pathname);
+  requestHeaders.set("x-pathname", rewriteUrl.pathname);
 
   let response = NextResponse.next({
     request: {
@@ -66,10 +106,7 @@ export async function proxy(req: NextRequest) {
   }
 
   // Only set the cookie if missing or changed, avoiding unnecessary Set-Cookie overhead and preserving cacheability.
-  // Path-localized (/en) requests never write the cookie: a crawl of /en must not
-  // change the visitor's stored language preference.
-  const currentLocaleCookie = req.cookies.get("NEXT_LOCALE")?.value;
-  if (!isEnglishPath && currentLocaleCookie !== lang) {
+  if (!isEnglishPath && rawCookieLang !== lang) {
     response.cookies.set("NEXT_LOCALE", lang, { path: "/", maxAge: 31536000, sameSite: "lax" });
   }
 
@@ -85,6 +122,6 @@ export const config = {
      * - _next/image (image optimization files)
      * - favicon.ico, logo.png, icons, manifest (static assets)
      */
-    '/((?!api|_next/static|_next/image|\\.well-known|favicon|logo|icon|manifest|apple-icon|workbox|sw\\.js|.*\\.(?:ico|png|jpg|jpeg|svg|webp|gif|ttf|woff|woff2|json|txt|xml)$).*)',
-  ]
+    "/((?!api|_next/static|_next/image|\\.well-known|favicon|logo|icon|manifest|apple-icon|workbox|sw\\.js|.*\\.(?:ico|png|jpg|jpeg|svg|webp|gif|ttf|woff|woff2|json|txt|xml)$).*)",
+  ],
 };

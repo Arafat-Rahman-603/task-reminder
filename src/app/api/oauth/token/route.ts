@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import dbConnect from "@/lib/db";
 import { hashMcpToken } from "@/lib/server-crypto";
+import { checkCommRateLimit, getClientIp } from "@/lib/comm/rate-limit";
 import {
   OAUTH_ACCESS_TOKEN_TTL_SECONDS,
   OAUTH_REFRESH_TOKEN_TTL_SECONDS,
@@ -13,6 +14,7 @@ import {
 import { OAuthAuthCode } from "@/models/OAuthAuthCode";
 import { OAuthAccessToken } from "@/models/OAuthAccessToken";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
+import User from "@/models/User";
 
 function tokenError(
   error: string,
@@ -104,6 +106,11 @@ export async function OPTIONS() {
 
 export async function POST(req: NextRequest) {
   const headers = oauthCorsHeaders("POST, OPTIONS");
+  const clientIp = getClientIp(req);
+  const rate = checkCommRateLimit(`oauth-token:${clientIp}`, 60, 60_000);
+  if (!rate.allowed) {
+    return tokenError("temporarily_unavailable", "Too many token requests. Please retry shortly.", 429, headers);
+  }
   const body = await parseTokenRequestBody(req);
   if (!body) {
     return tokenError("invalid_request", "Malformed token request body.", 400, headers);
@@ -186,13 +193,19 @@ export async function POST(req: NextRequest) {
       return tokenError("invalid_target", "Token resource mismatch.", 400, headers);
     }
 
-    const membership = await WorkspaceMembership.findOne({
-      workspaceId: authCode.workspaceId,
-      userId: authCode.userId,
-      status: { $ne: "suspended" },
-    }).lean();
+    const [membership, activeUser] = await Promise.all([
+      WorkspaceMembership.findOne({
+        workspaceId: authCode.workspaceId,
+        userId: authCode.userId,
+        status: { $ne: "suspended" },
+      }).lean(),
+      User.findById(authCode.userId).select("isSuspended status").lean() as Promise<{
+        isSuspended?: boolean;
+        status?: string;
+      } | null>,
+    ]);
 
-    if (!membership) {
+    if (!membership || !activeUser || activeUser.isSuspended || activeUser.status === "suspended") {
       return tokenError(
         "invalid_grant",
         "User no longer has active access to the authorized workspace.",
@@ -201,13 +214,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const grantsOfflineAccess = String(authCode.scopeString || "").split(/\s+/).includes("offline_access");
     const accessToken = generateOpaqueToken("mgo_at_", 32);
-    const refreshToken = generateOpaqueToken("mgo_rt_", 32);
+    const refreshToken = grantsOfflineAccess ? generateOpaqueToken("mgo_rt_", 32) : undefined;
     const now = Date.now();
 
     await OAuthAccessToken.create({
       tokenHash: hashMcpToken(accessToken),
-      refreshTokenHash: hashMcpToken(refreshToken),
+      ...(refreshToken ? { refreshTokenHash: hashMcpToken(refreshToken) } : {}),
       clientId: client.clientId,
       userId: authCode.userId,
       workspaceId: authCode.workspaceId,
@@ -216,7 +230,9 @@ export async function POST(req: NextRequest) {
       resource: authCode.resource || normalizeResourceUrl(body.resource) || undefined,
       revokedAt: null,
       expiresAt: new Date(now + OAUTH_ACCESS_TOKEN_TTL_SECONDS * 1000),
-      refreshExpiresAt: new Date(now + OAUTH_REFRESH_TOKEN_TTL_SECONDS * 1000),
+      refreshExpiresAt: new Date(
+        now + (grantsOfflineAccess ? OAUTH_REFRESH_TOKEN_TTL_SECONDS : OAUTH_ACCESS_TOKEN_TTL_SECONDS) * 1000
+      ),
     });
 
     return NextResponse.json(
@@ -224,7 +240,7 @@ export async function POST(req: NextRequest) {
         access_token: accessToken,
         token_type: "Bearer",
         expires_in: OAUTH_ACCESS_TOKEN_TTL_SECONDS,
-        refresh_token: refreshToken,
+        ...(refreshToken ? { refresh_token: refreshToken } : {}),
         scope: authCode.scopeString,
       },
       { status: 200, headers }
@@ -259,13 +275,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const membership = await WorkspaceMembership.findOne({
-      workspaceId: existing.workspaceId,
-      userId: existing.userId,
-      status: { $ne: "suspended" },
-    }).lean();
+    const [membership, activeUser] = await Promise.all([
+      WorkspaceMembership.findOne({
+        workspaceId: existing.workspaceId,
+        userId: existing.userId,
+        status: { $ne: "suspended" },
+      }).lean(),
+      User.findById(existing.userId).select("isSuspended status").lean() as Promise<{
+        isSuspended?: boolean;
+        status?: string;
+      } | null>,
+    ]);
 
-    if (!membership) {
+    if (!membership || !activeUser || activeUser.isSuspended || activeUser.status === "suspended") {
       return tokenError(
         "invalid_grant",
         "User no longer has active access to the authorized workspace.",

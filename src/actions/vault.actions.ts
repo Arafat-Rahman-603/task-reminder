@@ -1,16 +1,18 @@
 "use server";
 
+import mongoose from "mongoose";
 import dbConnect from "@/lib/db";
 import VaultItem from "@/models/VaultItem";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import User from "@/models/User";
-import { deleteAttachments } from "./cloudinary.actions";
-import { deriveVaultKey } from "@/lib/vault-key";
+import { deleteAttachments, deleteVaultImage, verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import { deriveVaultKey, deriveCustomItemKey } from "@/lib/vault-key";
 import { revalidatePath } from "next/cache";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { z } from "zod";
+import { isValidPublicId } from "@/lib/security-utils";
 
 const attachmentSchema = z.object({
   url: z.string(),
@@ -63,13 +65,39 @@ export async function getVaultItems(): Promise<{ success: boolean; items?: unkno
     }
     const userId = session.user.id;
 
-    const items = await VaultItem.find({ userId }).sort({ createdAt: -1 }).lean();
-    const user = await User.findById(userId).select("preferences.vaultSettings").lean();
+    const items = await VaultItem.find({ userId })
+      .select("-customPasswordHash")
+      .sort({ createdAt: -1 })
+      .lean();
+    const user = (await User.findById(userId)
+      .select("preferences.vaultSettings")
+      .lean()) as {
+      preferences?: {
+        vaultSettings?: {
+          isInitialized?: boolean;
+          maxFailedAttempts?: number;
+          lockoutDurationSeconds?: number;
+          selfDestructAttempts?: number;
+          lockedUntil?: Date | null;
+        };
+      };
+    } | null;
 
-    return { 
-      success: true, 
+    const vs = user?.preferences?.vaultSettings;
+    const safeVaultSettings = vs
+      ? {
+          isInitialized: Boolean(vs.isInitialized),
+          maxFailedAttempts: vs.maxFailedAttempts ?? 3,
+          lockoutDurationSeconds: vs.lockoutDurationSeconds ?? 30,
+          selfDestructAttempts: vs.selfDestructAttempts ?? 0,
+          lockedUntil: vs.lockedUntil ?? null,
+        }
+      : { maxFailedAttempts: 3, lockoutDurationSeconds: 30 };
+
+    return {
+      success: true,
       items: JSON.parse(JSON.stringify(items)),
-      vaultSettings: user?.preferences?.vaultSettings || { maxFailedAttempts: 3, lockoutDurationSeconds: 30 }
+      vaultSettings: safeVaultSettings,
     };
   } catch (error) {
     console.error("Failed to fetch vault items:", error);
@@ -105,56 +133,88 @@ export async function createVaultItem(data: {
       return { success: false, error: "Unauthorized" };
     }
     const userId = session.user.id;
+    const input = parsed.data;
 
-    let customPasswordHash;
-    if (data.isCustomPassword && data.customPasswordPlaintext) {
-      const salt = await bcrypt.genSalt(10);
-      customPasswordHash = await bcrypt.hash(data.customPasswordPlaintext, salt);
+    const user = await User.findById(userId).select("preferences.vaultSettings").lean() as {
+      preferences?: { vaultSettings?: { lockedUntil?: Date | null } };
+    } | null;
+    const now = new Date();
+    if (user?.preferences?.vaultSettings?.lockedUntil && new Date(user.preferences.vaultSettings.lockedUntil) > now) {
+      const remainingSeconds = Math.ceil((new Date(user.preferences.vaultSettings.lockedUntil).getTime() - now.getTime()) / 1000);
+      return { success: false, error: `Vault locked. Please wait ${remainingSeconds}s.` };
     }
 
-    let finalEncryptedData = data.encryptedData;
-    let finalIv = data.iv;
-    let finalSalt = data.salt;
+    if (input.imageId) {
+      if (!isValidPublicId(input.imageId) || !(await verifyPublicIdOwnership(userId, input.imageId))) {
+        return { success: false, error: "Forbidden: invalid or unowned imageId" };
+      }
+    }
+    if (input.attachments?.length) {
+      for (const att of input.attachments) {
+        if (!isValidPublicId(att.publicId) || !(await verifyPublicIdOwnership(userId, att.publicId))) {
+          return { success: false, error: "Forbidden: invalid or unowned attachment publicId" };
+        }
+      }
+    }
 
-    // Server-side encryption if plaintext is provided (avoids needing password on client)
-    if (data.plaintextData) {
-      const vaultKey = deriveVaultKey(userId);
-      
+    const allocatedItemId = new mongoose.Types.ObjectId();
+    const isCustom = Boolean(input.isCustomPassword);
+    let customPasswordHash;
+    if (isCustom && input.customPasswordPlaintext) {
+      const salt = await bcrypt.genSalt(10);
+      customPasswordHash = await bcrypt.hash(input.customPasswordPlaintext, salt);
+    }
+
+    let finalEncryptedData = input.encryptedData;
+    let finalIv = input.iv;
+    let finalSalt = input.salt;
+    const keyVersion = isCustom ? 2 : 1;
+
+    // Server-side encryption if plaintext is provided
+    if (input.plaintextData) {
+      const encryptionKey = isCustom
+        ? deriveCustomItemKey(userId, allocatedItemId.toString())
+        : deriveVaultKey(userId);
+
       const saltBuffer = crypto.randomBytes(16);
       const ivBuffer = crypto.randomBytes(12);
-      
+
       // PBKDF2 to derive AES key exactly like client WebCrypto does
-      const keyBuffer = crypto.pbkdf2Sync(vaultKey, saltBuffer, 100000, 32, 'sha256');
-      
+      const keyBuffer = crypto.pbkdf2Sync(encryptionKey, saltBuffer, 100000, 32, 'sha256');
+
       const cipher = crypto.createCipheriv('aes-256-gcm', keyBuffer, ivBuffer);
-      const encryptedBuffer = Buffer.concat([cipher.update(data.plaintextData, 'utf8'), cipher.final()]);
+      const encryptedBuffer = Buffer.concat([cipher.update(input.plaintextData, 'utf8'), cipher.final()]);
       const authTag = cipher.getAuthTag();
-      
-      // WebCrypto appends the auth tag to the end of the ciphertext
+
       const finalCiphertext = Buffer.concat([encryptedBuffer, authTag]);
-      
+
       finalEncryptedData = finalCiphertext.toString('base64');
       finalIv = ivBuffer.toString('base64');
       finalSalt = saltBuffer.toString('base64');
     }
-    
-    // Create copy without plaintext/passwords
-    const { customPasswordPlaintext: _customPasswordPlaintext, plaintextData: _plaintextData, ...itemData } = data;
 
     const newItem = await VaultItem.create({
-      ...itemData,
-      title: itemData.title.trim(),
+      _id: allocatedItemId,
+      title: input.title,
+      category: input.category,
       encryptedData: finalEncryptedData,
       iv: finalIv,
       salt: finalSalt,
+      isCustomPassword: isCustom,
+      keyVersion,
       customPasswordHash,
-      imageUrl: itemData.imageUrl,
-      imageId: itemData.imageId,
-      attachments: itemData.attachments,
-      userId
+      imageUrl: input.imageUrl,
+      imageId: input.imageId,
+      attachments: input.attachments,
+      notes: input.notes,
+      website: input.website,
+      iconEmoji: input.iconEmoji,
+      userId,
     });
 
-    return { success: true, item: JSON.parse(JSON.stringify(newItem)) };
+    const safeItem = JSON.parse(JSON.stringify(newItem));
+    delete safeItem.customPasswordHash;
+    return { success: true, item: safeItem };
   } catch (error) {
     console.error("Failed to create vault item:", error);
     return { success: false, error: "Failed to create vault item" };
@@ -190,13 +250,18 @@ export async function updateVaultItem(id: string, data: {
       return { success: false, error: "Unauthorized" };
     }
     const userId = session.user.id;
+    const input = parsed.data;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return { success: false, error: "Item not found" };
+    }
 
     const oldItem = await VaultItem.findOne({ _id: id, userId });
     if (!oldItem) {
       return { success: false, error: "Item not found" };
     }
 
-    if (!data.verificationPassword) {
+    if (!input.verificationPassword) {
       return { success: false, error: "Password verification is required to save changes" };
     }
 
@@ -210,16 +275,24 @@ export async function updateVaultItem(id: string, data: {
 
     let isPasswordValid = false;
     if (oldItem.isCustomPassword && oldItem.customPasswordHash) {
-      isPasswordValid = await bcrypt.compare(data.verificationPassword, oldItem.customPasswordHash);
+      isPasswordValid = await bcrypt.compare(input.verificationPassword, oldItem.customPasswordHash);
     } else if (vSettings?.vaultPasswordHash) {
-      isPasswordValid = await bcrypt.compare(data.verificationPassword, vSettings.vaultPasswordHash);
+      isPasswordValid = await bcrypt.compare(input.verificationPassword, vSettings.vaultPasswordHash);
     } else if (user?.passwordHash) {
-      isPasswordValid = await bcrypt.compare(data.verificationPassword, user.passwordHash);
+      isPasswordValid = await bcrypt.compare(input.verificationPassword, user.passwordHash);
     }
 
     if (!isPasswordValid) {
       if (user) {
-        const currentFailed = (vSettings?.failedAttempts || 0) + 1;
+        const updatedUser = (await User.findOneAndUpdate(
+          { _id: userId },
+          { $inc: { "preferences.vaultSettings.failedAttempts": 1 } },
+          { returnDocument: "after" }
+        )
+          .select("preferences.vaultSettings.failedAttempts")
+          .lean()) as { preferences?: { vaultSettings?: { failedAttempts?: number } } } | null;
+
+        const currentFailed = updatedUser?.preferences?.vaultSettings?.failedAttempts || 1;
         const maxAttempts = vSettings?.maxFailedAttempts || 3;
         const lockoutSeconds = vSettings?.lockoutDurationSeconds || 30;
         if (currentFailed >= maxAttempts) {
@@ -235,16 +308,29 @@ export async function updateVaultItem(id: string, data: {
           );
           return { success: false, error: `Too many failed attempts. Vault locked for ${lockoutSeconds} seconds.` };
         }
-        await User.updateOne(
-          { _id: userId },
-          { $set: { "preferences.vaultSettings.failedAttempts": currentFailed } }
-        );
         return {
           success: false,
           error: `${oldItem.isCustomPassword ? "Incorrect custom password" : "Incorrect vault password"}. ${maxAttempts - currentFailed} attempts remaining.`,
         };
       }
       return { success: false, error: "Incorrect password. Changes were not saved." };
+    }
+
+    if (input.imageId && input.imageId !== oldItem.imageId) {
+      if (!isValidPublicId(input.imageId) || !(await verifyPublicIdOwnership(userId, input.imageId))) {
+        return { success: false, error: "Forbidden: invalid or unowned imageId" };
+      }
+    }
+    if (input.attachments?.length) {
+      const oldAttIds = new Set((oldItem.attachments || []).map((a: { publicId: string }) => a.publicId));
+      for (const att of input.attachments) {
+        if (
+          !oldAttIds.has(att.publicId) &&
+          (!isValidPublicId(att.publicId) || !(await verifyPublicIdOwnership(userId, att.publicId)))
+        ) {
+          return { success: false, error: "Forbidden: invalid or unowned attachment publicId" };
+        }
+      }
     }
 
     if (user && (vSettings?.failedAttempts || vSettings?.lockedUntil)) {
@@ -260,57 +346,64 @@ export async function updateVaultItem(id: string, data: {
     }
 
     let customPasswordHash = oldItem.customPasswordHash;
-    if (data.isCustomPassword === false) {
+    const effectiveIsCustom =
+      input.isCustomPassword !== undefined ? input.isCustomPassword : Boolean(oldItem.isCustomPassword);
+    let keyVersion = oldItem.keyVersion || 1;
+
+    if (input.isCustomPassword === false) {
       customPasswordHash = null;
-    } else if (data.isCustomPassword && data.customPasswordPlaintext) {
+      keyVersion = 1;
+    } else if (effectiveIsCustom && input.customPasswordPlaintext) {
       const salt = await bcrypt.genSalt(10);
-      customPasswordHash = await bcrypt.hash(data.customPasswordPlaintext, salt);
+      customPasswordHash = await bcrypt.hash(input.customPasswordPlaintext, salt);
     }
 
-    let finalEncryptedData = data.encryptedData || oldItem.encryptedData;
-    let finalIv = data.iv || oldItem.iv;
-    let finalSalt = data.salt || oldItem.salt;
+    let finalEncryptedData = input.encryptedData || oldItem.encryptedData;
+    let finalIv = input.iv || oldItem.iv;
+    let finalSalt = input.salt || oldItem.salt;
 
-    // Server-side encryption if plaintext is provided (avoids needing password on client)
-    if (data.plaintextData) {
-      const vaultKey = deriveVaultKey(userId);
-      
+    // Server-side encryption if plaintext is provided
+    if (input.plaintextData) {
+      const encryptionKey = effectiveIsCustom
+        ? deriveCustomItemKey(userId, oldItem._id.toString())
+        : deriveVaultKey(userId);
+      keyVersion = effectiveIsCustom ? 2 : 1;
+
       const saltBuffer = crypto.randomBytes(16);
       const ivBuffer = crypto.randomBytes(12);
-      
-      // PBKDF2 to derive AES key exactly like client WebCrypto does
-      const keyBuffer = crypto.pbkdf2Sync(vaultKey, saltBuffer, 100000, 32, 'sha256');
-      
+
+      const keyBuffer = crypto.pbkdf2Sync(encryptionKey, saltBuffer, 100000, 32, 'sha256');
+
       const cipher = crypto.createCipheriv('aes-256-gcm', keyBuffer, ivBuffer);
-      const encryptedBuffer = Buffer.concat([cipher.update(data.plaintextData, 'utf8'), cipher.final()]);
+      const encryptedBuffer = Buffer.concat([cipher.update(input.plaintextData, 'utf8'), cipher.final()]);
       const authTag = cipher.getAuthTag();
-      
-      // WebCrypto appends the auth tag to the end of the ciphertext
+
       const finalCiphertext = Buffer.concat([encryptedBuffer, authTag]);
-      
+
       finalEncryptedData = finalCiphertext.toString('base64');
       finalIv = ivBuffer.toString('base64');
       finalSalt = saltBuffer.toString('base64');
     }
 
     const updateFields: Record<string, unknown> = {
-      title: data.title !== undefined ? data.title.trim() : oldItem.title,
-      category: data.category ?? oldItem.category,
+      title: input.title !== undefined ? input.title.trim() : oldItem.title,
+      category: input.category ?? oldItem.category,
       encryptedData: finalEncryptedData,
       iv: finalIv,
       salt: finalSalt,
-      isCustomPassword: data.isCustomPassword !== undefined ? data.isCustomPassword : oldItem.isCustomPassword,
+      isCustomPassword: effectiveIsCustom,
+      keyVersion,
       customPasswordHash,
-      imageUrl: data.imageUrl !== undefined ? data.imageUrl : oldItem.imageUrl,
-      imageId: data.imageId !== undefined ? data.imageId : oldItem.imageId,
-      attachments: data.attachments !== undefined ? data.attachments : oldItem.attachments,
-      notes: data.notes !== undefined ? data.notes : oldItem.notes,
-      website: data.website !== undefined ? data.website : oldItem.website,
-      iconEmoji: data.iconEmoji !== undefined ? data.iconEmoji : oldItem.iconEmoji,
+      imageUrl: input.imageUrl !== undefined ? input.imageUrl : oldItem.imageUrl,
+      imageId: input.imageId !== undefined ? input.imageId : oldItem.imageId,
+      attachments: input.attachments !== undefined ? input.attachments : oldItem.attachments,
+      notes: input.notes !== undefined ? input.notes : oldItem.notes,
+      website: input.website !== undefined ? input.website : oldItem.website,
+      iconEmoji: input.iconEmoji !== undefined ? input.iconEmoji : oldItem.iconEmoji,
     };
 
     const updateQuery: Record<string, unknown> = { $set: updateFields };
-    if (data.isCustomPassword === false) {
+    if (input.isCustomPassword === false) {
       updateQuery.$unset = { customPasswordHash: 1 };
       delete updateFields.customPasswordHash;
     }
@@ -319,10 +412,16 @@ export async function updateVaultItem(id: string, data: {
       { _id: id, userId },
       updateQuery,
       { returnDocument: "after" }
-    ).lean();
+    )
+      .select("-customPasswordHash")
+      .lean();
 
     if (!updatedItem) {
       return { success: false, error: "Item not found" };
+    }
+
+    if (oldItem.imageId && oldItem.imageId !== updatedItem.imageId) {
+      deleteVaultImage(oldItem.imageId).catch(console.error);
     }
 
     if (oldItem && updatedItem && oldItem.attachments) {
@@ -340,7 +439,7 @@ export async function updateVaultItem(id: string, data: {
   }
 }
 
-export async function deleteVaultItem(id: string) {
+export async function deleteVaultItem(id: string, verificationPassword?: string) {
   try {
     await dbConnect();
     const session = await getServerSession(authOptions);
@@ -350,10 +449,35 @@ export async function deleteVaultItem(id: string) {
     const userId = session.user.id;
     const item = await VaultItem.findOne({ _id: id, userId });
     if (!item) return { success: false, error: "Item not found" };
+
+    if (!verificationPassword) {
+      return { success: false, error: "Password verification is required to delete vault items" };
+    }
+
+    const user = await User.findById(userId).select("passwordHash preferences.vaultSettings");
+    const vSettings = user?.preferences?.vaultSettings;
+    const now = new Date();
+    if (vSettings?.lockedUntil && new Date(vSettings.lockedUntil) > now) {
+      const remainingSeconds = Math.ceil((new Date(vSettings.lockedUntil).getTime() - now.getTime()) / 1000);
+      return { success: false, error: `Vault locked. Please wait ${remainingSeconds}s.` };
+    }
+
+    let isPasswordValid = false;
+    if (item.isCustomPassword && item.customPasswordHash) {
+      isPasswordValid = await bcrypt.compare(verificationPassword, item.customPasswordHash);
+    } else if (vSettings?.vaultPasswordHash) {
+      isPasswordValid = await bcrypt.compare(verificationPassword, vSettings.vaultPasswordHash);
+    } else if (user?.passwordHash) {
+      isPasswordValid = await bcrypt.compare(verificationPassword, user.passwordHash);
+    }
+
+    if (!isPasswordValid) {
+      return { success: false, error: "Incorrect password. Deletion denied." };
+    }
+
     const { moveToTrash } = await import("@/actions/trash.actions");
     const res = await moveToTrash("VaultItem", id);
     if (!res.success) return { success: false, error: res.error };
-    
 
     return { success: true };
   } catch (error) {

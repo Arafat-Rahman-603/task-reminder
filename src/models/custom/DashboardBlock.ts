@@ -16,6 +16,7 @@ export type BlockType =
 export interface IDashboardBlock extends Document {
   sectionId: string;
   userId: Types.ObjectId;
+  workspaceId?: Types.ObjectId | null;
   type: BlockType;
   title?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -35,6 +36,7 @@ export interface IDashboardBlock extends Document {
 const DashboardBlockSchema: Schema = new Schema({
   sectionId: { type: String, required: true, index: true },
   userId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  workspaceId: { type: Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true },
   type: { 
     type: String, 
     enum: [

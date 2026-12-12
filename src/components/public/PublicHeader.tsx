@@ -23,7 +23,7 @@ export function PublicHeader() {
               <Link href="/features" className="text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.05] px-3 py-1.5 rounded-lg transition-colors">
                 Features
               </Link>
-              <Link href="#how-it-works" className="text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.05] px-3 py-1.5 rounded-lg transition-colors">
+              <Link href="/#how-it-works" className="text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.05] px-3 py-1.5 rounded-lg transition-colors">
                 How it works
               </Link>
               <Link href="/security" className="text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.05] px-3 py-1.5 rounded-lg transition-colors">
@@ -75,7 +75,7 @@ export function PublicHeader() {
           <Link href="/features" onClick={() => setMobileMenuOpen(false)} className="block text-sm font-medium text-slate-300 hover:text-white py-1.5">
             Features
           </Link>
-          <Link href="#how-it-works" onClick={() => setMobileMenuOpen(false)} className="block text-sm font-medium text-slate-300 hover:text-white py-1.5">
+          <Link href="/#how-it-works" onClick={() => setMobileMenuOpen(false)} className="block text-sm font-medium text-slate-300 hover:text-white py-1.5">
             How it works
           </Link>
           <Link href="/security" onClick={() => setMobileMenuOpen(false)} className="block text-sm font-medium text-slate-300 hover:text-white py-1.5">

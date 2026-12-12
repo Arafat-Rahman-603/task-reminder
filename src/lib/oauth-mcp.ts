@@ -5,6 +5,7 @@ import dbConnect from "@/lib/db";
 import type { IMcpKeyScopes } from "@/models/McpApiKey";
 import { normalizeMcpScopes } from "@/lib/mcp-scopes";
 import { OAuthClient } from "@/models/OAuthClient";
+import { assertSafeOutboundUrl } from "@/lib/security-server";
 
 export interface ResolvedOAuthClient {
   clientId: string;
@@ -34,12 +35,16 @@ export const OAUTH_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
  * Resolve the public origin (scheme + host) for OAuth discovery and WWW-Authenticate headers.
  */
 export function resolvePublicOrigin(req: NextRequest): string {
-  const forwardedHost = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
-  const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
-
-  if (forwardedHost) {
-    const proto = forwardedProto || "https";
-    return `${proto}://${forwardedHost}`.replace(/\/+$/, "");
+  const configured = (process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_APP_URL || "").trim();
+  if (configured) {
+    try {
+      const parsedEnv = new URL(configured);
+      if (parsedEnv.hostname !== "localhost" && parsedEnv.hostname !== "127.0.0.1") {
+        return parsedEnv.origin.replace(/\/+$/, "");
+      }
+    } catch {
+      // ignore invalid env URL
+    }
   }
 
   try {
@@ -52,12 +57,12 @@ export function resolvePublicOrigin(req: NextRequest): string {
   }
 
   const host = req.headers.get("host")?.trim();
-  if (host) {
+  if (host && /^[a-zA-Z0-9.-]+(:\d+)?$/.test(host)) {
     const isLocal = host.startsWith("localhost") || host.startsWith("127.0.0.1");
     return `${isLocal ? "http" : "https"}://${host}`.replace(/\/+$/, "");
   }
 
-  return (process.env.NEXTAUTH_URL || "http://localhost:3000").replace(/\/+$/, "");
+  return (configured || "http://localhost:3000").replace(/\/+$/, "");
 }
 
 /**
@@ -87,7 +92,10 @@ export function isValidOAuthRedirectUri(uri: string): boolean {
  * Normalize raw OAuth scope strings into valid Manageo scope tokens.
  */
 export function normalizeScopeTokens(rawScope?: string | null): string[] {
-  const source = rawScope?.trim() || DEFAULT_OAUTH_SCOPE;
+  const source = rawScope?.trim() || "";
+  if (!source) {
+    return DEFAULT_OAUTH_SCOPE.split(" ");
+  }
   const supported = new Set<string>(OAUTH_SCOPES_SUPPORTED);
   const tokens = source
     .split(/[\s,]+/)
@@ -95,7 +103,7 @@ export function normalizeScopeTokens(rawScope?: string | null): string[] {
     .filter((token) => token.length > 0 && supported.has(token));
 
   if (tokens.length === 0) {
-    return DEFAULT_OAUTH_SCOPE.split(" ");
+    return ["mcp:read"];
   }
 
   return Array.from(new Set(tokens));
@@ -134,8 +142,9 @@ export function parseOAuthScopes(rawScope?: string | null): {
 /**
  * Format IMcpKeyScopes back into canonical OAuth scope string.
  */
-export function formatOAuthScopes(scopes: IMcpKeyScopes, includeOffline = true): string {
-  const tokens: string[] = ["mcp:tools"];
+export function formatOAuthScopes(scopes: IMcpKeyScopes, includeOffline = false): string {
+  const tokens: string[] = [];
+  if (scopes.read && scopes.write) tokens.push("mcp:tools");
   if (scopes.read) tokens.push("mcp:read");
   if (scopes.write) tokens.push("mcp:write");
   if (scopes.delete) tokens.push("mcp:delete");
@@ -312,6 +321,7 @@ export async function resolveOAuthClient(
   }
 
   try {
+    await assertSafeOutboundUrl(clientId, { requireHttps: true });
     const res = await fetch(clientId, {
       headers: { Accept: "application/json" },
       redirect: "error",

@@ -20,11 +20,26 @@ export default async function SupportAgentPage() {
   // @ts-ignore
   const userId = session.user.id;
   await dbConnect();
-  const user = await User.findById(userId)
-    .select("isPlatformAdmin isSupportTeam name email")
-    .lean();
+  const user = (await User.findById(userId)
+    .select("isPlatformAdmin isSupportTeam name email isSuspended accountStatus status")
+    .lean()) as {
+    isPlatformAdmin?: boolean;
+    isSupportTeam?: boolean;
+    isSuspended?: boolean;
+    accountStatus?: string;
+    status?: string;
+  } | null;
 
-  if (!user || (!user.isPlatformAdmin && !user.isSupportTeam)) {
+  if (
+    !user ||
+    user.isSuspended ||
+    user.accountStatus === "suspended" ||
+    user.status === "suspended"
+  ) {
+    redirect("/login");
+  }
+
+  if (!user.isPlatformAdmin && !user.isSupportTeam) {
     redirect("/dashboard/support");
   }
 

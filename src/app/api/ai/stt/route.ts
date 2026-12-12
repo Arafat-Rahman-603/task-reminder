@@ -6,6 +6,8 @@ import PlatformAiConfig from "@/models/PlatformAiConfig";
 import User from "@/models/User";
 import { decryptServerSecret } from "@/lib/server-crypto";
 import { createGeminiClient } from "@/lib/ai/gemini-client";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
+import { isActiveAiUser } from "@/lib/ai/auth-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -81,6 +83,16 @@ export async function GET() {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
+    const rate = checkCommRateLimit(`ai-stt:${session.user.id}`, 30, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json({ error: "Too many transcription requests" }, { status: 429 });
+    }
+
+    await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ available: false, provider: null, error: "Account is suspended or inactive" }, { status: 403 });
+    }
+
     const cred = await resolveSttCredential(session.user.id);
     return NextResponse.json({
       available: Boolean(cred),
@@ -97,6 +109,16 @@ export async function POST(req: NextRequest) {
     const session = await getServerSession(authOptions);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rate = checkCommRateLimit(`ai-stt:${session.user.id}`, 30, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json({ error: "Too many transcription requests" }, { status: 429 });
+    }
+
+    await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
     }
 
     const cred = await resolveSttCredential(session.user.id);

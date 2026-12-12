@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Types } from "mongoose";
+import type { ChatThemeConfig } from "@/lib/comm/chat-themes";
 
 export interface IChatParticipant {
   userId: Types.ObjectId;
@@ -7,6 +8,8 @@ export interface IChatParticipant {
   lastReadAt: Date;
   muted: boolean;
   pinned: boolean;
+  archived?: boolean;
+  hiddenAt?: Date | null;
 }
 
 export interface IChatLastMessage {
@@ -39,6 +42,7 @@ export interface IChatConversation extends Document {
   name?: string;
   description?: string;
   avatarColor?: string;
+  chatTheme?: ChatThemeConfig;
   workspaceId?: Types.ObjectId;
   isWorkspaceChannel?: boolean;
   groupPermissions?: IGroupPermissions;
@@ -49,6 +53,8 @@ export interface IChatConversation extends Document {
   participants: IChatParticipant[];
   lastMessage?: IChatLastMessage;
   lastMessageAt: Date;
+  disappearingMessagesSeconds?: number;
+  isEncrypted?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -61,6 +67,8 @@ const ChatParticipantSchema = new Schema<IChatParticipant>(
     lastReadAt: { type: Date, default: Date.now },
     muted: { type: Boolean, default: false },
     pinned: { type: Boolean, default: false },
+    archived: { type: Boolean, default: false },
+    hiddenAt: { type: Date, default: null },
   },
   { _id: false }
 );
@@ -88,6 +96,38 @@ const ChatConversationSchema = new Schema<IChatConversation>(
     name: { type: String, trim: true, maxlength: 100 },
     description: { type: String, trim: true, maxlength: 300 },
     avatarColor: { type: String, default: "#6366f1" },
+    chatTheme: {
+      type: {
+        preset: {
+          type: String,
+          enum: [
+            "default",
+            "ocean",
+            "emerald",
+            "sunset",
+            "rose",
+            "violet",
+            "amber",
+            "midnight",
+            "custom",
+          ],
+          default: "default",
+        },
+        outgoingBg: { type: String, trim: true, maxlength: 16 },
+        outgoingBgEnd: { type: String, trim: true, maxlength: 16 },
+        outgoingText: { type: String, trim: true, maxlength: 16 },
+        wallpaper: { type: String, trim: true, maxlength: 16 },
+        wallpaperSecondary: { type: String, trim: true, maxlength: 16 },
+        pattern: {
+          type: String,
+          enum: ["dots", "grid", "waves", "none"],
+          default: "dots",
+        },
+        accent: { type: String, trim: true, maxlength: 16 },
+      },
+      default: undefined,
+      _id: false,
+    },
     workspaceId: { type: Schema.Types.ObjectId, ref: "Workspace", index: true },
     isWorkspaceChannel: { type: Boolean, default: false },
     groupPermissions: {
@@ -134,6 +174,8 @@ const ChatConversationSchema = new Schema<IChatConversation>(
     participants: { type: [ChatParticipantSchema], required: true },
     lastMessage: { type: ChatLastMessageSchema, default: undefined },
     lastMessageAt: { type: Date, default: Date.now, index: true },
+    disappearingMessagesSeconds: { type: Number, default: 0, min: 0, max: 604800 },
+    isEncrypted: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

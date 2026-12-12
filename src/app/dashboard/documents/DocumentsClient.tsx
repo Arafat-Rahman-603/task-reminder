@@ -161,11 +161,10 @@ export default function DocumentsClient({
       if (!uploadTitle) {
         setUploadTitle(nameWithoutExt);
       }
-      if (file.type.startsWith("image/")) {
-        setFilePreviewUrl(URL.createObjectURL(file));
-      } else {
-        setFilePreviewUrl(null);
-      }
+      setFilePreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
+      });
     }
   };
 
@@ -205,7 +204,10 @@ export default function DocumentsClient({
 
     // Reset form and close modal immediately so user can freely navigate and do other work!
     setSelectedFile(null);
-    setFilePreviewUrl(null);
+    setFilePreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     setUploadTitle("");
     setUploadCategory("General");
     setUploadNotes("");

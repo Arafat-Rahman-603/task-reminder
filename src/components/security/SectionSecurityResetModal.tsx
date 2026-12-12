@@ -163,7 +163,7 @@ export function SectionSecurityResetModal({
           </div>
         ) : (
           <form onSubmit={handleResetPassword} className="mt-4 space-y-3.5">
-            <div className="p-3 rounded-xl bg-stitch-primary/10 border border-stitch-primary/20 text-[11px] text-slate-300">
+            <div className="p-3 rounded-xl bg-stitch-primary/10 border border-stitch-primary/20 text-[11px] text-on-surface">
               📬 Verification code dispatched! If you cannot find it in your inbox, <strong>please check your Spam or Junk folder</strong>.
             </div>
             <div>

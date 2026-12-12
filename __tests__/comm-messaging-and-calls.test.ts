@@ -418,7 +418,7 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
           attachments: [
             {
               url: "https://res.cloudinary.com/demo/image/upload/v1/doc.png",
-              publicId: "manageo-chat/doc-123",
+              publicId: `manageo/chat/${alice._id}/doc-123`,
               resourceType: "image",
               originalFilename: "spec.png",
             },
@@ -519,7 +519,7 @@ describe("Messages, Real-time SSE Hub, WebRTC Calls & Meet Suite", () => {
       );
       expect(delM3.status).toBe(200);
       expect(mockCloudinaryDestroy).toHaveBeenCalledWith(
-        "manageo-chat/doc-123",
+        `manageo/chat/${alice._id}/doc-123`,
         expect.objectContaining({ resource_type: expect.any(String), type: "authenticated" })
       );
 

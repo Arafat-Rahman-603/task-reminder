@@ -23,6 +23,7 @@ import {
   markTicketReadByUser,
 } from "@/actions/ticket.actions";
 import { formatDate, formatTime } from "@/lib/dateUtils";
+import { sanitizeHref } from "@/lib/security-utils";
 import InstantSupportAssistant, {
   type EscalatedTicketDraft,
 } from "@/components/support/InstantSupportAssistant";
@@ -570,7 +571,7 @@ export default function SupportClient({
                             {msg.attachments.map((att: SupportAny, attIdx: number) => (
                               <a
                                 key={attIdx}
-                                href={att.url}
+                                href={sanitizeHref(att.url) || "#"}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant/40 text-stitch-primary hover:underline text-[10px]"

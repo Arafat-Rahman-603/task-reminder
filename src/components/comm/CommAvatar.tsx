@@ -13,7 +13,7 @@ interface CommAvatarProps {
   name: string;
   userId?: string;
   avatarUrl?: string | null;
-  size?: "xs" | "sm" | "md" | "lg" | "xl";
+  size?: "xxs" | "xs" | "sm" | "md" | "lg" | "xl";
   shape?: "circle" | "squircle";
   online?: boolean;
   isGroup?: boolean;
@@ -21,6 +21,7 @@ interface CommAvatarProps {
 }
 
 const SIZE_CLASSES: Record<NonNullable<CommAvatarProps["size"]>, string> = {
+  xxs: "h-4 w-4 text-[8px]",
   xs: "h-7 w-7 text-[10px]",
   sm: "h-9 w-9 text-xs",
   md: "h-11 w-11 text-sm",
@@ -29,6 +30,7 @@ const SIZE_CLASSES: Record<NonNullable<CommAvatarProps["size"]>, string> = {
 };
 
 const DOT_CLASSES: Record<NonNullable<CommAvatarProps["size"]>, string> = {
+  xxs: "h-1.5 w-1.5 border",
   xs: "h-2 w-2 border",
   sm: "h-2.5 w-2.5 border-2",
   md: "h-3 w-3 border-2",
@@ -160,7 +162,8 @@ export function CommAvatar({
   isGroup = false,
   className = "",
 }: CommAvatarProps) {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const imgFailed = Boolean(avatarUrl && failedUrl === avatarUrl);
 
   const radiusClass =
     shape === "squircle"
@@ -193,7 +196,7 @@ export function CommAvatar({
           <img
             src={effectiveUrl}
             alt={name}
-            onError={() => setImgFailed(true)}
+            onError={() => setFailedUrl(avatarUrl || null)}
             className="h-full w-full object-cover"
           />
         )}

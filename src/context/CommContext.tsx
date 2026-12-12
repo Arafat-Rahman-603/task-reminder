@@ -78,6 +78,13 @@ interface CommContextValue {
   commSettings: CommSettingsDTO;
   updateCommSettings: (patch: Partial<CommSettingsDTO>) => Promise<void>;
   setCommSettingsLocal: (next: CommSettingsDTO) => void;
+  floatingChatEnabled: boolean;
+  setFloatingChatEnabled: (enabled: boolean) => void;
+  floatingChatOpen: boolean;
+  floatingChatConversationId: string | null;
+  floatingChatSelectionNonce: number;
+  openFloatingChat: (conversationId?: string) => void;
+  closeFloatingChat: () => void;
   activeIncidentCall: AiIncidentCallDTO | null;
   acknowledgeIncident: (incidentId: string) => Promise<void>;
   resolveIncident: (incidentId: string) => Promise<void>;
@@ -175,14 +182,19 @@ export function CommProvider({
   >([]);
   const [browserNotificationPermission, setBrowserNotificationPermission] = useState<
     NotificationPermission | "unsupported"
-  >(() =>
-    typeof window !== "undefined" && "Notification" in window
-      ? Notification.permission
-      : "unsupported"
-  );
-  const [commSettings, setCommSettings] = useState<CommSettingsDTO>(() =>
-    commRingtone.getConfig()
-  );
+  >("unsupported");
+  const [commSettings, setCommSettings] = useState<CommSettingsDTO>({
+    ringtone: "manageo_chime",
+    ringtoneVolume: 0.9,
+    muteMessageChime: false,
+  });
+  const [floatingChatEnabled, setFloatingChatEnabledState] = useState(true);
+  const [floatingChatOpen, setFloatingChatOpen] = useState(false);
+  const [floatingChatConversationId, setFloatingChatConversationId] = useState<
+    string | null
+  >(null);
+  const [floatingChatSelectionNonce, setFloatingChatSelectionNonce] = useState(0);
+  const toastTimersRef = useRef<Set<number>>(new Set());
   const [activeIncidentCall, setActiveIncidentCall] =
     useState<AiIncidentCallDTO | null>(null);
 
@@ -203,6 +215,30 @@ export function CommProvider({
 
   const setActiveConversationId = useCallback((id: string | null) => {
     activeConversationIdRef.current = id;
+  }, []);
+
+  const setFloatingChatEnabled = useCallback((enabled: boolean) => {
+    setFloatingChatEnabledState(enabled);
+    if (!enabled) setFloatingChatOpen(false);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem("manageo_floating_chat_enabled", enabled ? "1" : "0");
+      } catch {
+        // ignore storage error
+      }
+    }
+  }, []);
+
+  const openFloatingChat = useCallback((conversationId?: string) => {
+    if (conversationId) {
+      setFloatingChatConversationId(conversationId);
+      setFloatingChatSelectionNonce((n) => n + 1);
+    }
+    setFloatingChatOpen(true);
+  }, []);
+
+  const closeFloatingChat = useCallback(() => {
+    setFloatingChatOpen(false);
   }, []);
 
   const dismissMessageToast = useCallback((id: string) => {
@@ -237,6 +273,15 @@ export function CommProvider({
       }
       activeOsCallNotificationsRef.current.delete(callId);
     }
+    if (typeof navigator !== "undefined" && navigator.serviceWorker?.getRegistration) {
+      void navigator.serviceWorker
+        .getRegistration()
+        .then((reg) => reg?.getNotifications({ tag: `comm-call-${callId}` }))
+        .then((list) => {
+          list?.forEach((n) => n.close());
+        })
+        .catch(() => {});
+    }
   }, []);
 
   const showOsNotification = useCallback(
@@ -253,11 +298,58 @@ export function CommProvider({
         return;
       }
       const { url, ...restOptions } = options;
-      const payload: NotificationOptions = {
+      const payload: NotificationOptions & { vibrate?: number[]; renotify?: boolean } = {
         icon: "/icon-192x192.png",
-        badge: "/icon-192x192.png",
+        badge: "/monochrome-icon.png",
+        renotify: true,
+        silent: false,
+        vibrate: callIdKey ? [400, 200, 400, 200, 400] : [200, 100, 200],
         ...restOptions,
       };
+      if (typeof navigator !== "undefined" && navigator.serviceWorker?.getRegistration) {
+        void navigator.serviceWorker
+          .getRegistration()
+          .then((reg) => {
+            if (reg) {
+              return reg.showNotification(title, {
+                ...payload,
+                data: url ? { url } : undefined,
+              } as NotificationOptions);
+            }
+            const notif = new Notification(title, payload);
+            if (callIdKey) {
+              closeOsCallNotification(callIdKey);
+              activeOsCallNotificationsRef.current.set(callIdKey, notif);
+              notif.onclose = () => {
+                activeOsCallNotificationsRef.current.delete(callIdKey);
+              };
+            }
+            notif.onclick = () => {
+              try {
+                window.focus();
+                notif.close();
+                if (url) {
+                  window.location.assign(url);
+                }
+              } catch {
+                // Ignore focus error
+              }
+            };
+          })
+          .catch(() => {
+            try {
+              const notif = new Notification(title, payload);
+              notif.onclick = () => {
+                window.focus();
+                notif.close();
+                if (url) window.location.assign(url);
+              };
+            } catch {
+              // Ignore fallback error
+            }
+          });
+        return;
+      }
       try {
         const notif = new Notification(title, payload);
         if (callIdKey) {
@@ -279,19 +371,7 @@ export function CommProvider({
           }
         };
       } catch {
-        // Fallback for browsers (e.g. Android Chrome) that require ServiceWorkerRegistration.showNotification
-        if (typeof navigator !== "undefined" && navigator.serviceWorker?.getRegistration) {
-          void navigator.serviceWorker
-            .getRegistration()
-            .then((reg) => {
-              if (!reg) return;
-              return reg.showNotification(title, {
-                ...payload,
-                data: url ? { url } : undefined,
-              });
-            })
-            .catch(() => {});
-        }
+        // Notification API blocked
       }
     },
     [closeOsCallNotification]
@@ -562,6 +642,23 @@ export function CommProvider({
     [currentUser.id, syncServerMedia]
   );
 
+  // Hydrate browser-only notification permission, local ringtone config, floating chat preference, and unlock audio on first gesture
+  useEffect(() => {
+    if (typeof window !== "undefined" && "Notification" in window) {
+      setBrowserNotificationPermission(Notification.permission);
+    }
+    setCommSettings(commRingtone.getConfig());
+    commRingtone.installUnlockListeners();
+    if (typeof window !== "undefined") {
+      try {
+        const stored = window.localStorage.getItem("manageo_floating_chat_enabled");
+        if (stored === "0") setFloatingChatEnabledState(false);
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   // Initial unread count, comm preferences & ICE/TURN config prefetch
   useEffect(() => {
     let cancelled = false;
@@ -601,6 +698,10 @@ export function CommProvider({
 
     return () => {
       cancelled = true;
+      for (const t of toastTimersRef.current) {
+        window.clearTimeout(t);
+      }
+      toastTimersRef.current.clear();
     };
   }, []);
 
@@ -636,11 +737,13 @@ export function CommProvider({
               }
               const previewText =
                 ev.message.content ||
-                (ev.message.viewOnce
-                  ? "Sent a view-once photo"
-                  : ev.message.attachments?.length
-                    ? "Sent an attachment"
-                    : "New message");
+                (ev.message.encryptedContent
+                  ? "🔒 Encrypted message"
+                  : ev.message.viewOnce
+                    ? "Sent a view-once photo"
+                    : ev.message.attachments?.length
+                      ? "Sent an attachment"
+                      : "New message");
 
               const toastItem: IncomingMessageToastItem = {
                 id: ev.message.id,
@@ -655,16 +758,22 @@ export function CommProvider({
                 const withoutDup = prev.filter((t) => t.id !== toastItem.id);
                 return [toastItem, ...withoutDup].slice(0, 3);
               });
-              window.setTimeout(() => {
+              setFloatingChatConversationId((prev) => prev || ev.conversationId);
+              const timerId = window.setTimeout(() => {
+                toastTimersRef.current.delete(timerId);
                 setIncomingMessageToasts((prev) =>
                   prev.filter((t) => t.id !== toastItem.id)
                 );
               }, 7000);
+              toastTimersRef.current.add(timerId);
 
-              if (isTabHidden) {
+              const isUnfocused =
+                typeof document !== "undefined" &&
+                (document.hidden || !document.hasFocus());
+              if (isUnfocused) {
                 showOsNotification(ev.message.senderName, {
                   body: previewText,
-                  tag: `manageo-msg-${ev.conversationId}`,
+                  tag: `comm-msg-${ev.conversationId}`,
                   url: `/dashboard/messages?chat=${encodeURIComponent(ev.conversationId)}`,
                 });
               }
@@ -686,12 +795,15 @@ export function CommProvider({
           if (curActive) break;
           setIncomingCall(ev.call);
           commRingtone.startIncomingRingtone();
-          if (typeof document !== "undefined" && document.hidden) {
+          if (
+            typeof document !== "undefined" &&
+            (document.hidden || !document.hasFocus())
+          ) {
             showOsNotification(
               `Incoming ${ev.call.mode === "video" ? "Video" : "Voice"} Call`,
               {
                 body: `${ev.call.hostName} is calling you on Manageo`,
-                tag: `manageo-call-${ev.call.callId}`,
+                tag: `comm-call-${ev.call.callId}`,
                 requireInteraction: true,
                 url: "/dashboard/messages",
               },
@@ -836,6 +948,7 @@ export function CommProvider({
         case "call:kicked": {
           if (activeCallRef.current?.callId === ev.callId) {
             setCallError(ev.reason || "You were removed from the call by the host.");
+            activeCallRef.current = null;
             setActiveCall(null);
             cleanupRtcResources();
           }
@@ -1693,6 +1806,13 @@ export function CommProvider({
         commSettings,
         updateCommSettings,
         setCommSettingsLocal,
+        floatingChatEnabled,
+        setFloatingChatEnabled,
+        floatingChatOpen,
+        floatingChatConversationId,
+        floatingChatSelectionNonce,
+        openFloatingChat,
+        closeFloatingChat,
         activeIncidentCall,
         acknowledgeIncident,
         resolveIncident,

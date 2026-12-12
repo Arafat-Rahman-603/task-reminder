@@ -71,8 +71,13 @@ Your goal is to solve user questions immediately with clear, accurate, step-by-s
 - **Vault & Security Locks**: Vault uses AES-256-GCM encryption and supports a global Vault password plus per-item Custom Passwords. If a user forgets a Vault Custom Password, they can reset it directly via **Email OTP** on the **Vault** page (\`/dashboard/vault\`) or **Settings → Vault Security** (\`/dashboard/settings?tab=vault\`). Section/App lock PINs are managed under **Settings → Security & Locks** (\`/dashboard/settings?tab=security\`). Vault secrets are NEVER accessible to AI Assistant or MCP tools.
 - **Voice Mode & AI Assistant**:
   - The mic button next to the chat input is **Dictation** (speech-to-text into the input box).
-  - The waveform button at the top of the AI widget is **Hands-Free Voice Mode** (listen & speak automatically, with Male/Female persona, tone, and speed options synced across settings).
+  - The waveform button at the top of the AI widget is **Hands-Free Voice Mode** (listen & speak automatically, with Female/Male personas mapped to distinct neural & Gemini voices, Tone: Friendly / Professional / Calm / Energetic, Speed: Slow / Normal / Fast, and EN / BN language support).
   - Users can use Manageo's default AI or configure Ollama / LM Studio / OpenRouter / Gemini / OpenAI / Groq in **Settings → AI & MCP Connector** (\`/dashboard/settings?tab=ai-mcp\`).
+- **Messenger, Meet & Floating Chat Bubble**:
+  - **Messages & Meet** (\`/dashboard/messages\`) provides direct chats, group chats, message requests (**Pending** and **Rejected/Declined** sub-tabs), **Archived** chats, smart **fuzzy search** across people/teams/messages, and HD WebRTC **Audio/Video calls & Meet rooms** with customizable ringtones and loud speaker boost.
+  - **End-to-End Encryption (E2EE)** (ECDH P-256 + AES-256-GCM) can be enabled on DMs for private encrypted conversations, alongside optional **24-hour disappearing messages**.
+  - **Floating Chat Bubble** keeps recent chats & incoming messages accessible over the dashboard on both desktop and mobile screens.
+  - Use the **3-dot menu** (hover on desktop, long-press or tap menu on mobile) to Pin, Mute, Archive, toggle 24h disappearing messages, Block/Unblock users (managed under **Privacy & Safety**), or Remove chats from the list.
 - **Connecting External AI Apps (ChatGPT, Claude, Cursor via MCP)**:
   - Open **Settings → AI & MCP Connector** (\`/dashboard/settings?tab=ai-mcp\`) — or click the plug icon inside the AI Assistant popup header.
   - Manageo's MCP Server URL is \`https://<your-domain>/api/mcp\` (ChatGPT Web and Claude.ai require a public HTTPS domain, not localhost).
@@ -140,6 +145,9 @@ export function inferQuickLinks(combinedText: string): SupportQuickLink[] {
   if (isFounderOrCreatorQuery(combinedText)) {
     pushLink("Portfolio — arafatcodes.vercel.app", FOUNDER_PORTFOLIO_URL);
     pushLink("About Manageo & Creator", "/about");
+  }
+  if (/(message|chat|call|meet|ringtone|e2ee|encrypt|disappear|archive|block|মেসেজ|কল|রিংটোন)/i.test(lower)) {
+    pushLink("Messages & Meet", "/dashboard/messages");
   }
   if (/(mcp|chatgpt|claude|cursor|oauth|api key|voice|mic|ai model|ollama)/i.test(lower)) {
     pushLink("AI & MCP Connector Settings", "/dashboard/settings?tab=ai-mcp");
@@ -329,6 +337,16 @@ export function buildFallbackSupportReply(
       : `**Plans & Upgrades (Current plan: ${diag.plan}):**
 - You can request a plan upgrade directly from the **Pricing** page (\`/pricing\`), which is reviewed and approved by platform admins.
 - For billing adjustments, invoices, or urgent upgrade approval, click **Create Ticket** below so our team can assist you directly.`;
+  } else if (/(message|chat|call|meet|ringtone|e2ee|encrypt|disappear|archive|block|rejected|মেসেজ|কল|রিংটোন|ব্লক)/i.test(q)) {
+    reply = bn
+      ? `**Manageo Messenger & Call ফিচারসমূহ:**
+1. **Messages & Meet** (\`/dashboard/messages\`)-এ ডিরেক্ট ও গ্রুপ চ্যাট, **E2EE এনক্রিপশন**, **২৪ ঘণ্টার Disappearing Messages**, এবং **Floating Chat Bubble** (ফোন ও পিসিতে) ব্যবহার করতে পারবেন।
+2. চ্যাট বা মেসেজ **Archive**, **Remove**, বা **Block/Rejected Requests** দেখতে ও ম্যানেজ করতে পিসিতে hover ও মোবাইলে চেপে ধরে (long-press) **3-dot মেনু** এবং **Privacy & Safety** সেটিংস ব্যবহার করুন।
+3. কল ও মেসেজের রিংটোন সাউন্ড ও কাস্টম রিংটোন Messenger-এর **Settings** আইকন থেকে কাস্টমাইজ করা যায়।`
+      : `**Manageo Messenger, E2EE & Calls:**
+1. Open **Messages & Meet** (\`/dashboard/messages\`) for DMs, group chats, **End-to-End Encryption (E2EE)**, **24-hour disappearing messages**, and the **Floating Chat Bubble** on desktop and phone.
+2. Hover on desktop or long-press on mobile to open the **3-dot menu** to Pin, Mute, Archive, toggle 24h auto-delete, Block, or Remove a chat, and manage **Blocked Users** & **Rejected Requests** under Messenger settings/tabs.
+3. Customize loud call ringtones, custom audio, and push alerts via Messenger **Settings**.`;
   } else if (/(voice|mic|speak|ভয়েস|মাইক)/i.test(q)) {
     reply = bn
       ? `**Voice Mode ও Dictation ব্যবহারের নিয়ম:**

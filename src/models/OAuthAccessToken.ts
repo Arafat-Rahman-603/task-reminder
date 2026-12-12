@@ -20,12 +20,11 @@ export interface IOAuthAccessToken extends Document {
 
 const OAuthAccessTokenSchema = new Schema<IOAuthAccessToken>(
   {
-    tokenHash: { type: String, required: true, unique: true, index: true },
+    tokenHash: { type: String, required: true, unique: true },
     refreshTokenHash: {
       type: String,
       unique: true,
       sparse: true,
-      index: true,
       default: undefined,
     },
     clientId: { type: String, required: true, index: true },
@@ -61,6 +60,8 @@ const OAuthAccessTokenSchema = new Schema<IOAuthAccessToken>(
   },
   { timestamps: true }
 );
+
+OAuthAccessTokenSchema.index({ refreshExpiresAt: 1 }, { expireAfterSeconds: 0 });
 
 export const OAuthAccessToken: Model<IOAuthAccessToken> =
   mongoose.models.OAuthAccessToken ||

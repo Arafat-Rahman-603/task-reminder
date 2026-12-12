@@ -49,7 +49,7 @@ export default async function DashboardLayout({
   const userId = (session.user as { id?: string }).id;
   const user = userId ? await User.findById(userId).lean() : null;
 
-  if (!user) {
+  if (!user || (user as { isSuspended?: boolean; status?: string }).isSuspended || (user as { status?: string }).status === "suspended") {
     return <ForceLogout />;
   }
 
@@ -175,7 +175,11 @@ export default async function DashboardLayout({
               {/* Use 100dvh so mobile browser chrome collapse/expand doesn't break layout */}
               {/* overflow-hidden on container + overflow-y-auto on main = one predictable scroll surface */}
               <div className="flex w-full overflow-hidden bg-stitch-background text-on-surface font-sans selection:bg-stitch-primary/20 selection:text-stitch-primary" style={{ height: "100dvh" }}>
-              <CommandMenu userModules={userModulesMap} />
+              <CommandMenu
+                userModules={userModulesMap}
+                isPlatformAdmin={isPlatformAdmin}
+                isSupportTeam={isSupportTeam}
+              />
               {/* Desktop sidebar */}
               <Sidebar
                 navGroups={groups || []}

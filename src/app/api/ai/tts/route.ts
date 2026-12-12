@@ -7,9 +7,14 @@ import PlatformAiConfig from "@/models/PlatformAiConfig";
 import User from "@/models/User";
 import { decryptServerSecret } from "@/lib/server-crypto";
 import { createGeminiClient } from "@/lib/ai/gemini-client";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
+import { isActiveAiUser } from "@/lib/ai/auth-guard";
 import {
   detectSpeechLang,
   getVoiceToneStyleTag,
+  resolveEdgeNeuralVoice,
+  resolveGeminiVoiceName,
+  resolveOpenAiVoiceName,
   splitTextForSpeech,
   stripMarkdownForSpeech,
   VOICE_SPEED_MULTIPLIER,
@@ -90,21 +95,14 @@ async function resolveTtsCredentials(userId: string): Promise<{
   };
 }
 
-function resolveEdgeVoice(lang: "en-US" | "bn-BD", gender: VoiceGender): string {
-  if (lang === "bn-BD") {
-    return gender === "male" ? "bn-BD-PradeepNeural" : "bn-BD-NabanitaNeural";
-  }
-  return gender === "male" ? "en-US-AndrewNeural" : "en-US-AvaNeural";
-}
-
 function resolveEdgeProsody(tone: VoiceTone, speed: VoiceSpeed): { rate: string; pitch: string } {
-  const baseSpeedPct = speed === "slow" ? -10 : speed === "fast" ? 15 : 0;
+  const baseSpeedPct = speed === "slow" ? -12 : speed === "fast" ? 16 : 0;
   const toneSpeedDelta =
-    tone === "energetic" ? 6 : tone === "calm" ? -5 : tone === "friendly" ? 2 : 0;
+    tone === "energetic" ? 7 : tone === "calm" ? -6 : tone === "friendly" ? 2 : 0;
   const totalRate = Math.max(-25, Math.min(35, baseSpeedPct + toneSpeedDelta));
 
   const pitchHz =
-    tone === "energetic" ? 6 : tone === "calm" ? -6 : tone === "professional" ? -2 : 2;
+    tone === "energetic" ? 8 : tone === "calm" ? -8 : tone === "professional" ? -3 : 2;
 
   return {
     rate: `${totalRate >= 0 ? "+" : ""}${totalRate}%`,
@@ -112,7 +110,12 @@ function resolveEdgeProsody(tone: VoiceTone, speed: VoiceSpeed): { rate: string;
   };
 }
 
-function buildAudioResponse(bytes: Uint8Array, contentType: string, engineTag: string) {
+function buildAudioResponse(
+  bytes: Uint8Array,
+  contentType: string,
+  engineTag: string,
+  voiceTag?: string
+) {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return new NextResponse(copy, {
@@ -120,6 +123,7 @@ function buildAudioResponse(bytes: Uint8Array, contentType: string, engineTag: s
     headers: {
       "Content-Type": contentType,
       "X-TTS-Engine": engineTag,
+      ...(voiceTag ? { "X-TTS-Voice": voiceTag } : {}),
       "Cache-Control": "no-store",
     },
   });
@@ -130,6 +134,16 @@ export async function POST(req: NextRequest) {
     const session = await getServerSession(authOptions);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rate = checkCommRateLimit(`ai-tts:${session.user.id}`, 45, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json({ error: "Too many TTS requests" }, { status: 429 });
+    }
+
+    await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
     }
 
     const body = await req.json().catch(() => null);
@@ -154,14 +168,7 @@ export async function POST(req: NextRequest) {
     if (geminiKey) {
       try {
         const ai = createGeminiClient(geminiKey, "v1beta");
-        const voiceName =
-          gender === "male"
-            ? tone === "professional" || tone === "calm"
-              ? "Charon"
-              : "Puck"
-            : tone === "professional"
-            ? "Kore"
-            : "Aoede";
+        const voiceName = resolveGeminiVoiceName(gender, tone);
 
         const stylePrompt =
           speed === "fast"
@@ -191,7 +198,7 @@ export async function POST(req: NextRequest) {
         });
 
         const interaction = await Promise.race([
-          interactionPromise,
+          interactionPromise.catch(() => null),
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 9000)),
         ]);
 
@@ -202,7 +209,8 @@ export async function POST(req: NextRequest) {
             return buildAudioResponse(
               wavBytes,
               interaction?.output_audio?.mime_type || "audio/wav",
-              "gemini-3.8-tts"
+              "gemini-3.8-tts",
+              voiceName
             );
           }
         }
@@ -214,14 +222,7 @@ export async function POST(req: NextRequest) {
     // Tier 2: OpenAI Neural TTS (if genuine OpenAI API key is configured)
     if (openAiKey) {
       try {
-        const openAiVoice =
-          gender === "male"
-            ? tone === "calm" || tone === "friendly"
-              ? "echo"
-              : "onyx"
-            : tone === "calm" || tone === "professional"
-            ? "shimmer"
-            : "nova";
+        const openAiVoice = resolveOpenAiVoiceName(gender, tone);
 
         const openAiRes = await fetch("https://api.openai.com/v1/audio/speech", {
           method: "POST",
@@ -242,7 +243,7 @@ export async function POST(req: NextRequest) {
         if (openAiRes.ok) {
           const audioBytes = new Uint8Array(await openAiRes.arrayBuffer());
           if (audioBytes.byteLength > 0) {
-            return buildAudioResponse(audioBytes, "audio/mpeg", "openai-tts");
+            return buildAudioResponse(audioBytes, "audio/mpeg", "openai-tts", openAiVoice);
           }
         }
       } catch {
@@ -254,17 +255,17 @@ export async function POST(req: NextRequest) {
     try {
       const { EdgeTTS } = await import("@andresaya/edge-tts");
       const tts = new EdgeTTS();
-      const edgeVoice = resolveEdgeVoice(targetLang, gender);
+      const edgeVoice = resolveEdgeNeuralVoice(targetLang, gender, tone);
       const { rate, pitch } = resolveEdgeProsody(tone, speed);
 
       const result = await tts.generate(cleaned.slice(0, 1500), edgeVoice, {
         rate,
         pitch,
-        timeout: 5500,
+        timeout: 8000,
       });
 
       if (result?.audio && result.audio.byteLength > 0) {
-        return buildAudioResponse(result.audio, "audio/mpeg", "edge-neural");
+        return buildAudioResponse(result.audio, "audio/mpeg", "edge-neural", edgeVoice);
       }
     } catch {
       // Fall through cleanly to Tier 4 universal cloud TTS
@@ -300,7 +301,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "TTS synthesis unavailable" }, { status: 502 });
     }
 
-    return buildAudioResponse(combined, "audio/mpeg", "google-fallback");
+    return buildAudioResponse(combined, "audio/mpeg", "google-fallback", `${gender}-${tone}`);
   } catch (err) {
     console.warn("[AI TTS Route] Falling back to client speech:", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "TTS synthesis unavailable" }, { status: 502 });

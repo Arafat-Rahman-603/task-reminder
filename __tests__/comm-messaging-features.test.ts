@@ -245,7 +245,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
           attachments: [
             {
               url: "https://res.cloudinary.com/demo/image/upload/mockup.png",
-              publicId: "comm/mockup",
+              publicId: `manageo/chat/${alice._id}/mockup`,
               resourceType: "image",
               originalFilename: "mockup-banner.png",
             },
@@ -262,7 +262,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
           attachments: [
             {
               url: "https://res.cloudinary.com/demo/video/upload/voice-note-999.webm",
-              publicId: "comm/voice-note-999",
+              publicId: `manageo/chat/${alice._id}/voice-note-999`,
               resourceType: "video",
               originalFilename: "voice-note-999.webm",
             },
@@ -913,7 +913,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
           attachments: [
             {
               url: "https://res.cloudinary.com/demo/image/upload/secret-shot.png",
-              publicId: "manageo/chat/secret-shot",
+              publicId: `manageo/chat/${alice._id}/secret-shot`,
               resourceType: "image",
               originalFilename: "secret-shot.png",
             },
@@ -961,7 +961,7 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
       expect(firstOpen.status).toBe(200);
       const openJson = await firstOpen.json();
       expect(openJson.attachments).toHaveLength(1);
-      expect(openJson.attachments[0].publicId).toBe("manageo/chat/secret-shot");
+      expect(openJson.attachments[0].publicId).toBe(`manageo/chat/${alice._id}/secret-shot`);
       expect(openJson.message.viewOnceOpened).toBe(true);
 
       const secondOpen = await openViewOnce(
@@ -984,24 +984,24 @@ describe("Messaging, Media/Voice Notes, Search, Clear Chat, Team Workspace Sync,
       );
       expect(delMsgRes.status).toBe(200);
       expect(mockCloudinaryDestroy).toHaveBeenCalledWith(
-        "manageo/chat/secret-shot",
+        `manageo/chat/${alice._id}/secret-shot`,
         expect.objectContaining({ resource_type: "image", type: "authenticated" })
       );
 
       // 3) Deleting an unsent draft video cleans Cloudinary draft, and rejects persisted publicIds
       const draftDelRes = await deleteDraftUpload(
         new NextRequest(
-          "http://localhost/api/comm/upload?publicId=manageo/chat/unsent-clip&resourceType=video",
+          `http://localhost/api/comm/upload?publicId=manageo/chat/${alice._id}/unsent-clip&resourceType=video`,
           { method: "DELETE" }
         )
       );
       expect(draftDelRes.status).toBe(200);
       expect(await draftDelRes.json()).toEqual({
         deleted: true,
-        publicId: "manageo/chat/unsent-clip",
+        publicId: `manageo/chat/${alice._id}/unsent-clip`,
       });
       expect(mockCloudinaryDestroy).toHaveBeenCalledWith(
-        "manageo/chat/unsent-clip",
+        `manageo/chat/${alice._id}/unsent-clip`,
         expect.objectContaining({ resource_type: "video", type: "authenticated" })
       );
     });

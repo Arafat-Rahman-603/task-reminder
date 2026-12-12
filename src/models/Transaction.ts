@@ -15,6 +15,7 @@ export interface ITransaction extends Document {
   type: 'income' | 'expense' | 'transfer';
   investmentAction?: InvestmentTransactionAction;
   transferId?: Types.ObjectId; // Links the two sides of a transfer
+  transferDirection?: 'out' | 'in';
   tags: string[];
   receiptUrl?: string;
   receiptPublicId?: string;
@@ -53,6 +54,7 @@ const TransactionSchema: Schema = new Schema({
     enum: ['deposit', 'return', 'withdraw', 'loss'],
   },
   transferId: { type: Schema.Types.ObjectId },
+  transferDirection: { type: String, enum: ['out', 'in'] },
   tags: { type: [String], default: [] },
   receiptUrl: { type: String },
   receiptPublicId: { type: String },

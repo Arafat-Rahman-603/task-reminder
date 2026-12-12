@@ -15,6 +15,70 @@ import {
   markUserOffline,
   touchUserPresence,
 } from "@/lib/comm/realtime-hub";
+import dbConnect from "@/lib/db";
+import mongoose from "mongoose";
+import WorkspaceMembership from "@/models/WorkspaceMembership";
+import ChatConversation from "@/models/ChatConversation";
+import UserBlock from "@/models/UserBlock";
+import User from "@/models/User";
+
+async function getScopedPresenceAudience(userId: string): Promise<string[]> {
+  const connectedIds = getConnectedSSEUserIds().filter((id) => id !== userId);
+  if (connectedIds.length === 0 || !mongoose.Types.ObjectId.isValid(userId)) {
+    return [];
+  }
+  await dbConnect();
+  const userObjId = new mongoose.Types.ObjectId(userId);
+  const myMemberships = await WorkspaceMembership.find({
+    userId: userObjId,
+    status: { $ne: "suspended" },
+  })
+    .select("workspaceId")
+    .lean();
+  const wsIds = myMemberships.map((m) => m.workspaceId).filter(Boolean);
+
+  const [teammateRows, directConvs, blocks] = await Promise.all([
+    wsIds.length > 0
+      ? WorkspaceMembership.find({
+          workspaceId: { $in: wsIds },
+          userId: { $ne: userObjId },
+          status: { $ne: "suspended" },
+        })
+          .select("userId")
+          .lean()
+      : Promise.resolve([]),
+    ChatConversation.find({
+      "participants.userId": userObjId,
+      $or: [{ requestStatus: "accepted" }, { requestStatus: { $exists: false } }],
+    })
+      .select("participants.userId")
+      .lean(),
+    UserBlock.find({
+      $or: [{ blockerId: userObjId }, { blockedId: userObjId }],
+    })
+      .select("blockerId blockedId")
+      .lean(),
+  ]);
+
+  const blockedSet = new Set<string>();
+  for (const b of blocks) {
+    const b1 = String(b.blockerId);
+    const b2 = String(b.blockedId);
+    blockedSet.add(b1 === userId ? b2 : b1);
+  }
+
+  const allowedSet = new Set<string>();
+  for (const t of teammateRows as Array<{ userId?: unknown }>) {
+    if (t.userId) allowedSet.add(String(t.userId));
+  }
+  for (const c of directConvs as Array<{ participants?: Array<{ userId?: unknown }> }>) {
+    for (const p of c.participants || []) {
+      if (p.userId) allowedSet.add(String(p.userId));
+    }
+  }
+
+  return connectedIds.filter((id) => allowedSet.has(id) && !blockedSet.has(id));
+}
 
 const KEEPALIVE_BYTES = new TextEncoder().encode(": keepalive\n\n");
 
@@ -28,9 +92,25 @@ export async function GET(req: Request) {
   }
 
   const userId = session.user.id || "";
-  if (!userId) {
+  if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
     return new Response(JSON.stringify({ error: "Invalid user session" }), {
       status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  await dbConnect();
+  const activeUser = (await User.findById(userId)
+    .select("isSuspended accountStatus status")
+    .lean()) as { isSuspended?: boolean; accountStatus?: string; status?: string } | null;
+  if (
+    !activeUser ||
+    activeUser.isSuspended ||
+    activeUser.accountStatus === "suspended" ||
+    activeUser.status === "suspended"
+  ) {
+    return new Response(JSON.stringify({ error: "Account unavailable or suspended" }), {
+      status: 403,
       headers: { "Content-Type": "application/json" },
     });
   }
@@ -52,11 +132,17 @@ export async function GET(req: Request) {
     }
     if (!isUserConnectedSSE(userId)) {
       markUserOffline(userId);
-      publishCommEventToMany(
-        getConnectedSSEUserIds(),
-        { type: "presence:update", userId, online: false },
-        userId
-      );
+      void getScopedPresenceAudience(userId)
+        .then((audience) => {
+          if (audience.length > 0) {
+            publishCommEventToMany(
+              audience,
+              { type: "presence:update", userId, online: false },
+              userId
+            );
+          }
+        })
+        .catch(() => {});
     }
   };
 
@@ -67,11 +153,17 @@ export async function GET(req: Request) {
       touchUserPresence(userId);
 
       if (!wasOnline) {
-        publishCommEventToMany(
-          getConnectedSSEUserIds(),
-          { type: "presence:update", userId, online: true },
-          userId
-        );
+        void getScopedPresenceAudience(userId)
+          .then((audience) => {
+            if (audience.length > 0) {
+              publishCommEventToMany(
+                audience,
+                { type: "presence:update", userId, online: true },
+                userId
+              );
+            }
+          })
+          .catch(() => {});
       }
 
       // Deliver any currently ringing call invites immediately upon connecting

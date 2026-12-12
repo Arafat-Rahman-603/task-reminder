@@ -2,8 +2,18 @@ import type {
   GroupPermissionScope,
   GroupPermissionsShape,
 } from "@/lib/comm/permissions";
+import type {
+  ChatThemeConfig,
+  ChatThemePattern,
+  ChatThemePresetId,
+} from "@/lib/comm/chat-themes";
 
-export type { GroupPermissionScope };
+export type {
+  GroupPermissionScope,
+  ChatThemeConfig,
+  ChatThemePattern,
+  ChatThemePresetId,
+};
 
 export interface CommAttachment {
   url: string;
@@ -40,6 +50,7 @@ export interface CommUserSummary {
   online: boolean;
   isTeammate?: boolean;
   connectionStatus?: "none" | "pending_sent" | "pending_received" | "accepted" | "blocked";
+  e2eePublicKey?: string;
 }
 
 export interface CommConversationParticipant {
@@ -52,6 +63,8 @@ export interface CommConversationParticipant {
   lastReadAt: string;
   muted: boolean;
   pinned: boolean;
+  archived?: boolean;
+  hiddenAt?: string | null;
 }
 
 export interface CommLastMessageSummary {
@@ -69,6 +82,7 @@ export interface CommConversationDTO {
   name: string;
   description?: string;
   avatarColor?: string;
+  chatTheme?: ChatThemeConfig;
   workspaceId?: string;
   workspaceName?: string;
   isWorkspaceChannel?: boolean;
@@ -84,6 +98,9 @@ export interface CommConversationDTO {
   lastMessageAt: string;
   unreadCount: number;
   activeCall?: ActiveCallDTO | null;
+  disappearingMessagesSeconds?: number;
+  isEncrypted?: boolean;
+  otherUserPublicKey?: string;
 }
 
 export interface CommReactionDTO {
@@ -123,6 +140,14 @@ export interface CommMessageDTO {
   viewOnceOpened?: boolean;
   viewOnceMediaKind?: "image" | "video";
   isDeleted: boolean;
+  expiresAt?: string | null;
+  encryptedContent?: string;
+  encryption?: {
+    alg: "ECDH-P256-AES256GCM";
+    iv: string;
+    senderPublicKey: string;
+    keyVersion?: number;
+  };
   createdAt: string;
 }
 
@@ -153,6 +178,9 @@ export interface ActiveCallDTO {
   isGroup: boolean;
   hostId: string;
   hostName: string;
+  hostAvatarUrl?: string;
+  peerUserId?: string;
+  peerAvatarUrl?: string;
   status: "ringing" | "active" | "ended";
   isLocked?: boolean;
   startedAt: number;
@@ -261,6 +289,12 @@ export type CommRealtimeEvent =
       type: "chat:request_updated";
       conversationId: string;
       requestStatus: "pending" | "accepted" | "declined";
+    }
+  | {
+      type: "chat:theme_updated";
+      conversationId: string;
+      chatTheme: ChatThemeConfig;
+      updatedByName: string;
     }
   | {
       type: "comm:block_updated";

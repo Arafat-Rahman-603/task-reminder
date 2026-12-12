@@ -7,8 +7,54 @@ import WorkspaceMembership from "@/models/WorkspaceMembership";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
-import { deleteAttachments } from "./cloudinary.actions";
+import { deleteAttachments, verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { Types } from "mongoose";
+import { z } from "zod";
 import { canUserViewItem, canUserEditItem, canUserManageItemPermissions, buildVisibilityMongoFilter } from "@/lib/itemPermissions";
+
+const noteGroupCreateSchema = z.object({
+  name: z.string().trim().min(1, "Name is required").max(120),
+  description: z.string().max(1000).optional(),
+  icon: z.string().max(60).optional(),
+});
+
+const noteGroupUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().max(1000).nullable().optional(),
+  icon: z.string().max(60).nullable().optional(),
+});
+
+const attachmentSchema = z.object({
+  url: z.string(),
+  publicId: z.string(),
+  resourceType: z.string().optional(),
+  originalFilename: z.string().optional(),
+});
+
+const noteCreateSchema = z.object({
+  title: z.string().trim().min(1, "Title is required").max(500),
+  date: z.string().optional(),
+  content: z.string().max(50000).optional(),
+  visibility: z.enum(["workspace", "private", "restricted"]).optional(),
+  visibleToMembers: z.array(z.string()).optional(),
+  editableBy: z.enum(["workspace", "creator_only", "restricted"]).optional(),
+  editableByMembers: z.array(z.string()).optional(),
+  customFields: z.array(z.record(z.string(), z.unknown())).optional(),
+  attachments: z.array(attachmentSchema).optional(),
+});
+
+const noteUpdateSchema = z.object({
+  title: z.string().trim().min(1).max(500).optional(),
+  date: z.string().nullable().optional(),
+  content: z.string().max(50000).nullable().optional(),
+  visibility: z.enum(["workspace", "private", "restricted"]).optional(),
+  visibleToMembers: z.array(z.string()).optional(),
+  editableBy: z.enum(["workspace", "creator_only", "restricted"]).optional(),
+  editableByMembers: z.array(z.string()).optional(),
+  customFields: z.array(z.record(z.string(), z.unknown())).optional(),
+  attachments: z.array(attachmentSchema).optional(),
+});
 
 // --- Groups ---
 
@@ -24,17 +70,25 @@ export async function getNoteGroups() {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { groups: [] };
 
+    const { membership } = await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "notes", "view");
+    const visFilter = buildVisibilityMongoFilter(userId, membership.role);
+
     const groups = await NoteGroup.find({ workspaceId: activeWorkspace._id }).sort({ createdAt: -1 }).lean();
     
-    const wsObjId = new (require('mongoose').Types.ObjectId)(activeWorkspace._id);
-    const userObjId = new (require('mongoose').Types.ObjectId)(userId);
+    const wsObjId = new Types.ObjectId(activeWorkspace._id.toString());
+    const userObjId = new Types.ObjectId(userId);
     const counts = await Note.aggregate([
       { 
         $match: { 
-          $or: [
-            { workspaceId: wsObjId },
-            { userId: userObjId, workspaceId: { $exists: false } }
-          ] 
+          $and: [
+            {
+              $or: [
+                { workspaceId: wsObjId },
+                { userId: userObjId, workspaceId: { $exists: false } }
+              ]
+            },
+            visFilter,
+          ]
         } 
       },
       { $group: { _id: "$groupId", count: { $sum: 1 } } }
@@ -65,6 +119,8 @@ export async function getNoteGroup(slug: string) {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) return { group: null };
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "viewer", "notes", "view");
+
     const group = await NoteGroup.findOne({ workspaceId: activeWorkspace._id, slug }).lean();
     return { group: JSON.parse(JSON.stringify(group)) };
   } catch {
@@ -76,6 +132,7 @@ export async function createNoteGroup(data: { name: string; description?: string
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    const validated = noteGroupCreateSchema.parse(data);
 
     await dbConnect();
     const userId = session.user.id;
@@ -84,7 +141,9 @@ export async function createNoteGroup(data: { name: string; description?: string
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    const baseSlug = data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'untitled';
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member");
+
+    const baseSlug = validated.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'untitled';
     let slug = baseSlug;
     let counter = 1;
     while (await NoteGroup.findOne({ workspaceId: activeWorkspace._id, slug })) {
@@ -92,7 +151,14 @@ export async function createNoteGroup(data: { name: string; description?: string
       counter++;
     }
 
-    const group = await NoteGroup.create({ ...data, slug, userId, workspaceId: activeWorkspace._id });
+    const group = await NoteGroup.create({
+      name: validated.name,
+      description: validated.description,
+      icon: validated.icon,
+      slug,
+      userId,
+      workspaceId: activeWorkspace._id,
+    });
     revalidatePath("/dashboard/notes");
     return { success: true, group: JSON.parse(JSON.stringify(group)) };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -105,16 +171,20 @@ export async function updateNoteGroup(groupId: string, data: { name?: string; de
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(groupId)) throw new Error("Invalid group ID");
+    const validated = noteGroupUpdateSchema.parse(data);
+
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member");
+
     const group = await NoteGroup.findOneAndUpdate(
       { _id: groupId, workspaceId: activeWorkspace._id },
-      { $set: data },
+      { $set: validated },
       { returnDocument: 'after' }
     );
     if (!group) throw new Error("Not found");
@@ -130,12 +200,14 @@ export async function deleteNoteGroup(groupId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(groupId)) throw new Error("Invalid group ID");
     await dbConnect();
-    const _userId = session.user.id;
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member");
 
     const { moveToTrash } = await import("@/actions/trash.actions");
     await moveToTrash("NoteGroup", groupId);
@@ -167,7 +239,8 @@ export async function getNotes(groupId: string) {
       userId,
       status: { $ne: "suspended" },
     });
-    const userRole = activeWorkspace.role || membership?.role || "member";
+    if (!membership) return { notes: [] };
+    const userRole = membership.role;
 
     const visibilityFilter = buildVisibilityMongoFilter(userId, userRole);
     const notes = await Note.find({
@@ -208,7 +281,8 @@ export async function getNote(groupId: string, slug: string) {
       userId,
       status: { $ne: "suspended" },
     });
-    const userRole = activeWorkspace.role || membership?.role || "member";
+    if (!membership) return { note: null };
+    const userRole = membership.role;
 
     const note = await Note.findOne({ groupId, slug, workspaceId: activeWorkspace._id })
       .populate('userId', 'name email avatarUrl avatarPublicId image')
@@ -243,6 +317,9 @@ export async function createNote(groupId: string, data: {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(groupId)) throw new Error("Invalid group ID");
+
+    const validated = noteCreateSchema.parse(data);
 
     await dbConnect();
     const userId = session.user.id;
@@ -251,19 +328,21 @@ export async function createNote(groupId: string, data: {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
-    const membership = await WorkspaceMembership.findOne({
-      workspaceId: activeWorkspace._id,
-      userId,
-      status: { $ne: "suspended" },
-    });
-    if (membership && membership.role === "viewer") {
-      throw new Error("Viewers cannot create notes");
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member");
+
+    if (validated.attachments && validated.attachments.length > 0) {
+      for (const att of validated.attachments) {
+        const owned = await verifyPublicIdOwnership(userId, att.publicId);
+        if (!owned) {
+          throw new Error("Unauthorized attachment reference");
+        }
+      }
     }
 
     const group = await NoteGroup.findOne({ _id: groupId, workspaceId: activeWorkspace._id });
     if (!group) throw new Error("Unauthorized or Group not found");
 
-    const baseSlug = data.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'untitled';
+    const baseSlug = validated.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'untitled';
     let slug = baseSlug;
     let counter = 1;
     while (await Note.findOne({ groupId, workspaceId: activeWorkspace._id, slug })) {
@@ -271,8 +350,20 @@ export async function createNote(groupId: string, data: {
       counter++;
     }
 
+    const visibility = validated.visibility || "workspace";
+    const editableBy =
+      validated.editableBy || (visibility === "private" ? "creator_only" : "workspace");
+
     const note = await Note.create({
-      ...data,
+      title: validated.title,
+      date: validated.date,
+      content: validated.content,
+      visibility,
+      visibleToMembers: validated.visibleToMembers || [],
+      editableBy,
+      editableByMembers: validated.editableByMembers || [],
+      customFields: validated.customFields,
+      attachments: validated.attachments,
       slug,
       groupId,
       userId,
@@ -301,6 +392,9 @@ export async function updateNote(noteId: string, data: {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(noteId)) throw new Error("Invalid note ID");
+
+    const validated = noteUpdateSchema.parse(data);
 
     await dbConnect();
     const userId = session.user.id;
@@ -309,28 +403,39 @@ export async function updateNote(noteId: string, data: {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    const { membership } = await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member");
+
     const oldNote = await Note.findOne({ _id: noteId, workspaceId: activeWorkspace._id });
     if (!oldNote) throw new Error("Record not found or unauthorized");
 
-    const membership = await WorkspaceMembership.findOne({
-      workspaceId: activeWorkspace._id,
-      userId,
-      status: { $ne: "suspended" },
-    });
-    const userRole = activeWorkspace.role || membership?.role || "member";
+    const userRole = membership.role;
 
     const canEdit = canUserEditItem({ item: oldNote, userId, userRole });
     if (!canEdit) {
       return { success: false, error: "You do not have permission to edit this note" };
     }
 
+    if (validated.attachments && validated.attachments.length > 0) {
+      for (const att of validated.attachments) {
+        const owned = await verifyPublicIdOwnership(userId, att.publicId);
+        if (!owned) {
+          return { success: false, error: "Unauthorized attachment reference" };
+        }
+      }
+    }
+
     const canManagePermissions = canUserManageItemPermissions({ item: oldNote, userId, userRole });
-    const updateData: Record<string, unknown> = { ...data };
-    if (!canManagePermissions) {
-      delete updateData.visibility;
-      delete updateData.visibleToMembers;
-      delete updateData.editableBy;
-      delete updateData.editableByMembers;
+    const updateData: Record<string, unknown> = {};
+    if (validated.title !== undefined) updateData.title = validated.title;
+    if (validated.date !== undefined) updateData.date = validated.date;
+    if (validated.content !== undefined) updateData.content = validated.content;
+    if (validated.customFields !== undefined) updateData.customFields = validated.customFields;
+    if (validated.attachments !== undefined) updateData.attachments = validated.attachments;
+    if (canManagePermissions) {
+      if (validated.visibility !== undefined) updateData.visibility = validated.visibility;
+      if (validated.visibleToMembers !== undefined) updateData.visibleToMembers = validated.visibleToMembers;
+      if (validated.editableBy !== undefined) updateData.editableBy = validated.editableBy;
+      if (validated.editableByMembers !== undefined) updateData.editableByMembers = validated.editableByMembers;
     }
 
     const note = await Note.findOneAndUpdate(
@@ -369,6 +474,7 @@ export async function deleteNote(noteId: string) {
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user) throw new Error("Unauthorized");
+    if (!Types.ObjectId.isValid(noteId)) throw new Error("Invalid note ID");
 
     await dbConnect();
     const userId = session.user.id;
@@ -377,15 +483,12 @@ export async function deleteNote(noteId: string) {
     const activeWorkspace = workspaceInfo?.activeWorkspace;
     if (!activeWorkspace) throw new Error("No active workspace");
 
+    const { membership } = await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member");
+
     const note = await Note.findOne({ _id: noteId, workspaceId: activeWorkspace._id });
     if (!note) throw new Error("Record not found or unauthorized");
 
-    const membership = await WorkspaceMembership.findOne({
-      workspaceId: activeWorkspace._id,
-      userId,
-      status: { $ne: "suspended" },
-    });
-    const userRole = activeWorkspace.role || membership?.role || "member";
+    const userRole = membership.role;
 
     const canEdit = canUserEditItem({ item: note, userId, userRole });
     if (!canEdit) {

@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import dbConnect from "@/lib/db";
 import AiKnowledgeChunk, { RagEntityType } from "@/models/AiKnowledgeChunk";
+import WorkspaceMembership from "@/models/WorkspaceMembership";
 import Task from "@/models/Task";
 import Idea from "@/models/Idea";
 import Note from "@/models/Note";
@@ -9,6 +10,7 @@ import CustomRecord from "@/models/custom/CustomRecord";
 import Account from "@/models/Account";
 import Transaction from "@/models/Transaction";
 import FinancialReminder from "@/models/FinancialReminder";
+import { buildVisibilityMongoFilter } from "@/lib/itemPermissions";
 
 const VECTOR_DIM = 256;
 const SYNC_TTL_MS = 15_000;
@@ -148,8 +150,22 @@ export async function syncWorkspaceKnowledgeIndex(
   }
 
   await dbConnect();
+  if (!mongoose.Types.ObjectId.isValid(userId) || !mongoose.Types.ObjectId.isValid(workspaceId)) {
+    throw new Error("Invalid userId or workspaceId");
+  }
   const userObjId = new mongoose.Types.ObjectId(userId);
   const wsObjId = new mongoose.Types.ObjectId(workspaceId);
+  const activeMem = (await WorkspaceMembership.findOne({
+    userId: userObjId,
+    workspaceId: wsObjId,
+    status: { $ne: "suspended" },
+  })
+    .select("role")
+    .lean()) as { role?: string } | null;
+  if (!activeMem) {
+    throw new Error("Workspace access denied");
+  }
+  const visFilter = buildVisibilityMongoFilter(userId, activeMem.role || "viewer");
   const includeFinance = options?.includeFinance !== false;
 
   const [tasks, ideas, notes, routines, customRecords, accounts, transactions, reminders] =
@@ -159,12 +175,12 @@ export async function syncWorkspaceKnowledgeIndex(
         .sort({ updatedAt: -1 })
         .limit(180)
         .lean(),
-      Idea.find({ workspaceId: wsObjId })
+      Idea.find({ $and: [{ workspaceId: wsObjId }, visFilter] })
         .select("title description content status priority tags updatedAt")
         .sort({ updatedAt: -1 })
         .limit(120)
         .lean(),
-      Note.find({ workspaceId: wsObjId })
+      Note.find({ $and: [{ workspaceId: wsObjId }, visFilter] })
         .select("title content date updatedAt")
         .sort({ updatedAt: -1 })
         .limit(140)
@@ -456,6 +472,22 @@ export async function retrieveHybridContext(params: {
 }): Promise<RetrievedKnowledgeHit[]> {
   const topK = params.topK ?? 8;
   const includeFinance = params.includeFinance !== false;
+
+  await dbConnect();
+  if (
+    !mongoose.Types.ObjectId.isValid(params.userId) ||
+    !mongoose.Types.ObjectId.isValid(params.workspaceId)
+  ) {
+    throw new Error("Invalid userId or workspaceId");
+  }
+  const activeMem = await WorkspaceMembership.exists({
+    userId: new mongoose.Types.ObjectId(params.userId),
+    workspaceId: new mongoose.Types.ObjectId(params.workspaceId),
+    status: { $ne: "suspended" },
+  });
+  if (!activeMem) {
+    throw new Error("Workspace access denied");
+  }
 
   await syncWorkspaceKnowledgeIndex(params.userId, params.workspaceId, {
     includeFinance,

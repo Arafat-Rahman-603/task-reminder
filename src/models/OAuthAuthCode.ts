@@ -20,7 +20,7 @@ export interface IOAuthAuthCode extends Document {
 
 const OAuthAuthCodeSchema = new Schema<IOAuthAuthCode>(
   {
-    codeHash: { type: String, required: true, unique: true, index: true },
+    codeHash: { type: String, required: true, unique: true },
     clientId: { type: String, required: true, index: true },
     userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     workspaceId: {
@@ -55,10 +55,12 @@ const OAuthAuthCodeSchema = new Schema<IOAuthAuthCode>(
     scopeString: { type: String, required: true },
     resource: { type: String },
     consumedAt: { type: Date, default: null },
-    expiresAt: { type: Date, required: true, index: true },
+    expiresAt: { type: Date, required: true },
   },
   { timestamps: true }
 );
+
+OAuthAuthCodeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 export const OAuthAuthCode: Model<IOAuthAuthCode> =
   mongoose.models.OAuthAuthCode ||

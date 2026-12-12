@@ -1,4 +1,4 @@
-﻿export const dynamic = 'force-dynamic';
+export const dynamic = 'force-dynamic';
 import { NextResponse } from "next/server";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
@@ -6,17 +6,13 @@ import Task from "@/models/Task";
 import Routine from "@/models/Routine";
 import { Notification } from "@/models/Notification";
 import { sendPushNotification } from "@/lib/notifications/firebase-server";
+import { verifyCronSecret } from "@/lib/security-server";
 
 export async function GET(req: Request) {
   try {
-    const url = new URL(req.url);
-    const authHeader = req.headers.get("authorization");
-    if (
-      process.env.CRON_SECRET &&
-      authHeader !== `Bearer ${process.env.CRON_SECRET}` &&
-      url.searchParams.get("key") !== process.env.CRON_SECRET
-    ) {
-      return NextResponse.json({ error: "Unauthorized cron" }, { status: 401 });
+    const authError = verifyCronSecret(req);
+    if (authError) {
+      return authError;
     }
 
     await dbConnect();
@@ -27,65 +23,66 @@ export async function GET(req: Request) {
     let sentCount = 0;
     
     for (const user of users) {
-      // Check timezone
-      const tz = user.preferences?.timezone || "UTC";
-      
-      const userTimeOptions = { timeZone: tz, hour: 'numeric' as const, hour12: false };
-      const formatter = new Intl.DateTimeFormat('en-US', userTimeOptions);
-      const parts = formatter.formatToParts(new Date());
+      // Check timezone safely
+      let tz = user.preferences?.timezone || "UTC";
+      let parts: Intl.DateTimeFormatPart[];
+      try {
+        const formatter = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hour12: false });
+        parts = formatter.formatToParts(new Date());
+      } catch {
+        tz = "UTC";
+        parts = new Intl.DateTimeFormat('en-US', { timeZone: "UTC", hour: 'numeric', hour12: false }).formatToParts(new Date());
+      }
       const hourPart = parts.find(p => p.type === 'hour');
       const currentHour = hourPart ? parseInt(hourPart.value, 10) : new Date().getUTCHours();
       
       // Send at 8 AM local time
       if (currentHour === 8) {
-        // Check if we already sent one today in their timezone
-        const todayStr = new Date().toLocaleDateString("en-US", { timeZone: tz });
-        // deduplication marker
-        const _summaryId = `morning_summary_${user._id}_${todayStr}`;
+        const todayStr = new Date().toLocaleDateString("en-CA", { timeZone: tz });
+        const summaryId = `morning_summary_${user._id}_${todayStr}`;
         
-        // We can use Notification model to check if we sent it
         const existingNotif = await Notification.findOne({
           userId: user._id,
           type: "MORNING_SUMMARY",
-          title: { $regex: todayStr } // Use metadata or title to deduplicate
+          "metadata.idempotencyKey": summaryId,
         });
         
         if (!existingNotif) {
-          // Gather data for summary
           const now = new Date();
-          // Find due tasks for today
           const startOfDay = new Date(now);
           startOfDay.setUTCHours(0,0,0,0);
           const endOfDay = new Date(now);
           endOfDay.setUTCHours(23,59,59,999);
           
-          const tasksToday = await Task.find({
+          const tasksToday = await Task.countDocuments({
             userId: user._id,
             status: { $ne: "Completed" },
             dueDate: { $gte: startOfDay, $lte: endOfDay }
-          }).countDocuments();
+          });
           
-          const routinesToday = await Routine.find({
+          const routinesToday = await Routine.countDocuments({
             userId: user._id,
             isActive: true
-          }).countDocuments();
+          });
           
           if (tasksToday > 0 || routinesToday > 0) {
             const title = `Good Morning! ☀️`;
             const body = `You have ${tasksToday} tasks and ${routinesToday} routines scheduled for today. Have a great day! [${todayStr}]`;
             
-            // Create in-app notification
             await Notification.create({
               userId: user._id,
               type: "MORNING_SUMMARY",
               title,
-              message: body,
-              priority: "normal",
-              link: "/dashboard",
-              read: false,
+              body,
+              url: "/dashboard",
+              status: "SENT",
+              sentAt: new Date(),
+              metadata: {
+                idempotencyKey: summaryId,
+                priority: "normal",
+              },
             });
             
-            // Send push
             await sendPushNotification({ userId: user._id.toString(), title, body, url: "/dashboard" });
             sentCount++;
           }

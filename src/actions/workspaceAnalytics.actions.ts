@@ -3,9 +3,9 @@
 import dbConnect from "@/lib/db";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
 import Task from "@/models/Task";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
 import { getDefaultPermissions, Role, IWorkspacePermissions } from "@/lib/workspacePermissions";
+import { Types } from "mongoose";
 
 export interface MemberPerformanceMetric {
   userId: string;
@@ -52,27 +52,172 @@ export interface WorkspacePerformanceSummary {
   members: MemberPerformanceMetric[];
 }
 
+interface AnalyticsTask {
+  _id: { toString(): string };
+  title: string;
+  slug: string;
+  status?: string;
+  priority?: string;
+  dueDate?: Date | string;
+  completedAt?: Date | string;
+  createdAt?: Date | string;
+  updatedAt?: Date | string;
+  assigneeId?: { toString(): string } | null;
+}
+
+interface AnalyticsMemberDoc {
+  userId?: {
+    _id?: { toString(): string };
+    email?: string;
+    avatarPublicId?: string;
+    avatarUrl?: string;
+    image?: string;
+    name?: string;
+  };
+  role?: string;
+  customRoleName?: string | null;
+}
+
+const isTaskDone = (s?: string) => s === "Completed" || s === "Done";
+const isTaskCancelled = (s?: string) => s === "Cancelled";
+
+function evaluateTaskPerformance(
+  t: AnalyticsTask,
+  now: Date
+): "on_time" | "late" | "overdue" | "pending" | "cancelled" {
+  if (isTaskCancelled(t.status)) return "cancelled";
+
+  const hasDueDate = !!t.dueDate;
+  const done = isTaskDone(t.status);
+
+  if (done) {
+    if (!hasDueDate) return "on_time";
+    const finishTime = t.completedAt
+      ? new Date(t.completedAt).getTime()
+      : new Date(t.updatedAt || 0).getTime();
+    const dueDateTime = new Date(t.dueDate!);
+    dueDateTime.setHours(23, 59, 59, 999);
+    return finishTime <= dueDateTime.getTime() ? "on_time" : "late";
+  }
+
+  if (hasDueDate) {
+    const dueDateTime = new Date(t.dueDate!);
+    dueDateTime.setHours(23, 59, 59, 999);
+    if (dueDateTime.getTime() < now.getTime()) {
+      return "overdue";
+    }
+  }
+
+  return "pending";
+}
+
+function computeMemberMetric(
+  m: AnalyticsMemberDoc,
+  tasks: AnalyticsTask[],
+  now: Date
+) {
+  const u = m.userId;
+  const uId: string = u?._id?.toString() || (m.userId ? String(m.userId) : "");
+  const resolvedAvatar =
+    (u?.avatarPublicId ? `/api/assets/${u.avatarPublicId}?resourceType=image` : u?.avatarUrl || u?.image) ||
+    null;
+
+  const assignedTasks = tasks.filter((t) => t.assigneeId && t.assigneeId.toString() === uId);
+
+  let onTimeCount = 0;
+  let lateCount = 0;
+  let overdueCount = 0;
+  let completedCount = 0;
+  let pendingCount = 0;
+  let cancelledCount = 0;
+  let totalCompletionHours = 0;
+  let tasksWithHoursCount = 0;
+
+  const memberTasksDetail: MemberPerformanceMetric["tasks"] = [];
+
+  assignedTasks.forEach((t) => {
+    const perfStatus = evaluateTaskPerformance(t, now);
+    if (perfStatus === "on_time") onTimeCount++;
+    if (perfStatus === "late") lateCount++;
+    if (perfStatus === "overdue") overdueCount++;
+    if (perfStatus === "cancelled") cancelledCount++;
+    if (isTaskDone(t.status)) completedCount++;
+    if (!isTaskDone(t.status) && !isTaskCancelled(t.status)) pendingCount++;
+
+    if (isTaskDone(t.status) && t.createdAt && (t.completedAt || t.updatedAt)) {
+      const finishedAt = new Date((t.completedAt || t.updatedAt)!).getTime();
+      const startedAt = new Date(t.createdAt!).getTime();
+      const diffHours = Math.max(0, (finishedAt - startedAt) / (1000 * 60 * 60));
+      totalCompletionHours += diffHours;
+      tasksWithHoursCount++;
+    }
+
+    memberTasksDetail.push({
+      _id: t._id.toString(),
+      title: t.title,
+      slug: t.slug,
+      status: t.status || "Pending",
+      priority: t.priority || "Medium",
+      dueDate: t.dueDate ? new Date(t.dueDate).toISOString() : null,
+      completedAt: t.completedAt ? new Date(t.completedAt).toISOString() : null,
+      performanceStatus: perfStatus,
+    });
+  });
+
+  const evaluatedCompleted = onTimeCount + lateCount;
+  const onTimeRate =
+    evaluatedCompleted > 0
+      ? Math.round((onTimeCount / evaluatedCompleted) * 100)
+      : completedCount > 0
+      ? 100
+      : null;
+
+  const completionRate =
+    assignedTasks.length > 0 ? Math.round((completedCount / assignedTasks.length) * 100) : 0;
+
+  const avgHours =
+    tasksWithHoursCount > 0 ? Math.round((totalCompletionHours / tasksWithHoursCount) * 10) / 10 : null;
+
+  let productivityStatus: "Top Performer" | "On Track" | "Needs Attention" | "No Tasks" = "On Track";
+  if (assignedTasks.length === 0) {
+    productivityStatus = "No Tasks";
+  } else if (overdueCount >= 2 || (onTimeRate !== null && onTimeRate < 60)) {
+    productivityStatus = "Needs Attention";
+  } else if (onTimeRate !== null && onTimeRate >= 85 && overdueCount === 0 && completedCount >= 2) {
+    productivityStatus = "Top Performer";
+  }
+
+  const metric: MemberPerformanceMetric = {
+    userId: uId || "",
+    name: u?.name || "Team Member",
+    email: u?.email || "",
+    avatarUrl: resolvedAvatar,
+    role: m.role || "member",
+    customRoleName: typeof m.customRoleName === "string" ? m.customRoleName : null,
+    assignedCount: assignedTasks.length,
+    completedCount,
+    pendingCount,
+    cancelledCount,
+    completionRate,
+    onTimeCompletedCount: onTimeCount,
+    lateCompletedCount: lateCount,
+    currentlyOverdueCount: overdueCount,
+    onTimeRate,
+    avgCompletionHours: avgHours,
+    productivityStatus,
+    tasks: memberTasksDetail,
+  };
+
+  return { metric, onTimeCount, lateCount, overdueCount, completedCount, pendingCount, cancelledCount };
+}
+
 export async function getWorkspaceMemberPerformance(
   workspaceId: string,
   timeRange: "7d" | "30d" | "all" = "all"
 ): Promise<{ success: boolean; data?: WorkspacePerformanceSummary; error?: string }> {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session || !session.user) {
-      return { success: false, error: "Unauthorized" };
-    }
-        const currentUserId = session.user.id;
-
+    await verifyWorkspaceAccess(workspaceId, "admin");
     await dbConnect();
-
-    // Verify caller is owner or admin of the team workspace
-    const callerMembership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-    if (!callerMembership || !["owner", "admin"].includes(callerMembership.role)) {
-      return {
-        success: false,
-        error: "Unauthorized: Only workspace owners and admins can view team performance metrics"
-      };
-    }
 
     // Date range filter
     const dateFilter: Record<string, unknown> = { workspaceId };
@@ -93,10 +238,11 @@ export async function getWorkspaceMemberPerformance(
       .lean();
 
     // Query tasks
-    const tasks = await Task.find(dateFilter)
+    const rawTasks = await Task.find(dateFilter)
       .select("title slug status priority dueDate completedAt createdAt updatedAt assigneeId")
       .sort({ createdAt: -1 })
       .lean();
+    const tasks = rawTasks as unknown as AnalyticsTask[];
 
     let totalOnTimeAll = 0;
     let totalLateAll = 0;
@@ -105,179 +251,38 @@ export async function getWorkspaceMemberPerformance(
     let totalPendingAll = 0;
     let totalCancelledAll = 0;
 
-    const isTaskDone = (s?: string) => s === "Completed" || s === "Done";
-    const isTaskCancelled = (s?: string) => s === "Cancelled";
-
-    // Helper to evaluate on-time vs late vs overdue
-    interface AnalyticsTask {
-      _id: { toString(): string };
-      title: string;
-      slug: string;
-      status?: string;
-      priority?: string;
-      dueDate?: Date | string;
-      completedAt?: Date | string;
-      createdAt?: Date | string;
-      updatedAt?: Date | string;
-      assigneeId?: { toString(): string } | null;
-    }
-    const evaluateTaskPerformance = (t: AnalyticsTask): "on_time" | "late" | "overdue" | "pending" | "cancelled" => {
-      if (isTaskCancelled(t.status)) return "cancelled";
-      
-      const hasDueDate = !!t.dueDate;
-      const done = isTaskDone(t.status);
-
-      if (done) {
-        if (!hasDueDate) return "on_time"; // no deadline set, considered satisfied
-        const finishTime = t.completedAt ? new Date(t.completedAt).getTime() : new Date(t.updatedAt || 0).getTime();
-        // Allow up to end of the due date day (23:59:59)
-        const dueDateTime = new Date(t.dueDate!);
-        dueDateTime.setHours(23, 59, 59, 999);
-        return finishTime <= dueDateTime.getTime() ? "on_time" : "late";
-      }
-
-      // Pending
-      if (hasDueDate) {
-        const dueDateTime = new Date(t.dueDate!);
-        dueDateTime.setHours(23, 59, 59, 999);
-        if (dueDateTime.getTime() < now.getTime()) {
-          return "overdue";
-        }
-      }
-
-      return "pending";
-    };
-
-    const memberMetrics: MemberPerformanceMetric[] = (rawMembers as unknown as Array<Record<string, unknown> & { userId?: { _id?: { toString(): string }; email?: string; avatarPublicId?: string; avatarUrl?: string; image?: string; name?: string }; role?: string; customRoleId?: { name?: string } }>).map((m) => {
-      const u = m.userId;
-      const uId: string = u?._id?.toString() || (m.userId ? String(m.userId) : "");
-      const resolvedAvatar = (u?.avatarPublicId ? `/api/assets/${u.avatarPublicId}?resourceType=image` : u?.avatarUrl || u?.image) || null;
-
-      // Filter tasks assigned to this user
-      const assignedTasks = (tasks as unknown as AnalyticsTask[]).filter((t) => t.assigneeId && t.assigneeId.toString() === uId);
-
-      let onTimeCount = 0;
-      let lateCount = 0;
-      let overdueCount = 0;
-      let completedCount = 0;
-      let pendingCount = 0;
-      let cancelledCount = 0;
-      let totalCompletionHours = 0;
-      let tasksWithHoursCount = 0;
-
-      const memberTasksDetail: MemberPerformanceMetric["tasks"] = [];
-
-      assignedTasks.forEach((t) => {
-        const perfStatus = evaluateTaskPerformance(t);
-        if (perfStatus === "on_time") onTimeCount++;
-        if (perfStatus === "late") lateCount++;
-        if (perfStatus === "overdue") overdueCount++;
-        if (perfStatus === "cancelled") cancelledCount++;
-        if (isTaskDone(t.status)) completedCount++;
-        if (!isTaskDone(t.status) && !isTaskCancelled(t.status)) pendingCount++;
-
-        // Turnaround calculation
-        if (isTaskDone(t.status) && t.createdAt && (t.completedAt || t.updatedAt)) {
-          const finishedAt = new Date((t.completedAt || t.updatedAt)!).getTime();
-          const startedAt = new Date(t.createdAt!).getTime();
-          const diffHours = Math.max(0, (finishedAt - startedAt) / (1000 * 60 * 60));
-          totalCompletionHours += diffHours;
-          tasksWithHoursCount++;
-        }
-
-        memberTasksDetail.push({
-          _id: t._id.toString(),
-          title: t.title,
-          slug: t.slug,
-          status: t.status || "Pending",
-          priority: t.priority || "Medium",
-          dueDate: t.dueDate ? new Date(t.dueDate).toISOString() : null,
-          completedAt: t.completedAt ? new Date(t.completedAt).toISOString() : null,
-          performanceStatus: perfStatus,
-        });
-      });
-
+    const memberMetrics: MemberPerformanceMetric[] = (rawMembers as unknown as AnalyticsMemberDoc[]).map((m) => {
+      const { metric, onTimeCount, lateCount, overdueCount, completedCount, pendingCount, cancelledCount } =
+        computeMemberMetric(m, tasks, now);
       totalOnTimeAll += onTimeCount;
       totalLateAll += lateCount;
       totalOverdueAll += overdueCount;
       totalCompletedAll += completedCount;
       totalPendingAll += pendingCount;
       totalCancelledAll += cancelledCount;
-
-      const evaluatedCompleted = onTimeCount + lateCount;
-      const onTimeRate = evaluatedCompleted > 0 
-        ? Math.round((onTimeCount / evaluatedCompleted) * 100)
-        : (completedCount > 0 ? 100 : null);
-
-      const completionRate = assignedTasks.length > 0 
-        ? Math.round((completedCount / assignedTasks.length) * 100) 
-        : 0;
-
-      const avgHours = tasksWithHoursCount > 0 
-        ? Math.round((totalCompletionHours / tasksWithHoursCount) * 10) / 10 
-        : null;
-
-      // Productivity status
-      let productivityStatus: "Top Performer" | "On Track" | "Needs Attention" | "No Tasks" = "On Track";
-      if (assignedTasks.length === 0) {
-        productivityStatus = "No Tasks";
-      } else if (overdueCount >= 2 || (onTimeRate !== null && onTimeRate < 60)) {
-        productivityStatus = "Needs Attention";
-      } else if (onTimeRate !== null && onTimeRate >= 85 && overdueCount === 0 && completedCount >= 2) {
-        productivityStatus = "Top Performer";
-      }
-
-      return {
-        userId: uId || "",
-        name: u?.name || "Team Member",
-        email: u?.email || "",
-        avatarUrl: resolvedAvatar,
-        role: (m.role as string) || "member",
-        customRoleName: typeof m.customRoleName === "string" ? m.customRoleName : null,
-        assignedCount: assignedTasks.length,
-        completedCount,
-        pendingCount,
-        cancelledCount,
-        completionRate,
-        onTimeCompletedCount: onTimeCount,
-        lateCompletedCount: lateCount,
-        currentlyOverdueCount: overdueCount,
-        onTimeRate,
-        avgCompletionHours: avgHours,
-        productivityStatus,
-        tasks: memberTasksDetail,
-      };
+      return metric;
     });
 
     // Also include Unassigned tasks if any exist
-    const unassignedTasks = (tasks as unknown as AnalyticsTask[]).filter((t) => !t.assigneeId);
+    const unassignedTasks = tasks.filter((t) => !t.assigneeId);
     if (unassignedTasks.length > 0) {
       let unassignedDone = 0;
       let unassignedPending = 0;
       let unassignedOverdue = 0;
-      const unassignedDetails: unknown[] = [];
+      let unassignedCancelled = 0;
 
       unassignedTasks.forEach((t) => {
-        const perfStatus = evaluateTaskPerformance(t);
+        const perfStatus = evaluateTaskPerformance(t, now);
         if (perfStatus === "overdue") unassignedOverdue++;
+        if (isTaskCancelled(t.status)) unassignedCancelled++;
         if (isTaskDone(t.status)) unassignedDone++;
         if (!isTaskDone(t.status) && !isTaskCancelled(t.status)) unassignedPending++;
-
-        unassignedDetails.push({
-          _id: t._id.toString(),
-          title: t.title,
-          slug: t.slug,
-          status: t.status,
-          priority: t.priority,
-          dueDate: t.dueDate ? new Date(t.dueDate).toISOString() : null,
-          completedAt: t.completedAt ? new Date(t.completedAt).toISOString() : null,
-          performanceStatus: perfStatus,
-        });
       });
 
       totalOverdueAll += unassignedOverdue;
       totalCompletedAll += unassignedDone;
       totalPendingAll += unassignedPending;
+      totalCancelledAll += unassignedCancelled;
     }
 
     // Sort members by completedCount desc, then onTimeRate desc
@@ -337,36 +342,56 @@ export async function getSingleMemberPerformance(
   error?: string;
 }> {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session || !session.user) {
-      return { success: false, error: "Unauthorized" };
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const currentUserId = (session.user as any).id;
-
-    await dbConnect();
-
-    // Verify caller is part of this workspace
-    const callerMembership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-    if (!callerMembership) {
-      return { success: false, error: "Unauthorized: You are not a member of this workspace" };
+    if (!Types.ObjectId.isValid(targetUserId)) {
+      return { success: false, error: "Invalid member user ID" };
     }
 
-    // Call full performance calculation for 'all' time
-    const summaryRes = await getWorkspaceMemberPerformance(workspaceId, "all");
-    if (!summaryRes.success || !summaryRes.data) {
-      return { success: false, error: summaryRes.error || "Failed to load member metrics" };
+    const { membership: callerMembership, user } = await verifyWorkspaceAccess(workspaceId, "viewer");
+    const currentUserId = user.id;
+
+    if (
+      targetUserId !== currentUserId &&
+      !["owner", "admin"].includes(callerMembership.role)
+    ) {
+      return {
+        success: false,
+        error: "Unauthorized: Only workspace owners and admins can view other members' performance metrics",
+      };
     }
 
-    const matchedMember = summaryRes.data.members.find(m => m.userId === targetUserId);
-    if (!matchedMember) {
-      return { success: false, error: "Member not found in this workspace" };
-    }
-
-    const targetMembership: Record<string, unknown> & { role?: string; customRoleId?: { name?: string; permissions?: Record<string, unknown> }; permissions?: Record<string, unknown>; createdAt?: Date; status?: string; workspaceId?: { name?: string } } | null = await WorkspaceMembership.findOne({ workspaceId, userId: targetUserId })
+    const targetMembership: Record<string, unknown> & {
+      userId?: AnalyticsMemberDoc["userId"];
+      role?: string;
+      customRoleId?: { name?: string; permissions?: Record<string, unknown> };
+      customRoleName?: string | null;
+      permissions?: Record<string, unknown>;
+      createdAt?: Date;
+      status?: string;
+      workspaceId?: { name?: string };
+    } | null = await WorkspaceMembership.findOne({ workspaceId, userId: targetUserId })
+      .populate("userId", "name email image avatarUrl avatarPublicId")
       .populate("workspaceId", "name type")
       .populate("customRoleId")
       .lean();
+
+    if (!targetMembership || targetMembership.status === "suspended") {
+      return { success: false, error: "Member not found in this workspace" };
+    }
+
+    const rawTasks = await Task.find({ workspaceId, assigneeId: targetUserId })
+      .select("title slug status priority dueDate completedAt createdAt updatedAt assigneeId")
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const { metric: matchedMember } = computeMemberMetric(
+      {
+        userId: targetMembership.userId,
+        role: targetMembership.role,
+        customRoleName: targetMembership.customRoleName || targetMembership.customRoleId?.name || null,
+      },
+      rawTasks as unknown as AnalyticsTask[],
+      new Date()
+    );
 
     const effectiveRole = (targetMembership?.role as Role) || "member";
     const effectivePermissions = 

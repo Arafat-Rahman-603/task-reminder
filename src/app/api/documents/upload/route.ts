@@ -6,21 +6,40 @@ import Document from "@/models/Document";
 import User from "@/models/User";
 import { v2 as cloudinary } from "cloudinary";
 import mongoose from "mongoose";
+import { z } from "zod";
 import { PLAN_LIMITS, PlanType } from "@/config/plans";
 import { formatBytes } from "@/lib/formatBytes";
 import { getActiveWorkspaceInfo } from "@/actions/workspace.actions";
+import { deleteAttachments, recordUploadedAsset } from "@/lib/cloudinary-server";
 
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "demo",
-  api_key: process.env.CLOUDINARY_API_KEY || "1234567890",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "dummy_secret",
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+  api_key: process.env.CLOUDINARY_API_KEY || "",
+  api_secret: process.env.CLOUDINARY_API_SECRET || "",
   secure: true,
   analytics: false,
 });
 
 export const runtime = "nodejs";
 
+const MAX_DOC_BYTES = 50 * 1024 * 1024;
+const BLOCKED_EXTENSIONS = new Set([
+  ".html", ".htm", ".svg", ".js", ".mjs", ".cjs", ".exe", ".bat", ".cmd", ".sh", ".ps1", ".vbs", ".msi", ".dll", ".php",
+]);
+const BLOCKED_MIMES = new Set([
+  "text/html", "application/xhtml+xml", "image/svg+xml", "application/javascript", "text/javascript", "application/x-msdownload", "application/x-sh",
+]);
+
+const docMetadataSchema = z.object({
+  title: z.string().trim().min(1).max(300),
+  category: z.enum(["General", "Finance", "Legal", "Work", "Personal", "Medical", "Other"]).default("General"),
+  notes: z.string().max(3000).optional(),
+  expiryDate: z.string().nullable().optional(),
+  tags: z.array(z.string().max(50)).max(30),
+});
+
 export async function POST(req: NextRequest) {
+  let uploadedAssetForRollback: { publicId: string; resourceType?: string } | null = null;
   try {
     const session = await getServerSession(authOptions);
     if (!session || !session.user?.id) {
@@ -35,6 +54,45 @@ export async function POST(req: NextRequest) {
     const file = formData.get("file") as File | null;
     if (!file) {
       return NextResponse.json({ success: false, error: "No file provided" }, { status: 400 });
+    }
+
+    if (file.size <= 0 || file.size > MAX_DOC_BYTES) {
+      return NextResponse.json(
+        { success: false, error: "File size must be between 1 byte and 50MB" },
+        { status: 400 }
+      );
+    }
+
+    const filename = (file.name || "").trim();
+    const extIdx = filename.lastIndexOf(".");
+    const ext = extIdx !== -1 ? filename.slice(extIdx).toLowerCase() : "";
+    const mime = (file.type || "").toLowerCase().split(";")[0].trim();
+    if (BLOCKED_EXTENSIONS.has(ext) || (mime && BLOCKED_MIMES.has(mime))) {
+      return NextResponse.json({ success: false, error: "Unsupported or unsafe file type" }, { status: 400 });
+    }
+
+    // Validate metadata BEFORE uploading to Cloudinary
+    const tagsRaw = (formData.get("tags") as string) || "";
+    const parsedMeta = docMetadataSchema.safeParse({
+      title: ((formData.get("title") as string) || file.name).trim(),
+      category: (formData.get("category") as string) || "General",
+      notes: ((formData.get("notes") as string) || "").trim() || undefined,
+      expiryDate: (formData.get("expiryDate") as string) || null,
+      tags: tagsRaw ? tagsRaw.split(",").map((t) => t.trim()).filter(Boolean) : [],
+    });
+    if (!parsedMeta.success) {
+      return NextResponse.json(
+        { success: false, error: parsedMeta.error.issues[0]?.message || "Invalid document metadata" },
+        { status: 400 }
+      );
+    }
+
+    let parsedExpiry: Date | null = null;
+    if (parsedMeta.data.expiryDate) {
+      parsedExpiry = new Date(parsedMeta.data.expiryDate);
+      if (isNaN(parsedExpiry.getTime())) {
+        return NextResponse.json({ success: false, error: "Invalid expiry date" }, { status: 400 });
+      }
     }
 
     // 1. Quota & Limits Verification
@@ -72,7 +130,7 @@ export async function POST(req: NextRequest) {
     }>((resolve, reject) => {
       const uploadStream = cloudinary.uploader.upload_stream(
         {
-          folder: "manageo/documents",
+          folder: `manageo/documents/${userId}`,
           resource_type: "auto",
           use_filename: true,
           unique_filename: true,
@@ -93,45 +151,34 @@ export async function POST(req: NextRequest) {
       uploadStream.end(buffer);
     });
 
-    // 3. Extract Metadata
-    const title = (formData.get("title") as string)?.trim() || file.name;
-    const category = (formData.get("category") as string) || "General";
-    const notes = (formData.get("notes") as string)?.trim() || undefined;
-    const expiryDate = (formData.get("expiryDate") as string) || null;
-    const tagsRaw = (formData.get("tags") as string) || "";
-    const tags = tagsRaw
-      ? tagsRaw
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean)
-      : [];
+    uploadedAssetForRollback = {
+      publicId: uploadResult.publicId,
+      resourceType: uploadResult.resourceType,
+    };
 
-    // Tenancy workspace info
-    let workspaceId: string | null = null;
-    try {
-      const wsInfo = await getActiveWorkspaceInfo();
-      if (wsInfo?.activeWorkspace?._id) {
-        workspaceId = wsInfo.activeWorkspace._id.toString();
-      }
-    } catch {
-      // fallback to personal null
-    }
+    await recordUploadedAsset({
+      publicId: uploadResult.publicId,
+      ownerId: userId,
+      folder: `manageo/documents/${userId}`,
+      resourceType: uploadResult.resourceType,
+      sizeBytes: file.size,
+    });
 
-    // 4. Save to MongoDB
+    // Documents are strictly personal user-owned entities (never team-workspace scoped)
     const doc = await Document.create({
       userId: userObjectId,
-      workspaceId: workspaceId ? new mongoose.Types.ObjectId(workspaceId) : null,
-      title,
-      category,
+      workspaceId: null,
+      title: parsedMeta.data.title,
+      category: parsedMeta.data.category,
       fileUrl: uploadResult.url,
       publicId: uploadResult.publicId,
       resourceType: uploadResult.resourceType,
       originalFilename: file.name,
       mimeType: file.type || "application/octet-stream",
       sizeBytes: file.size,
-      expiryDate: expiryDate ? new Date(expiryDate) : null,
-      notes,
-      tags,
+      expiryDate: parsedExpiry,
+      notes: parsedMeta.data.notes,
+      tags: parsedMeta.data.tags,
     });
 
     const serializedDoc = {
@@ -156,6 +203,9 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ success: true, document: serializedDoc });
   } catch (err: unknown) {
+    if (uploadedAssetForRollback) {
+      deleteAttachments([uploadedAssetForRollback]).catch(() => {});
+    }
     console.error("Document upload API error:", err);
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : "Failed to upload document" },

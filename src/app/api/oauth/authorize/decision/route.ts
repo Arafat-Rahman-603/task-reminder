@@ -10,12 +10,15 @@ import {
   formatOAuthScopes,
   generateOpaqueToken,
   isValidOAuthRedirectUri,
+  normalizeScopeTokens,
   parseOAuthScopes,
   resolveOAuthClient,
+  resolvePublicOrigin,
 } from "@/lib/oauth-mcp";
 import { normalizeMcpScopes } from "@/lib/mcp-scopes";
 import { OAuthAuthCode } from "@/models/OAuthAuthCode";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
+import User from "@/models/User";
 
 const AuthorizeDecisionSchema = z.object({
   decision: z.enum(["approve", "deny"]),
@@ -50,6 +53,24 @@ const AuthorizeDecisionSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const contentType = req.headers.get("content-type")?.toLowerCase() || "";
+  if (!contentType.includes("application/json")) {
+    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
+  }
+
+  const originHeader = req.headers.get("origin");
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host;
+      const reqHost = req.headers.get("host");
+      if (reqHost && originHost !== reqHost) {
+        return NextResponse.json({ error: "Cross-origin consent submission rejected" }, { status: 403 });
+      }
+    } catch {
+      return NextResponse.json({ error: "Invalid Origin header" }, { status: 403 });
+    }
+  }
+
   const session = await getServerSession(authOptions);
   if (!session?.user?.id) {
     return NextResponse.json(
@@ -79,6 +100,14 @@ export async function POST(req: NextRequest) {
   }
 
   await dbConnect();
+
+  const activeUser = await User.findById(session.user.id).select("isSuspended status").lean() as {
+    isSuspended?: boolean;
+    status?: string;
+  } | null;
+  if (!activeUser || activeUser.isSuspended || activeUser.status === "suspended") {
+    return NextResponse.json({ error: "Account is suspended" }, { status: 403 });
+  }
 
   const client = await resolveOAuthClient(data.clientId);
   if (!client || !client.redirectUris.includes(data.redirectUri)) {
@@ -122,8 +151,16 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const clientMaxScopes = parseOAuthScopes(client.scope).scopes;
   const rawScopes = data.scopes ?? parseOAuthScopes(data.scope).scopes;
-  const resolvedScopes = normalizeMcpScopes(rawScopes, Boolean(rawScopes.finance));
+  const boundedRaw = {
+    read: Boolean(rawScopes.read && clientMaxScopes.read),
+    write: Boolean(rawScopes.write && clientMaxScopes.write),
+    delete: Boolean(rawScopes.delete && clientMaxScopes.delete),
+    finance: Boolean(rawScopes.finance && clientMaxScopes.finance),
+    modules: rawScopes.modules,
+  };
+  const resolvedScopes = normalizeMcpScopes(boundedRaw, Boolean(boundedRaw.finance));
   if (
     !resolvedScopes.read &&
     !resolvedScopes.write &&
@@ -136,8 +173,27 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const requestedTokens = normalizeScopeTokens(data.scope);
+  const clientTokens = normalizeScopeTokens(client.scope);
+  const includeOffline = requestedTokens.length > 0
+    ? requestedTokens.includes("offline_access")
+    : clientTokens.includes("offline_access");
+
+  let normalizedResource: string | undefined = undefined;
+  if (data.resource?.trim()) {
+    const expectedMcpResource = `${resolvePublicOrigin(req).replace(/\/+$/, "")}/api/mcp`;
+    const candidate = data.resource.trim().replace(/\/+$/, "");
+    if (candidate !== expectedMcpResource) {
+      return NextResponse.json(
+        { error: "Unsupported OAuth target resource URI" },
+        { status: 400 }
+      );
+    }
+    normalizedResource = expectedMcpResource;
+  }
+
   const rawCode = generateOpaqueToken("mgo_code_", 24);
-  const scopeString = formatOAuthScopes(resolvedScopes, true);
+  const scopeString = formatOAuthScopes(resolvedScopes, includeOffline);
 
   await OAuthAuthCode.create({
     codeHash: hashMcpToken(rawCode),
@@ -149,7 +205,7 @@ export async function POST(req: NextRequest) {
     codeChallengeMethod: "S256",
     scopes: resolvedScopes,
     scopeString,
-    resource: data.resource?.trim() || undefined,
+    resource: normalizedResource,
     consumedAt: null,
     expiresAt: new Date(Date.now() + OAUTH_CODE_TTL_MS),
   });

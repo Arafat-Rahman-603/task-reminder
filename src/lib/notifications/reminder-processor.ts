@@ -10,6 +10,7 @@ import Idea from "@/models/Idea";
 import Subscription from "@/models/Subscription";
 import DocumentModel from "@/models/Document";
 import { NotificationPreference } from "@/models/NotificationPreference";
+import { PushRegistration } from "@/models/PushRegistration";
 import { Notification, INotification } from "@/models/Notification";
 import User from "@/models/User";
 import { sendPushNotification } from "@/lib/notifications/firebase-server";
@@ -131,10 +132,13 @@ export async function processDueReminders(
           $or: [{ userId: userObjId }, { userId: userIdStr }],
         });
         if (!pref) {
-          const userDoc = await User.findById(userObjId).select("preferences.timezone").lean();
+          const [userDoc, activePush] = await Promise.all([
+            User.findById(userObjId).select("preferences.timezone").lean(),
+            PushRegistration.exists({ userId: userObjId, isActive: true }),
+          ]);
           const userTz = (userDoc as { preferences?: { timezone?: string } })?.preferences?.timezone || "UTC";
           pref = {
-            pushEnabled: false,
+            pushEnabled: Boolean(activePush),
             taskReminders: true,
             routineReminders: true,
             quietHours: { enabled: false },
@@ -153,9 +157,17 @@ export async function processDueReminders(
 
         // Check quiet hours
         if (pref.quietHours?.enabled && pref.quietHours.start && pref.quietHours.end) {
-          const userTime = new Date(
-            new Date().toLocaleString("en-US", { timeZone: pref.timezone || "UTC" })
-          );
+          let userTime: Date;
+          try {
+            userTime = new Date(
+              new Date().toLocaleString("en-US", { timeZone: pref.timezone || "UTC" })
+            );
+            if (Number.isNaN(userTime.getTime())) {
+              userTime = new Date(new Date().toLocaleString("en-US", { timeZone: "UTC" }));
+            }
+          } catch {
+            userTime = new Date(new Date().toLocaleString("en-US", { timeZone: "UTC" }));
+          }
           const currentHour = userTime.getHours();
           const currentMinute = userTime.getMinutes();
           const currentTimeNum = currentHour * 60 + currentMinute;
@@ -584,11 +596,6 @@ export async function processDueReminders(
                 };
                 notifRecord.markModified("metadata");
                 await notifRecord.save();
-
-                await NotificationPreference.updateOne(
-                  { userId: userIdStr },
-                  { $set: { pushEnabled: false } }
-                );
               } else {
                 // Keep record as SENT for in-app panel even if push delivery had issues
                 notifRecord.status = "SENT";
@@ -816,11 +823,14 @@ export async function processDailySummaries(
       const uId = mongoose.Types.ObjectId.isValid(options.userId)
         ? new mongoose.Types.ObjectId(options.userId)
         : options.userId;
-      const userDoc = await User.findById(uId).select("preferences.timezone").lean();
+      const [userDoc, activePush] = await Promise.all([
+        User.findById(uId).select("preferences.timezone").lean(),
+        PushRegistration.exists({ userId: uId, isActive: true }),
+      ]);
       const userTz = (userDoc as { preferences?: { timezone?: string } })?.preferences?.timezone || "UTC";
       const createdPref = await NotificationPreference.create({
         userId: uId,
-        pushEnabled: false,
+        pushEnabled: Boolean(activePush),
         taskReminders: true,
         routineReminders: true,
         dailyOverview: { enabled: true, time: "00:00" },

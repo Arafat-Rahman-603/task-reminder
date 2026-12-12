@@ -51,27 +51,25 @@ export function useNotificationHealth() {
     if (cachedHealth) {
       return cachedHealth;
     }
-    const isBrowser = typeof window !== "undefined" && "Notification" in window;
-    const isGranted = isBrowser && Notification.permission === "granted";
 
     return {
-      status: isGranted ? "HEALTHY" : "UNKNOWN_ERROR",
-      canRequestPermission: isBrowser && Notification.permission === "default",
+      status: "UNKNOWN_ERROR",
+      canRequestPermission: false,
       canReconnect: false,
-      needsManualSettings: isBrowser && Notification.permission === "denied",
+      needsManualSettings: false,
       isPWA: false,
       isIOS: false,
       isIOSStandalone: false,
-      message: isGranted ? "Notifications are enabled and working" : "Checking notification status...",
+      message: "Checking notification status...",
       details: {
-        permission: isBrowser ? Notification.permission : "unsupported",
-        hasSubscription: isGranted,
-        isOptedIn: isGranted,
+        permission: "unsupported",
+        hasSubscription: false,
+        isOptedIn: false,
         hasExternalId: true,
         externalIdMatches: true,
         hasServiceWorker: false,
         serviceWorkerReady: false,
-        browserSupport: isBrowser,
+        browserSupport: false,
       },
     };
   });

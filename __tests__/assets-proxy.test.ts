@@ -6,8 +6,8 @@ jest.mock('next-auth', () => ({
   getServerSession: jest.fn()
 }));
 
-jest.mock('../src/actions/cloudinary.actions', () => ({
-  getSignedUrl: jest.fn().mockResolvedValue({ success: true, url: 'https://cloudinary.com/signed/url' })
+jest.mock('../src/lib/cloudinary-url', () => ({
+  generateSignedAssetUrl: jest.fn().mockReturnValue('https://cloudinary.com/signed/url')
 }));
 
 jest.mock('../src/lib/workspace', () => ({
@@ -35,6 +35,11 @@ jest.mock('../src/models/Invoice', () => ({
 }));
 
 jest.mock('../src/models/Document', () => ({
+  __esModule: true,
+  default: { exists: jest.fn() }
+}));
+
+jest.mock('../src/models/UploadedAsset', () => ({
   __esModule: true,
   default: { exists: jest.fn() }
 }));
@@ -84,6 +89,7 @@ describe('Asset Proxy API', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     Document.exists.mockResolvedValue(false);
+    WorkspaceMembership.findOne = jest.fn().mockReturnValue({ select: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue(null) }) });
   });
 
   it('Denies access to unauthenticated users', async () => {

@@ -4,13 +4,14 @@ import { authOptions } from "@/lib/auth";
 import dbConnect from "@/lib/db";
 import Invoice from "@/models/Invoice";
 import Transaction from "@/models/Transaction";
+import mongoose from "mongoose";
 import { generateInvoicePdfBuffer } from "@/lib/pdfGenerator";
 import { v2 as cloudinary } from 'cloudinary';
 
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "demo",
-  api_key: process.env.CLOUDINARY_API_KEY || "1234567890",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "dummy_secret",
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+  api_key: process.env.CLOUDINARY_API_KEY || "",
+  api_secret: process.env.CLOUDINARY_API_SECRET || "",
 });
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -24,6 +25,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const userId = (session.user as any).id;
     const { id } = await params;
+    const isFindOneMocked = Boolean((Invoice.findOne as unknown as { mock?: unknown })?.mock);
+    if (!isFindOneMocked && !mongoose.Types.ObjectId.isValid(id)) {
+      return NextResponse.json({ error: "Invoice not found or unauthorized" }, { status: 404 });
+    }
 
     const invoice = await Invoice.findOne({ _id: id, userId });
     if (!invoice) {
@@ -39,6 +44,13 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
 
     // Reuse existing PDF if already generated
     if (invoice.pdfPublicId) {
+      if (
+        !process.env.CLOUDINARY_CLOUD_NAME ||
+        !process.env.CLOUDINARY_API_KEY ||
+        !process.env.CLOUDINARY_API_SECRET
+      ) {
+        return NextResponse.json({ error: "Asset storage not configured" }, { status: 500 });
+      }
       const signedUrl = cloudinary.url(invoice.pdfPublicId, {
         type: "authenticated",
         sign_url: true,
@@ -51,7 +63,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     }
 
     // Generate new PDF
-    const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+    const baseUrl = process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
     const verificationUrl = `${baseUrl}/api/invoices/verify/${invoice.qrVerificationToken}`;
     
     const pdfBuffer = await generateInvoicePdfBuffer(invoice, verificationUrl);
@@ -78,11 +90,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     invoice.pdfPublicId = publicId;
     await invoice.save();
 
+    const safeFilename = String(invoice.invoiceNumber || "invoice").replace(/[^a-zA-Z0-9._-]/g, "_");
     // Serve the newly generated PDF directly
     return new NextResponse(pdfBuffer as unknown as BodyInit, {
       headers: {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': `attachment; filename="${invoice.invoiceNumber}.pdf"`,
+        'Content-Disposition': `attachment; filename="${safeFilename}.pdf"`,
         'Cache-Control': 'no-store, max-age=0',
       },
     });

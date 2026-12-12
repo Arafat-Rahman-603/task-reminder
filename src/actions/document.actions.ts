@@ -10,19 +10,32 @@ import { z } from "zod";
 import { PLAN_LIMITS, PlanType } from "@/config/plans";
 import mongoose from "mongoose";
 import { formatBytes } from "@/lib/formatBytes";
+import { escapeRegex, isValidPublicId } from "@/lib/security-utils";
+import { verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import UploadedAsset from "@/models/UploadedAsset";
+
+const DOCUMENT_CATEGORIES = ["General", "Finance", "Legal", "Work", "Personal", "Medical", "Other"] as const;
 
 const createDocumentSchema = z.object({
-  title: z.string().min(1, "Document title is required").max(300),
-  category: z.enum(['General', 'Finance', 'Legal', 'Work', 'Personal', 'Medical', 'Other']).default('General'),
+  title: z.string().trim().min(1, "Document title is required").max(300),
+  category: z.enum(DOCUMENT_CATEGORIES).default("General"),
   fileUrl: z.string().min(1, "File URL is required"),
   publicId: z.string().optional(),
   resourceType: z.string().optional(),
   originalFilename: z.string().optional(),
   mimeType: z.string().optional(),
-  sizeBytes: z.number().nonnegative().default(0),
+  sizeBytes: z.number().finite().nonnegative().default(0),
   expiryDate: z.string().optional().nullable(),
   notes: z.string().max(3000).optional(),
-  tags: z.array(z.string()).default([]),
+  tags: z.array(z.string().max(50)).max(30).default([]),
+});
+
+const updateDocumentSchema = z.object({
+  title: z.string().trim().min(1, "Title cannot be empty").max(300).optional(),
+  category: z.enum(DOCUMENT_CATEGORIES).optional(),
+  expiryDate: z.string().optional().nullable(),
+  notes: z.string().max(3000).optional(),
+  tags: z.array(z.string().max(50)).max(30).optional(),
 });
 
 export interface StorageUsageResult {
@@ -123,19 +136,21 @@ export async function getDocuments(filter?: { category?: string; search?: string
 
     const query: Record<string, unknown> = { userId: new mongoose.Types.ObjectId(userId) };
 
-    if (filter?.category && filter.category !== "All") {
+    if (filter?.category && filter.category !== "All" && DOCUMENT_CATEGORIES.includes(filter.category as typeof DOCUMENT_CATEGORIES[number])) {
       query.category = filter.category;
     }
 
     if (filter?.search && filter.search.trim()) {
-      const s = filter.search.trim();
-      const regex = new RegExp(s, "i");
-      query.$or = [
-        { title: regex },
-        { originalFilename: regex },
-        { notes: regex },
-        { tags: regex },
-      ];
+      const s = escapeRegex(filter.search.trim(), 100);
+      if (s) {
+        const regex = new RegExp(s, "i");
+        query.$or = [
+          { title: regex },
+          { originalFilename: regex },
+          { notes: regex },
+          { tags: regex },
+        ];
+      }
     }
 
     const documents = await Document.find(query)
@@ -194,9 +209,33 @@ export async function createDocument(data: z.infer<typeof createDocumentSchema>)
 
     const validated = createDocumentSchema.parse(data);
 
-    // Verify storage limit before saving
+    let effectiveSizeBytes = validated.sizeBytes;
+    if (validated.publicId) {
+      if (!isValidPublicId(validated.publicId) || !(await verifyPublicIdOwnership(userId, validated.publicId))) {
+        return { success: false, error: "Forbidden: invalid or unowned document publicId" };
+      }
+      const assetRecord = await UploadedAsset.findOne({ publicId: validated.publicId, ownerId: userId })
+        .select("sizeBytes")
+        .lean() as { sizeBytes?: number } | null;
+      if (assetRecord?.sizeBytes && assetRecord.sizeBytes > effectiveSizeBytes) {
+        effectiveSizeBytes = assetRecord.sizeBytes;
+      }
+    }
+
+    let parsedExpiry: Date | undefined;
+    if (validated.expiryDate) {
+      parsedExpiry = new Date(validated.expiryDate);
+      if (isNaN(parsedExpiry.getTime())) {
+        return { success: false, error: "Invalid expiry date" };
+      }
+    }
+
+    // Verify storage limit before saving (fail closed)
     const usage = await getStorageUsage();
-    if (usage.success && (usage.usedBytes + validated.sizeBytes > usage.maxBytes)) {
+    if (!usage.success) {
+      return { success: false, error: usage.error || "Unable to verify storage quota" };
+    }
+    if (usage.usedBytes + effectiveSizeBytes > usage.maxBytes) {
       return {
         success: false,
         error: `Cloud storage limit reached (${usage.maxFormatted}). Upgrade to Professional for 5 GB storage.`,
@@ -213,8 +252,8 @@ export async function createDocument(data: z.infer<typeof createDocumentSchema>)
       resourceType: validated.resourceType || "auto",
       originalFilename: validated.originalFilename || validated.title,
       mimeType: validated.mimeType || "application/octet-stream",
-      sizeBytes: validated.sizeBytes,
-      expiryDate: validated.expiryDate ? new Date(validated.expiryDate) : undefined,
+      sizeBytes: effectiveSizeBytes,
+      expiryDate: parsedExpiry,
       notes: validated.notes,
       tags: validated.tags || [],
     });
@@ -228,6 +267,9 @@ export async function createDocument(data: z.infer<typeof createDocumentSchema>)
         ...newDoc.toObject(),
         _id: newDoc._id.toString(),
         userId: newDoc.userId.toString(),
+        expiryDate: newDoc.expiryDate ? newDoc.expiryDate.toISOString() : null,
+        createdAt: newDoc.createdAt ? newDoc.createdAt.toISOString() : new Date().toISOString(),
+        updatedAt: newDoc.updatedAt ? newDoc.updatedAt.toISOString() : new Date().toISOString(),
         sizeFormatted: formatBytes(newDoc.sizeBytes),
       },
     };
@@ -247,6 +289,9 @@ export async function deleteDocument(id: string) {
     if (!session?.user) {
       return { success: false, error: "Unauthorized" };
     }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return { success: false, error: "Invalid document ID" };
+    }
 
     await dbConnect();
     const userId = session.user.id;
@@ -261,7 +306,10 @@ export async function deleteDocument(id: string) {
     }
 
     const { moveToTrash } = await import("@/actions/trash.actions");
-    await moveToTrash("Document", id);
+    const trashRes = await moveToTrash("Document", id);
+    if (!trashRes.success) {
+      return { success: false, error: trashRes.error || "Failed to move document to trash" };
+    }
 
     revalidatePath("/dashboard/documents");
     revalidatePath("/dashboard");
@@ -293,8 +341,13 @@ export async function updateDocument(
       return { success: false, error: "Unauthorized" };
     }
 
+    const validatedUpdates = updateDocumentSchema.parse(updates);
+
     await dbConnect();
     const userId = session.user.id;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return { success: false, error: "Invalid document ID" };
+    }
 
     const doc = await Document.findOne({
       _id: new mongoose.Types.ObjectId(id),
@@ -305,12 +358,20 @@ export async function updateDocument(
       return { success: false, error: "Document not found" };
     }
 
-    if (updates.title) doc.title = updates.title;
-    if (updates.category) doc.category = updates.category;
-    if (updates.notes !== undefined) doc.notes = updates.notes;
-    if (updates.tags !== undefined) doc.tags = updates.tags;
-    if (updates.expiryDate !== undefined) {
-      doc.expiryDate = updates.expiryDate ? new Date(updates.expiryDate) : undefined;
+    if (validatedUpdates.title !== undefined) doc.title = validatedUpdates.title;
+    if (validatedUpdates.category !== undefined) doc.category = validatedUpdates.category;
+    if (validatedUpdates.notes !== undefined) doc.notes = validatedUpdates.notes;
+    if (validatedUpdates.tags !== undefined) doc.tags = validatedUpdates.tags;
+    if (validatedUpdates.expiryDate !== undefined) {
+      if (validatedUpdates.expiryDate) {
+        const parsedExp = new Date(validatedUpdates.expiryDate);
+        if (isNaN(parsedExp.getTime())) {
+          return { success: false, error: "Invalid expiry date" };
+        }
+        doc.expiryDate = parsedExp;
+      } else {
+        doc.expiryDate = undefined;
+      }
     }
 
     await doc.save();
@@ -323,6 +384,10 @@ export async function updateDocument(
         ...doc.toObject(),
         _id: doc._id.toString(),
         userId: doc.userId.toString(),
+        expiryDate: doc.expiryDate ? doc.expiryDate.toISOString() : null,
+        createdAt: doc.createdAt ? doc.createdAt.toISOString() : new Date().toISOString(),
+        updatedAt: doc.updatedAt ? doc.updatedAt.toISOString() : new Date().toISOString(),
+        sizeFormatted: formatBytes(doc.sizeBytes),
       },
     };
   } catch (error: unknown) {

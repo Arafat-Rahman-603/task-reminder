@@ -5,7 +5,28 @@ import dbConnect from "@/lib/db";
 import CustomSection from "@/models/custom/CustomSection";
 import CustomField from "@/models/custom/CustomField";
 import NavigationGroup from "@/models/NavigationGroup";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
 import mongoose from "mongoose";
+import { z } from "zod";
+
+const createCustomSectionApiSchema = z.object({
+  name: z.string().trim().min(1, "Section name is required").max(120),
+  slug: z.string().trim().max(120).optional(),
+  description: z.string().max(1000).optional(),
+  group: z.string().trim().max(80).optional(),
+  defaultView: z.string().max(40).optional(),
+  layout: z.enum(["list", "table", "kanban", "gallery"]).optional(),
+  fields: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(120),
+        type: z.string().trim().min(1).max(40),
+        required: z.boolean().optional(),
+      })
+    )
+    .max(100)
+    .optional(),
+});
 
 export async function POST(req: Request) {
   try {
@@ -14,11 +35,24 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const data = await req.json();
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
+    }
+
+    const parsed = createCustomSectionApiSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "Invalid input" },
+        { status: 400 }
+      );
+    }
+    const data = parsed.data;
     await dbConnect();
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const userId = (session.user as any).id;
+    const userId = session.user.id;
 
     const { getActiveWorkspaceInfo } = await import('@/actions/workspace.actions');
     const workspaceInfo = await getActiveWorkspaceInfo();
@@ -26,6 +60,8 @@ export async function POST(req: Request) {
     if (!activeWorkspace) {
       return NextResponse.json({ error: "No active workspace found" }, { status: 400 });
     }
+
+    await verifyWorkspaceAccess(activeWorkspace._id.toString(), "member", "customSections", "manage");
 
     // Check plan limits (Free plan allows max 3 custom sections)
     const { PLAN_LIMITS } = await import("@/config/plans");
@@ -51,8 +87,17 @@ export async function POST(req: Request) {
       }, { status: 403 });
     }
 
-    // Create a slug from the name
-    const slug = data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
+    // Create sanitized unique slug
+    const rawSlugSource = (data.slug || data.name)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/(^-|-$)+/g, "");
+    const baseSlug = rawSlugSource || "section";
+    let slug = baseSlug;
+    let suffix = 1;
+    while (await CustomSection.exists({ workspaceId: activeWorkspace._id, slug })) {
+      slug = `${baseSlug}-${suffix++}`;
+    }
 
     // Map defaultView from old format to layout
     const layoutMap: Record<string, string> = {
@@ -62,16 +107,16 @@ export async function POST(req: Request) {
       'Gallery': 'gallery'
     };
     
-    const layout = layoutMap[data.defaultView] || 'list';
+    const layout = (data.defaultView ? layoutMap[data.defaultView] : undefined) || data.layout || 'list';
 
     const newSection = new CustomSection({
       userId: new mongoose.Types.ObjectId(userId),
       workspaceId: activeWorkspace._id,
       name: data.name,
-      slug: data.slug || slug,
+      slug,
       description: data.description || "",
       group: data.group || "My Sections",
-      layout: layout || data.layout || 'list',
+      layout,
     });
 
     await newSection.save();
@@ -79,14 +124,12 @@ export async function POST(req: Request) {
     // Now save fields
     if (data.fields && Array.isArray(data.fields)) {
       const typeMap: Record<string, string> = {
-        // Capitalized variants (old form)
         'Text': 'text',
         'Long Text': 'longText',
         'Number': 'number',
         'Date': 'date',
         'Select': 'select',
         'Checkbox': 'checkbox',
-        // Lowercase variants (new form)
         'text': 'text',
         'textarea': 'longText',
         'number': 'number',
@@ -96,12 +139,11 @@ export async function POST(req: Request) {
         'select': 'select',
       };
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const fieldDocs = data.fields.map((f: any, index: number) => ({
+      const fieldDocs = data.fields.map((f, index: number) => ({
         sectionId: newSection._id,
         name: f.name,
         type: typeMap[f.type] || 'text',
-        isRequired: f.required,
+        isRequired: Boolean(f.required),
         sortOrder: index
       }));
 

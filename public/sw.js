@@ -19,6 +19,12 @@ const STATIC_ASSETS = [
 const NEVER_CACHE = [
   /\/api\//,
   /\/dashboard/,
+  /\/admin/,
+  /\/invite/,
+  /\/oauth/,
+  /\/workspaces/,
+  /\/reset-password/,
+  /\/forgot-password/,
   /\/_next\//,
   /\/__nextjs/,
   /\/socket\.io/,
@@ -40,6 +46,9 @@ self.addEventListener("install", (event) => {
 self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "SKIP_WAITING") {
     self.skipWaiting();
+  }
+  if (event.data && event.data.type === "CLEAR_CACHE") {
+    event.waitUntil(caches.delete(DYNAMIC_CACHE));
   }
 });
 
@@ -94,6 +103,9 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (url.pathname.match(/\.(png|jpg|jpeg|svg|gif|webp|ico|woff|woff2|ttf|otf)$/)) {
+    if (url.origin !== self.location.origin) {
+      return;
+    }
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) return cached;
@@ -128,20 +140,25 @@ self.addEventListener("push", (event) => {
     }
     console.log("[SW] Push payload:", payload);
 
+    // FCM wraps data in a `data` property, but standard notifications are in `notification`
+    const data = payload.data || {};
+    const notification = payload.notification || payload.webpush?.notification || {};
+    const isCall = data.type === "comm_call";
+
     // Broadcast refresh to any open windows/tabs
     const clientsPromise = clients
       .matchAll({ type: "window", includeUncontrolled: true })
       .then((windowClients) => {
         for (let client of windowClients) {
-          client.postMessage({ type: "notification-refresh" });
+          client.postMessage({
+            type: "notification-refresh",
+            payloadType: data.type || "",
+            entityId: data.entityId || "",
+          });
         }
       })
       .catch(() => {});
 
-    // FCM wraps data in a `data` property, but standard notifications are in `notification`
-    const data = payload.data || {};
-    const notification = payload.notification || payload.webpush?.notification || {};
-    
     const title = notification.title || data.title || "New Notification";
     const targetUrl =
       notification.data?.url ||
@@ -155,10 +172,12 @@ self.addEventListener("push", (event) => {
       body: notification.body || data.body || "",
       icon: notification.icon || data.icon || "/icon-192x192.png",
       badge: notification.badge || data.badge || "/monochrome-icon.png",
-      tag: data.notificationId || data.entityId || "manageo-notification",
+      tag: data.notificationId || data.entityId || (isCall ? "manageo-call" : "manageo-notification"),
       renotify: true,
-      vibrate: [200, 100, 200],
-      data: { url: targetUrl },
+      requireInteraction: isCall,
+      silent: false,
+      vibrate: isCall ? [400, 200, 400, 200, 400] : [200, 100, 200],
+      data: { url: targetUrl, type: data.type || "" },
     };
 
     const notificationPromise = self.registration.showNotification(title, options);
@@ -171,7 +190,15 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const rawUrl = event.notification.data?.url || "/dashboard";
-  const urlToOpen = new URL(rawUrl, self.location.origin).href;
+  let urlToOpen = new URL("/dashboard", self.location.origin).href;
+  try {
+    const parsed = new URL(rawUrl, self.location.origin);
+    if (parsed.origin === self.location.origin && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
+      urlToOpen = parsed.href;
+    }
+  } catch {
+    urlToOpen = new URL("/dashboard", self.location.origin).href;
+  }
 
   event.waitUntil(
     clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {

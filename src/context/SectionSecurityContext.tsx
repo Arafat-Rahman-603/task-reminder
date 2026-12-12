@@ -87,22 +87,28 @@ export function SectionSecurityProvider({
 
   const [isInitialized, setIsInitialized] = useState(initialIsInitialized);
   const [lockedSections, setLockedSections] = useState<string[]>(initialLockedSections);
-  const [unlockedSections, setUnlockedSections] = useState<Set<string>>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const stored = sessionStorage.getItem(STORAGE_KEY);
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) {
-            return new Set(parsed);
-          }
+  const [unlockedSections, setUnlockedSections] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    try {
+      const stored = sessionStorage.getItem(STORAGE_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) {
+          setUnlockedSections(new Set(parsed));
         }
-      } catch {
-        // ignore
       }
+      const storedTimes = sessionStorage.getItem(STORAGE_TIMESTAMPS_KEY);
+      if (storedTimes) {
+        const parsedTimes = JSON.parse(storedTimes);
+        if (parsedTimes && typeof parsedTimes === "object") {
+          unlockedTimestampsRef.current = parsedTimes;
+        }
+      }
+    } catch {
+      // ignore storage errors
     }
-    return new Set();
-  });
+  }, []);
   const [loading, setLoading] = useState(!skipInitialFetch);
   const [userEmail, setUserEmail] = useState<string | undefined>(initialUserEmail);
   const [isDeviceBiometricSupported, setIsDeviceBiometricSupported] = useState(false);
@@ -336,7 +342,7 @@ export function SectionSecurityProvider({
   );
 
   const unlockSection = async (sectionId: string, password: string) => {
-    const res = await verifySectionLockPassword(password);
+    const res = await verifySectionLockPassword(password, sectionId);
     if (res.success) {
       markUnlocked(sectionId);
       return { success: true };

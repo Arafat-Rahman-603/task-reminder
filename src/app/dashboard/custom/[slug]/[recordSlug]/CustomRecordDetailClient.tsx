@@ -8,6 +8,7 @@ import { deleteCustomRecord } from "@/actions/customSection.actions";
 import { formatDate } from "@/lib/dateUtils";
 import { FilePreviewModal, type PreviewableFile } from "@/components/ui/FilePreviewModal";
 import { buildAssetProxyUrl, isImageAsset, normalizeAssetResourceType } from "@/lib/media-utils";
+import { sanitizeHref } from "@/lib/security-utils";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export default function CustomRecordDetailClient({ section, fields, record }: { section: any; fields: any[]; record: any }) {
@@ -18,9 +19,15 @@ export default function CustomRecordDetailClient({ section, fields, record }: { 
   const handleDelete = () => {
     if (!confirm("Delete this record?")) return;
     startTransition(async () => {
-      const res = await deleteCustomRecord(record._id);
-      if (res.success) {
-        router.push(`/dashboard/custom/${section.slug}`);
+      try {
+        const res = await deleteCustomRecord(record._id);
+        if (res.success) {
+          router.push(`/dashboard/custom/${section.slug}`);
+        } else {
+          alert(res.error || "Failed to delete record");
+        }
+      } catch {
+        alert("Failed to delete record");
       }
     });
   };
@@ -37,9 +44,9 @@ export default function CustomRecordDetailClient({ section, fields, record }: { 
         <div>
           <h1 className="text-3xl font-bold tracking-tight text-on-surface mb-2">{record.title || "Untitled"}</h1>
           {record.date && (
-            <div className="flex items-center gap-1.5 text-sm text-on-surface-variant" suppressHydrationWarning>
+            <div className="flex items-center gap-1.5 text-sm text-on-surface-variant">
               <Calendar className="w-4 h-4" />
-              <span>{formatDate(record.date)}</span>
+              <span suppressHydrationWarning>{formatDate(record.date)}</span>
             </div>
           )}
         </div>
@@ -133,9 +140,16 @@ export default function CustomRecordDetailClient({ section, fields, record }: { 
                       ) : null}
                     </div>
                   ) : field.type === "url" && record.data?.[field._id] ? (
-                    <a href={record.data[field._id]} target="_blank" rel="noopener noreferrer" className="text-stitch-primary hover:underline">
-                      {record.data[field._id]}
-                    </a>
+                    (() => {
+                      const safeUrl = sanitizeHref(String(record.data[field._id]));
+                      return safeUrl ? (
+                        <a href={safeUrl} target="_blank" rel="noopener noreferrer" className="text-stitch-primary hover:underline">
+                          {record.data[field._id]}
+                        </a>
+                      ) : (
+                        <span>{record.data[field._id]}</span>
+                      );
+                    })()
                   ) : record.data?.[field._id] ? (
                     <span className={field.type === "textarea" || field.type === "longText" ? "whitespace-pre-wrap" : ""}>
                       {record.data[field._id]}

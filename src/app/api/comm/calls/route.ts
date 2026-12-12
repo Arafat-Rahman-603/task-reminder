@@ -8,6 +8,7 @@ import ChatConversation from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
 import User from "@/models/User";
 import UserBlock from "@/models/UserBlock";
+import WorkspaceMembership from "@/models/WorkspaceMembership";
 import {
   assertConversationMember,
   getBlockRelation,
@@ -25,10 +26,7 @@ import {
   getActiveCallsForUser,
   joinCallRoom,
 } from "@/lib/comm/realtime-hub";
-import {
-  isUserConnectedSSE,
-  publishCommEventToMany,
-} from "@/lib/notifications/sse-service";
+import { publishCommEventToMany } from "@/lib/notifications/sse-service";
 import { sendPushNotification } from "@/lib/notifications/firebase-server";
 import type { CallHistoryDTO } from "@/lib/comm/types";
 
@@ -104,7 +102,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body) {
+      return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
+    }
     const parsed = CreateCallSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -151,6 +152,8 @@ export async function POST(req: NextRequest) {
     let conv = null;
     let participantIds: string[] = [];
     let isGroup = Boolean(isInstantMeet);
+    let peerUserId: string | undefined;
+    let peerAvatarUrl: string | undefined;
     let resolvedTitle =
       title || (callCategory === "professional" ? "Professional Meeting" : "Instant Meet");
 
@@ -189,6 +192,12 @@ export async function POST(req: NextRequest) {
       // If an active call is already live for this conversation, join it instead of spawning a duplicate
       const existingRoom = getActiveCallForConversation(conversationId);
       if (existingRoom) {
+        if (existingRoom.isLocked && existingRoom.hostId !== userId) {
+          return NextResponse.json(
+            { error: "This call room is currently locked by the host." },
+            { status: 403 }
+          );
+        }
         const joined = joinCallRoom({
           callId: existingRoom.callId,
           userId,
@@ -242,8 +251,19 @@ export async function POST(req: NextRequest) {
       } else {
         const peerId = participantIds.find((id) => id !== userId);
         const peer = peerId
-          ? await User.findById(peerId).select("name").lean()
+          ? await User.findById(peerId)
+              .select("name avatarUrl avatarPublicId")
+              .lean()
           : null;
+        if (peerId) {
+          peerUserId = peerId;
+          peerAvatarUrl = resolveUserAvatarUrl({
+            id: peerId,
+            name: peer?.name,
+            avatarUrl: peer?.avatarUrl,
+            avatarPublicId: peer?.avatarPublicId,
+          });
+        }
         resolvedTitle = title || peer?.name || "Direct Call";
       }
     } else {
@@ -272,10 +292,18 @@ export async function POST(req: NextRequest) {
     const initialStatus =
       otherParticipants.length > 0 && conversationId && !createLinkOnly ? "ringing" : "active";
 
-    const resolvedWorkspaceId =
-      workspaceId && isValidObjectId(workspaceId)
-        ? new mongoose.Types.ObjectId(workspaceId)
-        : conv?.workspaceId;
+    let resolvedWorkspaceId = conv?.workspaceId;
+    if (workspaceId && isValidObjectId(workspaceId)) {
+      const isWsMember = await WorkspaceMembership.exists({
+        workspaceId,
+        userId: userObjId,
+        status: { $ne: "suspended" },
+      });
+      if (!isWsMember) {
+        return NextResponse.json({ error: "Not an active member of workspace" }, { status: 403 });
+      }
+      resolvedWorkspaceId = new mongoose.Types.ObjectId(workspaceId);
+    }
 
     const callSession = await CallSession.create({
       roomCode,
@@ -310,6 +338,8 @@ export async function POST(req: NextRequest) {
       hostId: userId,
       hostName,
       hostAvatarUrl,
+      peerUserId,
+      peerAvatarUrl,
       invitedUserIds: otherParticipants,
       isLocked: Boolean(isLocked),
       emptyHost: Boolean(createLinkOnly),
@@ -369,20 +399,18 @@ export async function POST(req: NextRequest) {
         call: activeCall,
       });
 
-      const offlineInvited = otherParticipants.filter(
-        (uid) => uid !== userId && !isUserConnectedSSE(uid)
-      );
-      if (offlineInvited.length > 0) {
-        void sendPushNotification({
-          userId: offlineInvited,
+      await Promise.race([
+        sendPushNotification({
+          userId: otherParticipants,
           title: `Incoming ${mode === "video" ? "Video" : "Audio"} Call`,
           body: `${hostName} is calling you on Manageo`,
           url: `/dashboard/messages/meet/${roomCode}`,
           type: "comm_call",
           entityId: callId,
           collapseId: `comm-call-${callId}`,
-        }).catch(() => {});
-      }
+        }).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
     }
 
     return NextResponse.json(

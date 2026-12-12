@@ -5,7 +5,9 @@ import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import UserBlock from "@/models/UserBlock";
+import WorkspaceMembership from "@/models/WorkspaceMembership";
 import ChatConversation, { buildDirectConversationKey } from "@/models/ChatConversation";
+import { HEX_COLOR_RE } from "@/lib/comm/chat-themes";
 import ChatMessage from "@/models/ChatMessage";
 import {
   getBlockRelation,
@@ -48,7 +50,7 @@ const CreateConversationSchema = z.discriminatedUnion("type", [
     description: z.string().trim().max(300).optional(),
     memberIds: z.array(z.string().min(1)).min(1).max(30),
     workspaceId: z.string().optional(),
-    avatarColor: z.string().max(24).optional(),
+    avatarColor: z.string().regex(HEX_COLOR_RE).optional(),
     groupPermissions: GroupPermissionsSchema,
   }),
 ]);
@@ -77,16 +79,23 @@ export async function GET(req: NextRequest) {
       session.user.id
     );
 
+    // Exclude conversations explicitly removed/hidden unless new activity occurred after hiddenAt
+    const visibleConvs = hydrated.filter((c) => {
+      const me = c.participants.find((p) => p.userId === session.user.id);
+      if (!me?.hiddenAt) return true;
+      return new Date(c.lastMessageAt).getTime() > new Date(me.hiddenAt).getTime();
+    });
+
     // Pinned chats first while preserving recency order
     const myIdStr = session.user.id;
-    hydrated.sort((a, b) => {
+    visibleConvs.sort((a, b) => {
       const aPinned = Boolean(a.participants.find((p) => p.userId === myIdStr)?.pinned);
       const bPinned = Boolean(b.participants.find((p) => p.userId === myIdStr)?.pinned);
       if (aPinned !== bPinned) return aPinned ? -1 : 1;
       return new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime();
     });
 
-    return NextResponse.json({ conversations: hydrated });
+    return NextResponse.json({ conversations: visibleConvs });
   } catch (err) {
     console.error("[Comm Conversations GET] Error:", err);
     return NextResponse.json({ error: "Failed to load conversations" }, { status: 500 });
@@ -146,17 +155,25 @@ export async function POST(req: NextRequest) {
         } catch {
           teammateInfo = { isTeammate: false };
         }
-        const resolvedWorkspaceId =
-          data.workspaceId && isValidObjectId(data.workspaceId)
-            ? data.workspaceId
-            : teammateInfo.sharedWorkspaceId;
+        let verifiedWorkspaceId: string | undefined = teammateInfo.sharedWorkspaceId;
+        if (data.workspaceId && isValidObjectId(data.workspaceId)) {
+          const isMember = await WorkspaceMembership.exists({
+            workspaceId: data.workspaceId,
+            userId: myObjId,
+            status: { $ne: "suspended" },
+          });
+          if (!isMember) {
+            return NextResponse.json({ error: "Not an active member of workspace" }, { status: 403 });
+          }
+          verifiedWorkspaceId = data.workspaceId;
+        }
 
         conv = await ChatConversation.create({
           type: "direct",
           directKey,
           workspaceId:
-            resolvedWorkspaceId && isValidObjectId(resolvedWorkspaceId)
-              ? new mongoose.Types.ObjectId(resolvedWorkspaceId)
+            verifiedWorkspaceId && isValidObjectId(verifiedWorkspaceId)
+              ? new mongoose.Types.ObjectId(verifiedWorkspaceId)
               : undefined,
           createdBy: myObjId,
           requestStatus: teammateInfo.isTeammate ? "accepted" : "pending",
@@ -173,6 +190,15 @@ export async function POST(req: NextRequest) {
           ],
           lastMessageAt: now,
         });
+      } else {
+        const meInExisting = (conv.participants || []).find(
+          (p: { userId: mongoose.Types.ObjectId }) => p.userId.toString() === myId
+        );
+        if (meInExisting?.hiddenAt) {
+          meInExisting.hiddenAt = null;
+          conv.lastMessageAt = now;
+          await conv.save();
+        }
       }
 
       const introText = (data.introMessage || "").trim();
@@ -275,16 +301,26 @@ export async function POST(req: NextRequest) {
         new Set((ids || []).filter((uid) => isValidObjectId(uid) && allGroupMemberIds.has(uid)))
       ).map((uid) => new mongoose.Types.ObjectId(uid));
 
+    let verifiedGroupWorkspaceId: mongoose.Types.ObjectId | undefined;
+    if (data.workspaceId && isValidObjectId(data.workspaceId)) {
+      const isMember = await WorkspaceMembership.exists({
+        workspaceId: data.workspaceId,
+        userId: myObjId,
+        status: { $ne: "suspended" },
+      });
+      if (!isMember) {
+        return NextResponse.json({ error: "Not an active member of workspace" }, { status: 403 });
+      }
+      verifiedGroupWorkspaceId = new mongoose.Types.ObjectId(data.workspaceId);
+    }
+
     const now = new Date();
     const groupConv = await ChatConversation.create({
       type: "group",
       name: data.name,
       description: data.description || undefined,
       avatarColor: data.avatarColor || "#6366f1",
-      workspaceId:
-        data.workspaceId && isValidObjectId(data.workspaceId)
-          ? new mongoose.Types.ObjectId(data.workspaceId)
-          : undefined,
+      workspaceId: verifiedGroupWorkspaceId,
       groupPermissions: {
         sendMessages: data.groupPermissions?.sendMessages || "everyone",
         editGroupInfo: data.groupPermissions?.editGroupInfo || "admins_only",

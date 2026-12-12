@@ -10,6 +10,7 @@ import {
 import "@/models/Workspace";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
 import { Logo } from "@/components/Logo";
+import User from "@/models/User";
 import {
   OAuthConsentCard,
   type OAuthConsentWorkspace,
@@ -120,6 +121,23 @@ export default async function OAuthAuthorizePage({
 
   await dbConnect();
 
+  const currentUser = (await User.findById(session.user.id)
+    .select("isSuspended accountStatus status")
+    .lean()) as { isSuspended?: boolean; accountStatus?: string; status?: string } | null;
+  if (
+    !currentUser ||
+    currentUser.isSuspended ||
+    currentUser.accountStatus === "suspended" ||
+    currentUser.status === "suspended"
+  ) {
+    return (
+      <OAuthErrorView
+        title="Account Unavailable"
+        message="Your account is suspended and cannot authorize external OAuth connections."
+      />
+    );
+  }
+
   const client = await resolveOAuthClient(clientId);
   if (!client || !client.redirectUris.includes(redirectUri)) {
     return (
@@ -174,6 +192,7 @@ export default async function OAuthAuthorizePage({
         codeChallengeMethod="S256"
         state={state}
         resource={resource}
+        requestedScope={scope || client.scope}
         userEmail={session.user.email || undefined}
         userName={session.user.name || undefined}
         workspaces={workspaces}

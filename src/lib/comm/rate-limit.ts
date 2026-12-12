@@ -30,6 +30,19 @@ function ensureRateGcLoop() {
   globalRate.commRateGcTimer = timer;
 }
 
+const MAX_RATE_BUCKETS = 10_000;
+
+export function getClientIp(req: Request): string {
+  const fwd = req.headers.get("x-forwarded-for");
+  if (fwd) {
+    const first = fwd.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  return "unknown";
+}
+
 export function checkCommRateLimit(
   key: string,
   maxHits: number,
@@ -37,6 +50,12 @@ export function checkCommRateLimit(
   now = Date.now()
 ): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
   ensureRateGcLoop();
+  if (!buckets.has(key) && buckets.size >= MAX_RATE_BUCKETS) {
+    const oldestKey = buckets.keys().next().value;
+    if (oldestKey !== undefined) {
+      buckets.delete(oldestKey);
+    }
+  }
   const bucket = buckets.get(key) || { timestamps: [] };
   const cutoff = now - windowMs;
   bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);

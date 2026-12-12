@@ -10,6 +10,20 @@ import { authOptions } from "@/lib/auth";
 import crypto from "crypto";
 import { cookies } from "next/headers";
 import { Types } from "mongoose";
+import { z } from "zod";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { escapeHtml, sanitizeEmailSubject } from "@/lib/security-utils";
+
+const createInvitationSchema = z.object({
+  workspaceId: z.string().min(1),
+  role: z.enum(["admin", "member", "viewer"]).default("member"),
+  email: z.string().trim().email().max(254).optional(),
+  permissions: z.record(z.string(), z.unknown()).optional(),
+  customRoleId: z.string().optional(),
+  customRoleName: z.string().max(80).optional(),
+  maxUses: z.number().int().min(1).max(1000).optional(),
+  expiresInDays: z.number().finite().min(1).max(90).optional(),
+});
 
 // Returns a secure random token and its hash
 function generateToken() {
@@ -28,42 +42,67 @@ export async function createInvitation(data: {
   maxUses?: number; 
   expiresInDays?: number 
 }) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const userId = session.user.id;
+  const validated = createInvitationSchema.parse(data);
+  const { membership: callerMembership, user: sessionUser, workspace } = await verifyWorkspaceAccess(
+    validated.workspaceId,
+    "admin",
+    "members",
+    "manage"
+  );
+  const userId = (sessionUser as { id: string }).id;
 
-  await dbConnect();
-
-  // Verify the current user is owner or admin
-  const membership = await WorkspaceMembership.findOne({ workspaceId: data.workspaceId, userId });
-  if (!membership || !['owner', 'admin'].includes(membership.role)) {
-    throw new Error("Unauthorized to create invitations");
+  if (workspace.type === "personal" || workspace.isArchived) {
+    throw new Error("Cannot create invitations for a personal or archived workspace");
   }
 
   const { token, tokenHash } = generateToken();
   const expiresAt = new Date();
-  expiresAt.setDate(expiresAt.getDate() + (data.expiresInDays || 7));
+  expiresAt.setDate(expiresAt.getDate() + (validated.expiresInDays || 7));
 
-  const normalizedEmail = data.email ? data.email.trim().toLowerCase() : undefined;
+  const normalizedEmail = validated.email ? validated.email.trim().toLowerCase() : undefined;
 
-  let assignedRole = data.role;
-  let customRoleId = data.customRoleId ? new Types.ObjectId(data.customRoleId) : null;
-  let customRoleName = data.customRoleName || null;
-  let assignedPermissions = data.permissions || null;
+  let assignedRole: "admin" | "member" | "viewer" = validated.role;
+  let customRoleId = validated.customRoleId && Types.ObjectId.isValid(validated.customRoleId)
+    ? new Types.ObjectId(validated.customRoleId)
+    : null;
+  let customRoleName = validated.customRoleName || null;
+  let assignedPermissions = validated.permissions || null;
 
-  if (data.customRoleId) {
-    const WorkspaceRole = (await import("@/models/WorkspaceRole")).default;
-    const roleDoc = await WorkspaceRole.findOne({ _id: data.customRoleId, workspaceId: data.workspaceId });
-    if (roleDoc) {
-      assignedRole = roleDoc.baseRole;
-      customRoleId = roleDoc._id;
-      customRoleName = roleDoc.name;
-      assignedPermissions = roleDoc.permissions;
+  if (validated.customRoleId) {
+    if (!Types.ObjectId.isValid(validated.customRoleId)) {
+      throw new Error("Invalid custom role ID");
     }
+    const WorkspaceRole = (await import("@/models/WorkspaceRole")).default;
+    const roleDoc = await WorkspaceRole.findOne({ _id: validated.customRoleId, workspaceId: validated.workspaceId });
+    if (!roleDoc) {
+      throw new Error("Custom role not found in this workspace");
+    }
+    if (!["admin", "member", "viewer"].includes(roleDoc.baseRole)) {
+      throw new Error("Invalid custom role baseRole");
+    }
+    if (callerMembership.role !== "owner" && roleDoc.baseRole === "admin") {
+      throw new Error("Only the workspace owner can assign admin-tier roles");
+    }
+    assignedRole = roleDoc.baseRole as "admin" | "member" | "viewer";
+    customRoleId = roleDoc._id;
+    customRoleName = roleDoc.name;
+    assignedPermissions = roleDoc.permissions;
+  } else if (callerMembership.role !== "owner" && assignedRole === "admin") {
+    throw new Error("Only the workspace owner can invite users with admin role");
+  }
+
+  // Non-owners cannot grant settings.manage via invitation
+  if (
+    callerMembership.role !== "owner" &&
+    assignedPermissions &&
+    typeof (assignedPermissions as Record<string, Record<string, unknown>>).settings?.manage === "boolean" &&
+    (assignedPermissions as Record<string, Record<string, unknown>>).settings.manage === true
+  ) {
+    throw new Error("Only the workspace owner can grant workspace settings management permissions");
   }
 
   const invitation = await WorkspaceInvitation.create({
-    workspaceId: data.workspaceId,
+    workspaceId: validated.workspaceId,
     tokenHash,
     email: normalizedEmail,
     role: assignedRole,
@@ -72,7 +111,7 @@ export async function createInvitation(data: {
     permissions: assignedPermissions,
     expiresAt,
     createdBy: userId,
-    maxUses: data.maxUses || 1,
+    maxUses: validated.maxUses || 1,
     uses: 0,
     isRevoked: false,
   });
@@ -81,11 +120,11 @@ export async function createInvitation(data: {
     const { default: AuditLog } = await import("@/models/AuditLog");
     await AuditLog.create({
       userId,
-      workspaceId: data.workspaceId,
+      workspaceId: validated.workspaceId,
       action: "INVITE_CREATE",
       entityType: "WorkspaceInvitation",
       entityId: invitation._id,
-      details: { role: data.role, email: normalizedEmail, expiresAt, maxUses: data.maxUses || 1 }
+      details: { role: assignedRole, email: normalizedEmail, expiresAt, maxUses: validated.maxUses || 1 }
     });
   } catch {
     // Audit log error shouldn't block invite creation
@@ -95,20 +134,24 @@ export async function createInvitation(data: {
   if (normalizedEmail) {
     try {
       const { sendEmail } = await import("@/lib/email/resend");
-      const workspace = await Workspace.findById(data.workspaceId).select("name");
       const workspaceName = workspace?.name || "Team Workspace";
 
       const inviter = await User.findById(userId).select("name email");
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const inviterName = inviter?.name || (session.user as any).name || "A workspace administrator";
+      const inviterName = inviter?.name || (sessionUser as any).name || "A workspace administrator";
 
       const baseUrl = process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_APP_URL || "https://manageo.axiomixs.com";
       const inviteUrl = `${baseUrl.replace(/\/$/, "")}/invite/${token}`;
       const roleDisplay = customRoleName || assignedRole.toUpperCase();
 
+      const safeWs = escapeHtml(workspaceName);
+      const safeInviter = escapeHtml(inviterName);
+      const safeRole = escapeHtml(roleDisplay);
+      const safeEmail = escapeHtml(normalizedEmail);
+
       emailSent = await sendEmail({
         to: normalizedEmail,
-        subject: `You've been invited to join ${workspaceName} on Manageo`,
+        subject: sanitizeEmailSubject(`You've been invited to join ${workspaceName} on Manageo`),
         htmlContent: `
           <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 540px; margin: 0 auto; background-color: #030712; color: #e2e8f0; padding: 40px 24px; border-radius: 16px; border: 1px solid #1e293b;">
             <div style="text-align: center; margin-bottom: 24px;">
@@ -121,9 +164,9 @@ export async function createInvitation(data: {
                 <span style="font-size: 28px;">🤝</span>
               </div>
 
-              <h2 style="color: #ffffff; font-size: 22px; font-weight: 700; margin: 0 0 12px 0;">Join ${workspaceName}</h2>
+              <h2 style="color: #ffffff; font-size: 22px; font-weight: 700; margin: 0 0 12px 0;">Join ${safeWs}</h2>
               <p style="color: #94a3b8; font-size: 14px; line-height: 1.6; margin: 0 0 24px 0;">
-                <strong style="color: #ffffff;">${inviterName}</strong> has invited you to collaborate in the <strong style="color: #ffffff;">${workspaceName}</strong> workspace on Manageo as a <strong style="color: #38bdf8;">${roleDisplay}</strong>.
+                <strong style="color: #ffffff;">${safeInviter}</strong> has invited you to collaborate in the <strong style="color: #ffffff;">${safeWs}</strong> workspace on Manageo as a <strong style="color: #38bdf8;">${safeRole}</strong>.
               </p>
 
               <div style="margin: 28px 0;">
@@ -140,7 +183,7 @@ export async function createInvitation(data: {
               <div style="background-color: rgba(2, 132, 199, 0.08); border: 1px solid rgba(2, 132, 199, 0.25); border-radius: 10px; padding: 12px 16px; margin: 24px 0 0 0; text-align: left;">
                 <p style="color: #38bdf8; font-size: 12px; font-weight: 700; margin: 0 0 4px 0;">📬 Invitation Delivery Notice</p>
                 <p style="color: #94a3b8; font-size: 11px; line-height: 1.45; margin: 0;">
-                  This invitation was generated specifically for <strong>${normalizedEmail}</strong> and expires in ${data.expiresInDays || 7} days. If you don't see this in your inbox, please check your <strong>Spam or Junk folder</strong>.
+                  This invitation was generated specifically for <strong>${safeEmail}</strong> and expires in ${validated.expiresInDays || 7} days. If you don't see this in your inbox, please check your <strong>Spam or Junk folder</strong>.
                 </p>
               </div>
             </div>
@@ -160,54 +203,52 @@ export async function createInvitation(data: {
 }
 
 export async function resendWorkspaceInvitation(invitationId: string) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const userId = session.user.id;
-
   await dbConnect();
+  if (!Types.ObjectId.isValid(invitationId)) throw new Error("Invalid invitation ID");
 
   const invitation = await WorkspaceInvitation.findById(invitationId);
   if (!invitation) throw new Error("Invitation not found");
-
   if (invitation.isRevoked) throw new Error("This invitation has been revoked");
 
-  // Verify caller is owner or admin of this workspace
-  const membership = await WorkspaceMembership.findOne({ workspaceId: invitation.workspaceId, userId });
-  if (!membership || !['owner', 'admin'].includes(membership.role)) {
-    throw new Error("Unauthorized to resend invitations");
-  }
+  const { user: sessionUser, workspace } = await verifyWorkspaceAccess(
+    invitation.workspaceId.toString(),
+    "admin",
+    "members",
+    "manage"
+  );
+  const userId = (sessionUser as { id: string }).id;
 
   if (!invitation.email) {
     throw new Error("Cannot resend email for a general invitation link without a recipient email");
   }
 
-  // Generate a fresh token & hash
   const { token, tokenHash } = generateToken();
   invitation.tokenHash = tokenHash;
-  // Extend expiration by 7 days from now
   const newExpiresAt = new Date();
   newExpiresAt.setDate(newExpiresAt.getDate() + 7);
   invitation.expiresAt = newExpiresAt;
   await invitation.save();
 
-  // Send the email
   let emailSent = false;
   try {
     const { sendEmail } = await import("@/lib/email/resend");
-    const workspace = await Workspace.findById(invitation.workspaceId).select("name");
     const workspaceName = workspace?.name || "Team Workspace";
 
     const inviter = await User.findById(userId).select("name email");
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const inviterName = inviter?.name || (session.user as any).name || "A workspace administrator";
+    const inviterName = inviter?.name || (sessionUser as any).name || "A workspace administrator";
 
     const baseUrl = process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_APP_URL || "https://manageo.axiomixs.com";
     const inviteUrl = `${baseUrl.replace(/\/$/, "")}/invite/${token}`;
     const roleDisplay = invitation.customRoleName || invitation.role.toUpperCase();
 
+    const safeWs = escapeHtml(workspaceName);
+    const safeInviter = escapeHtml(inviterName);
+    const safeRole = escapeHtml(roleDisplay);
+
     emailSent = await sendEmail({
       to: invitation.email,
-      subject: `Reminder: You've been invited to join ${workspaceName} on Manageo`,
+      subject: sanitizeEmailSubject(`Reminder: You've been invited to join ${workspaceName} on Manageo`),
       htmlContent: `
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 540px; margin: 0 auto; background-color: #030712; color: #e2e8f0; padding: 40px 24px; border-radius: 16px; border: 1px solid #1e293b;">
           <div style="text-align: center; margin-bottom: 24px;">
@@ -220,9 +261,9 @@ export async function resendWorkspaceInvitation(invitationId: string) {
               <span style="font-size: 28px;">📬</span>
             </div>
 
-            <h2 style="color: #ffffff; font-size: 22px; font-weight: 700; margin: 0 0 12px 0;">Invitation to join ${workspaceName}</h2>
+            <h2 style="color: #ffffff; font-size: 22px; font-weight: 700; margin: 0 0 12px 0;">Invitation to join ${safeWs}</h2>
             <p style="color: #94a3b8; font-size: 14px; line-height: 1.6; margin: 0 0 24px 0;">
-              This is a friendly reminder that <strong style="color: #ffffff;">${inviterName}</strong> has invited you to collaborate in <strong style="color: #ffffff;">${workspaceName}</strong> as a <strong style="color: #38bdf8;">${roleDisplay}</strong>.
+              This is a friendly reminder that <strong style="color: #ffffff;">${safeInviter}</strong> has invited you to collaborate in <strong style="color: #ffffff;">${safeWs}</strong> as a <strong style="color: #38bdf8;">${safeRole}</strong>.
             </p>
 
             <div style="margin: 28px 0;">
@@ -403,7 +444,7 @@ export async function getInvitationDetails(token: string): Promise<InvitationDet
     },
     inviter: {
       name: (invitation.createdBy as { name?: string })?.name || "A team member",
-      email: (invitation.createdBy as { email?: string })?.email || null,
+      email: null,
     },
     userState: {
       isLoggedIn: !!currentUserId,
@@ -459,20 +500,18 @@ export async function acceptInvitation(token: string): Promise<{ success: boolea
 
     // Verify workspace is active and not archived
     const workspace = await Workspace.findById(invitation.workspaceId);
-    if (!workspace || workspace.isArchived) {
+    if (!workspace || workspace.isArchived || workspace.type === "personal") {
       return { success: false, error: "This workspace is no longer active." };
     }
 
-    // Check if already an active member
+    // Check if already a member (never auto-reactivate a suspended member!)
     const existing = await WorkspaceMembership.findOne({ workspaceId: invitation.workspaceId, userId });
     if (existing) {
       if (existing.status === "suspended") {
-        existing.status = "active";
-        existing.role = invitation.role;
-        existing.customRoleId = invitation.customRoleId || null;
-        existing.customRoleName = invitation.customRoleName || null;
-        existing.permissions = invitation.permissions || null;
-        await existing.save();
+        return {
+          success: false,
+          error: "Your membership in this workspace is suspended. Contact a workspace administrator to restore access.",
+        };
       }
       (await cookies()).set("activeWorkspaceId", invitation.workspaceId.toString(), { path: "/", httpOnly: true, sameSite: "lax" });
       return { success: true, workspaceId: invitation.workspaceId.toString(), message: "You are already a member of this workspace." };
@@ -488,23 +527,43 @@ export async function acceptInvitation(token: string): Promise<{ success: boolea
       return { success: false, error: "Workspace member limit reached for current plan." };
     }
 
-    // Add membership
-    await WorkspaceMembership.create({
-      workspaceId: invitation.workspaceId,
-      userId,
-      role: invitation.role,
-      customRoleId: invitation.customRoleId || null,
-      customRoleName: invitation.customRoleName || null,
-      permissions: invitation.permissions || null,
-      status: "active",
-      joinedAt: new Date(),
-    });
+    // Atomically claim one invitation use before creating membership to prevent TOCTOU race bypass
+    const now = new Date();
+    const claimedInvite = await WorkspaceInvitation.findOneAndUpdate(
+      {
+        _id: invitation._id,
+        isRevoked: { $ne: true },
+        expiresAt: { $gt: now },
+        $or: [{ maxUses: null }, { $expr: { $lt: ["$uses", "$maxUses"] } }],
+      },
+      {
+        $inc: { uses: 1 },
+        $set: { acceptedAt: now, acceptedBy: userId },
+      },
+      { returnDocument: "after" }
+    );
+    if (!claimedInvite) {
+      return { success: false, error: "Invitation usage limit reached or expired." };
+    }
 
-    // Update uses & record acceptance
-    invitation.uses += 1;
-    invitation.acceptedAt = new Date();
-    invitation.acceptedBy = userId;
-    await invitation.save();
+    // Never allow privilege escalation to owner via invite
+    const safeRole = claimedInvite.role === "admin" || claimedInvite.role === "viewer" ? claimedInvite.role : "member";
+
+    try {
+      await WorkspaceMembership.create({
+        workspaceId: claimedInvite.workspaceId,
+        userId,
+        role: safeRole,
+        customRoleId: claimedInvite.customRoleId || null,
+        customRoleName: claimedInvite.customRoleName || null,
+        permissions: claimedInvite.permissions || null,
+        status: "active",
+        joinedAt: now,
+      });
+    } catch (memberCreateErr) {
+      await WorkspaceInvitation.updateOne({ _id: claimedInvite._id }, { $inc: { uses: -1 } }).catch(() => {});
+      throw memberCreateErr;
+    }
 
     // Audit log
     try {
@@ -560,15 +619,9 @@ export async function switchAndOpenWorkspace(workspaceId: string) {
 }
 
 export async function getActiveInvitations(workspaceId: string) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) return [];
-  const userId = session.user.id;
-
-  await dbConnect();
-
-  // Verify current user has access as owner or admin
-  const membership = await WorkspaceMembership.findOne({ workspaceId, userId });
-  if (!membership || !['owner', 'admin'].includes(membership.role)) {
+  try {
+    await verifyWorkspaceAccess(workspaceId, "admin", "members", "manage");
+  } catch {
     return [];
   }
 
@@ -582,25 +635,25 @@ export async function getActiveInvitations(workspaceId: string) {
         { $lt: ["$uses", "$maxUses"] }
       ]
     }
-  }).populate('createdBy', 'name email').sort({ createdAt: -1 }).lean();
+  }).select("-tokenHash").populate('createdBy', 'name email').sort({ createdAt: -1 }).lean();
 
   return JSON.parse(JSON.stringify(invites));
 }
 
 export async function revokeInvitation(invitationId: string, _workspaceId?: string) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const userId = session.user.id;
-
   await dbConnect();
+  if (!Types.ObjectId.isValid(invitationId)) throw new Error("Invalid invitation ID");
 
   const invite = await WorkspaceInvitation.findById(invitationId);
   if (!invite) throw new Error("Invitation not found");
 
-  const membership = await WorkspaceMembership.findOne({ workspaceId: invite.workspaceId, userId });
-  if (!membership || !['owner', 'admin'].includes(membership.role)) {
-    throw new Error("Unauthorized to revoke invitations");
-  }
+  const { user: sessionUser } = await verifyWorkspaceAccess(
+    invite.workspaceId.toString(),
+    "admin",
+    "members",
+    "manage"
+  );
+  const userId = (sessionUser as { id: string }).id;
 
   invite.isRevoked = true;
   invite.revokedAt = new Date();

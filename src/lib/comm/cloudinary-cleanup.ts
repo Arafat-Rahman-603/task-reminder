@@ -2,9 +2,9 @@ import { v2 as cloudinary } from "cloudinary";
 import { normalizeAssetResourceType } from "@/lib/media-utils";
 
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "demo",
-  api_key: process.env.CLOUDINARY_API_KEY || "1234567890",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "dummy_secret",
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+  api_key: process.env.CLOUDINARY_API_KEY || "",
+  api_secret: process.env.CLOUDINARY_API_SECRET || "",
   secure: true,
   analytics: false,
 });
@@ -24,6 +24,13 @@ export async function destroyCloudinaryAttachments(
   attachments: CleanupAttachmentInput[] | undefined
 ): Promise<void> {
   if (!attachments || attachments.length === 0) return;
+  if (
+    !process.env.CLOUDINARY_CLOUD_NAME ||
+    !process.env.CLOUDINARY_API_KEY ||
+    !process.env.CLOUDINARY_API_SECRET
+  ) {
+    return;
+  }
 
   for (const att of attachments) {
     const publicId = att?.publicId?.trim();

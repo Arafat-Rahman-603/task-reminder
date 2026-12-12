@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { Logo } from "@/components/Logo";
 import { MarkdownRenderer } from "@/components/notes/MarkdownRenderer";
+import { sanitizeHref } from "@/lib/security-utils";
 import type {
   SupportQuickLink,
   SupportTicketDraft,
@@ -305,15 +306,17 @@ export default function InstantSupportAssistant({
                     </p>
                   ) : (
                     <div className="space-y-3 min-w-0">
-                      <MarkdownRenderer content={m.content} />
+                      <MarkdownRenderer content={m.content} allowExternalImages={false} />
 
                       {m.quickLinks && m.quickLinks.length > 0 && (
                         <div className="pt-2 border-t border-outline-variant/40 flex flex-wrap gap-1.5">
-                          {m.quickLinks.map((ql) =>
-                            /^https?:\/\//i.test(ql.href) ? (
+                          {m.quickLinks.map((ql) => {
+                            const safeHref = sanitizeHref(ql.href);
+                            if (!safeHref) return null;
+                            return /^https?:\/\//i.test(safeHref) ? (
                               <a
                                 key={ql.href}
-                                href={ql.href}
+                                href={safeHref}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 min-h-9 px-2.5 py-1.5 rounded-lg bg-surface-container border border-outline-variant/60 hover:border-stitch-primary text-[11px] font-semibold text-stitch-primary transition-colors"
@@ -324,14 +327,14 @@ export default function InstantSupportAssistant({
                             ) : (
                               <Link
                                 key={ql.href}
-                                href={ql.href}
+                                href={safeHref}
                                 className="inline-flex items-center gap-1 min-h-9 px-2.5 py-1.5 rounded-lg bg-surface-container border border-outline-variant/60 hover:border-stitch-primary text-[11px] font-semibold text-stitch-primary transition-colors"
                               >
                                 <span>{ql.label}</span>
                                 <ExternalLink className="w-3 h-3 shrink-0" />
                               </Link>
-                            )
-                          )}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

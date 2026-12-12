@@ -10,15 +10,16 @@ import { revalidatePath } from "next/cache";
 import { calculateNewBalance, toCents, toDecimal } from "@/lib/finance";
 import { z } from "zod";
 import mongoose from "mongoose";
+import { executeInTransaction } from "@/lib/db-transaction";
 
 const ASSET_TYPES = ["Stock", "Bond", "Crypto", "Mutual Fund", "ETF", "Other"] as const;
 
 const CreateInvestmentSchema = z.object({
   assetName: z.string().trim().min(1, "Asset name is required").max(120),
   assetType: z.enum(ASSET_TYPES).default("Stock"),
-  quantity: z.number().positive("Quantity must be positive"),
-  averageCost: z.number().nonnegative("Unit cost cannot be negative"),
-  currentPrice: z.number().nonnegative("Current price cannot be negative").optional(),
+  quantity: z.number().finite().positive("Quantity must be positive").max(1_000_000_000),
+  averageCost: z.number().finite().nonnegative("Unit cost cannot be negative").max(1_000_000_000_000),
+  currentPrice: z.number().finite().nonnegative("Current price cannot be negative").max(1_000_000_000_000).optional(),
   currency: z.string().trim().min(1).max(10).default("BDT"),
   sourceAccountId: z.string().optional(),
   notes: z.string().max(400).optional(),
@@ -26,15 +27,15 @@ const CreateInvestmentSchema = z.object({
 
 const UpdateInvestmentPriceSchema = z.object({
   investmentId: z.string().min(1),
-  currentPrice: z.number().nonnegative("Price cannot be negative"),
+  currentPrice: z.number().finite().nonnegative("Price cannot be negative").max(1_000_000_000_000),
 });
 
 const RecordInvestmentActivitySchema = z.object({
   investmentId: z.string().min(1),
   type: z.enum(["BUY", "SELL", "DIVIDEND", "FEE"]),
-  quantity: z.number().nonnegative().default(1),
-  price: z.number().nonnegative(),
-  fee: z.number().nonnegative().default(0),
+  quantity: z.number().finite().nonnegative().max(1_000_000_000).default(1),
+  price: z.number().finite().nonnegative().max(1_000_000_000_000),
+  fee: z.number().finite().nonnegative().max(1_000_000_000_000).default(0),
   date: z.string().optional(),
   notes: z.string().max(400).optional(),
   cashAccountId: z.string().optional(),
@@ -131,43 +132,72 @@ export async function createInvestment(input: z.infer<typeof CreateInvestmentSch
     const totalCost = toDecimal(Math.round(data.quantity * data.averageCost * 100));
 
     let linkedAccountId: string | undefined;
-    if (data.sourceAccountId && mongoose.Types.ObjectId.isValid(data.sourceAccountId)) {
-      const account = await Account.findOne({ _id: data.sourceAccountId, userId });
-      if (!account) {
+    if (data.sourceAccountId && data.sourceAccountId.trim()) {
+      if (!mongoose.Types.ObjectId.isValid(data.sourceAccountId)) {
+        return { success: false, error: "Invalid source account ID" };
+      }
+      const accountExists = await Account.findOne({ _id: data.sourceAccountId, userId }).select("_id").lean();
+      if (!accountExists) {
         return { success: false, error: "Linked source account not found or unauthorized" };
       }
-      if (totalCost > 0) {
-        const curBal = parseDecimal(account.balance);
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        account.balance = calculateNewBalance(curBal, totalCost, "expense").toString() as any;
-        await account.save();
-      }
-      linkedAccountId = account._id.toString();
+      linkedAccountId = accountExists._id.toString();
     }
 
-    const investment = await Investment.create({
-      userId,
-      assetName: data.assetName,
-      assetType: data.assetType,
-      quantity: data.quantity.toString(),
-      averageCost: data.averageCost.toString(),
-      currentPrice: currentPrice.toString(),
-      currency: data.currency,
-    });
+    const { investment } = await executeInTransaction(
+      async (dbSession) => {
+        const sOpts = dbSession ? { session: dbSession } : undefined;
+        if (linkedAccountId && totalCost > 0) {
+          const accountQuery = Account.findOne({ _id: linkedAccountId, userId });
+          if (dbSession) accountQuery.session(dbSession);
+          const account = await accountQuery;
+          if (!account) {
+            throw new Error("Linked source account not found or unauthorized");
+          }
+          const curBal = parseDecimal(account.balance);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          account.balance = calculateNewBalance(curBal, totalCost, "expense").toString() as any;
+          await account.save(sOpts);
+        }
 
-    await InvestmentTransaction.create({
-      userId,
-      investmentId: investment._id,
-      ...(linkedAccountId ? { accountId: linkedAccountId } : {}),
-      type: "BUY",
-      quantity: data.quantity.toString(),
-      unitPrice: data.averageCost.toString(),
-      fees: "0",
-      amount: totalCost.toString(),
-      currency: data.currency,
-      date: new Date(),
-      notes: data.notes || "Initial holding position",
-    });
+        const createdArr = await Investment.create(
+          [
+            {
+              userId,
+              assetName: data.assetName,
+              assetType: data.assetType,
+              quantity: data.quantity.toString(),
+              averageCost: data.averageCost.toString(),
+              currentPrice: currentPrice.toString(),
+              currency: data.currency,
+            },
+          ],
+          sOpts
+        );
+        const createdInv = createdArr[0];
+
+        await InvestmentTransaction.create(
+          [
+            {
+              userId,
+              investmentId: createdInv._id,
+              ...(linkedAccountId ? { accountId: linkedAccountId } : {}),
+              type: "BUY",
+              quantity: data.quantity.toString(),
+              unitPrice: data.averageCost.toString(),
+              fees: "0",
+              amount: totalCost.toString(),
+              currency: data.currency,
+              date: new Date(),
+              notes: data.notes || "Initial holding position",
+            },
+          ],
+          sOpts
+        );
+
+        return { investment: createdInv };
+      },
+      { requireTransactions: false }
+    );
 
     revalidatePath("/dashboard/money");
     revalidatePath("/dashboard");
@@ -287,35 +317,64 @@ export async function recordInvestmentActivity(
       }
     }
 
-    let linkedAccountId: string | undefined;
-    if (data.cashAccountId && mongoose.Types.ObjectId.isValid(data.cashAccountId)) {
-      const account = await Account.findOne({ _id: data.cashAccountId, userId });
-      if (!account) {
-        return { success: false, error: "Selected account not found" };
-      }
-      const curBal = parseDecimal(account.balance);
-      const balDirection = data.type === "SELL" || data.type === "DIVIDEND" ? "income" : "expense";
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      account.balance = calculateNewBalance(curBal, totalAmount, balDirection).toString() as any;
-      await account.save();
-      linkedAccountId = account._id.toString();
+    const txDate = data.date ? new Date(data.date) : new Date();
+    if (Number.isNaN(txDate.getTime())) {
+      return { success: false, error: "Invalid transaction date" };
     }
 
-    await holding.save();
+    let linkedAccountId: string | undefined;
+    if (data.cashAccountId && data.cashAccountId.trim()) {
+      if (!mongoose.Types.ObjectId.isValid(data.cashAccountId)) {
+        return { success: false, error: "Invalid cash account ID" };
+      }
+      const accCheck = await Account.findOne({ _id: data.cashAccountId, userId }).select("_id").lean();
+      if (!accCheck) {
+        return { success: false, error: "Selected account not found" };
+      }
+      linkedAccountId = accCheck._id.toString();
+    }
 
-    const invTx = await InvestmentTransaction.create({
-      userId,
-      investmentId: holding._id,
-      ...(linkedAccountId ? { accountId: linkedAccountId } : {}),
-      type: data.type,
-      quantity: data.quantity.toString(),
-      unitPrice: data.price.toString(),
-      fees: fee.toString(),
-      amount: totalAmount.toString(),
-      currency: holding.currency || "BDT",
-      date: data.date ? new Date(data.date) : new Date(),
-      notes: data.notes,
-    });
+    const invTx = await executeInTransaction(
+      async (dbSession) => {
+        const sOpts = dbSession ? { session: dbSession } : undefined;
+        if (linkedAccountId) {
+          const accQuery = Account.findOne({ _id: linkedAccountId, userId });
+          if (dbSession) accQuery.session(dbSession);
+          const account = await accQuery;
+          if (!account) {
+            throw new Error("Selected account not found");
+          }
+          const curBal = parseDecimal(account.balance);
+          const balDirection = data.type === "SELL" || data.type === "DIVIDEND" ? "income" : "expense";
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          account.balance = calculateNewBalance(curBal, totalAmount, balDirection).toString() as any;
+          await account.save(sOpts);
+        }
+
+        await holding.save(sOpts);
+
+        const createdTx = await InvestmentTransaction.create(
+          [
+            {
+              userId,
+              investmentId: holding._id,
+              ...(linkedAccountId ? { accountId: linkedAccountId } : {}),
+              type: data.type,
+              quantity: data.quantity.toString(),
+              unitPrice: data.price.toString(),
+              fees: fee.toString(),
+              amount: totalAmount.toString(),
+              currency: holding.currency || "BDT",
+              date: txDate,
+              notes: data.notes,
+            },
+          ],
+          sOpts
+        );
+        return createdTx[0];
+      },
+      { requireTransactions: false }
+    );
 
     revalidatePath("/dashboard/money");
     revalidatePath("/dashboard");
@@ -349,6 +408,7 @@ export async function deleteInvestment(investmentId: string) {
     }
 
     await Investment.deleteOne({ _id: investmentId, userId: session.user.id });
+    await InvestmentTransaction.deleteMany({ investmentId, userId: session.user.id });
 
     revalidatePath("/dashboard/money");
     revalidatePath("/dashboard");

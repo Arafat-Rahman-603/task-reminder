@@ -7,11 +7,12 @@ import Link from "next/link";
 import { ArrowLeft, HelpCircle, Mail, Lock, Eye, EyeOff, Check, ArrowRight, ShieldCheck, Loader2 } from "lucide-react";
 import { Logo } from "@/components/Logo";
 import { LanguageSwitcher } from "@/components/public/LanguageSwitcher";
+import { sanitizeCallbackUrl } from "@/lib/security-utils";
 
 export default function LoginPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const callbackUrl = searchParams.get("callbackUrl") || "/dashboard";
+  const callbackUrl = sanitizeCallbackUrl(searchParams.get("callbackUrl"), "/dashboard");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);

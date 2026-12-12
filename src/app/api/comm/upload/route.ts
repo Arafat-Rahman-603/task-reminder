@@ -5,15 +5,27 @@ import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import dbConnect from "@/lib/db";
 import ChatMessage from "@/models/ChatMessage";
 import { destroyCloudinaryAttachments } from "@/lib/comm/cloudinary-cleanup";
+import { recordUploadedAsset, verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import { isValidPublicId } from "@/lib/security-utils";
 
 export const dynamic = "force-dynamic";
 
 const MAX_CHAT_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
+const BLOCKED_MIME_TYPES = new Set([
+  "image/svg+xml",
+  "text/html",
+  "application/xhtml+xml",
+  "application/javascript",
+  "text/javascript",
+  "application/x-msdownload",
+  "application/x-sh",
+]);
+const BLOCKED_EXT_RE = /\.(svg|html?|xhtml|m?js|jsx|ts|tsx|bat|cmd|exe|ps1|sh)$/i;
 
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "demo",
-  api_key: process.env.CLOUDINARY_API_KEY || "1234567890",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "dummy_secret",
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+  api_key: process.env.CLOUDINARY_API_KEY || "",
+  api_secret: process.env.CLOUDINARY_API_SECRET || "",
   secure: true,
   analytics: false,
 });
@@ -23,6 +35,14 @@ export async function POST(req: NextRequest) {
     const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    if (
+      !process.env.CLOUDINARY_CLOUD_NAME ||
+      !process.env.CLOUDINARY_API_KEY ||
+      !process.env.CLOUDINARY_API_SECRET
+    ) {
+      return NextResponse.json({ error: "File storage is not configured" }, { status: 500 });
     }
 
     const rate = checkCommRateLimit(`upload:${session.user.id}`, 30, 60_000);
@@ -55,7 +75,15 @@ export async function POST(req: NextRequest) {
         ? file.name
         : String(formData.get("filename") || "attachment");
     const safeFilename = rawFilename.replace(/[^\w.\-()\s]/g, "_").slice(0, 140) || "attachment";
-    const mimeType = (file.type || "").toLowerCase();
+    const mimeType = (file.type || "").toLowerCase().split(";")[0].trim();
+
+    if (BLOCKED_MIME_TYPES.has(mimeType) || BLOCKED_EXT_RE.test(safeFilename)) {
+      return NextResponse.json(
+        { error: "Unsupported or potentially unsafe file type" },
+        { status: 400 }
+      );
+    }
+
     const isAudioOrVideo =
       mimeType.startsWith("audio/") ||
       mimeType.startsWith("video/") ||
@@ -63,7 +91,7 @@ export async function POST(req: NextRequest) {
     const isImageOrPdf =
       mimeType.startsWith("image/") ||
       mimeType === "application/pdf" ||
-      /\.(jpe?g|png|webp|gif|svg|bmp|avif|pdf)$/i.test(safeFilename);
+      /\.(jpe?g|png|webp|gif|bmp|avif|pdf)$/i.test(safeFilename);
 
     const resourceType: "image" | "video" | "raw" = isAudioOrVideo
       ? "video"
@@ -73,6 +101,7 @@ export async function POST(req: NextRequest) {
 
     const arrayBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
+    const userFolder = `manageo/chat/${session.user.id}`;
 
     const uploaded = await new Promise<{
       url: string;
@@ -82,7 +111,7 @@ export async function POST(req: NextRequest) {
     }>((resolve, reject) => {
       const stream = cloudinary.uploader.upload_stream(
         {
-          folder: "manageo/chat",
+          folder: userFolder,
           resource_type: resourceType,
           use_filename: true,
           unique_filename: true,
@@ -102,6 +131,14 @@ export async function POST(req: NextRequest) {
         }
       );
       stream.end(buffer);
+    });
+
+    await recordUploadedAsset({
+      publicId: uploaded.publicId,
+      ownerId: session.user.id,
+      folder: userFolder,
+      resourceType: uploaded.resourceType,
+      sizeBytes: file.size,
     });
 
     return NextResponse.json(uploaded, { status: 201 });
@@ -128,7 +165,7 @@ export async function DELETE(req: NextRequest) {
       resourceType = (body?.resourceType || resourceType).trim();
     }
 
-    if (!publicId || !publicId.startsWith("manageo/chat/")) {
+    if (!isValidPublicId(publicId) || !publicId.startsWith("manageo/chat/")) {
       return NextResponse.json(
         { error: "Invalid draft attachment publicId" },
         { status: 400 }
@@ -136,6 +173,13 @@ export async function DELETE(req: NextRequest) {
     }
 
     await dbConnect();
+    const owned = await verifyPublicIdOwnership(session.user.id, publicId, {
+      requiredPrefix: "manageo/chat/",
+    });
+    if (!owned) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
     const persisted = await ChatMessage.exists({ "attachments.publicId": publicId });
     if (persisted) {
       return NextResponse.json(

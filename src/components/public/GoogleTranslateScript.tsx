@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { usePathname } from "next/navigation";
 import Script from "next/script";
 import {
   clearGoogTransCookies,
@@ -61,7 +62,14 @@ if (typeof window !== "undefined" && !window.__googleTranslateGuardApplied) {
 }
 
 export function GoogleTranslateScript() {
+  const pathname = usePathname() || "";
+  const isSensitiveRoute =
+    pathname.startsWith("/dashboard/vault") ||
+    pathname.startsWith("/dashboard/money") ||
+    pathname.startsWith("/admin");
+
   useEffect(() => {
+    if (isSensitiveRoute) return;
     // 2. DEFINE INITIALIZATION CALLBACK FOR GOOGLE TRANSLATE
     window.googleTranslateElementInit = () => {
       try {
@@ -185,7 +193,11 @@ export function GoogleTranslateScript() {
       clearTimeout(timeoutId);
       observer.disconnect();
     };
-  }, []);
+  }, [isSensitiveRoute]);
+
+  if (isSensitiveRoute) {
+    return null;
+  }
 
   return (
     <>
@@ -197,7 +209,7 @@ export function GoogleTranslateScript() {
       />
       <Script
         id="google-translate-script"
-        src="//translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"
+        src="https://translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"
         strategy="afterInteractive"
       />
     </>

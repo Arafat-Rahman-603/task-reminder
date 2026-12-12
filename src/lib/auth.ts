@@ -4,6 +4,7 @@ import CredentialsProvider from "next-auth/providers/credentials";
 import bcrypt from "bcryptjs";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
+import { isSupportedLanguage } from "@/lib/client-language";
 
 export const authOptions: AuthOptions = {
   session: {
@@ -21,7 +22,7 @@ export const authOptions: AuthOptions = {
       name: "credentials",
       credentials: {
         email: { label: "Email", type: "email" },
-        password: { label: "Password", type: "password" }
+        password: { label: "Password", type: "password" },
       },
       async authorize(credentials) {
         if (!credentials?.email || !credentials?.password) {
@@ -35,6 +36,10 @@ export const authOptions: AuthOptions = {
           return null;
         }
 
+        if (user.isSuspended || user.status === "suspended") {
+          return null;
+        }
+
         const isPasswordValid = await bcrypt.compare(credentials.password, user.passwordHash);
         if (!isPasswordValid) {
           return null;
@@ -44,29 +49,39 @@ export const authOptions: AuthOptions = {
           id: user._id.toString(),
           name: user.name,
           email: user.email,
-          language: user.preferences?.language || 'en',
-          accountType: user.accountType || 'individual',
-          timezone: user.preferences?.timezone || 'UTC'
+          language: user.preferences?.language || "en",
+          accountType: user.accountType || "individual",
+          timezone: user.preferences?.timezone || "UTC",
         };
-      }
+      },
     }),
   ],
   callbacks: {
-    async signIn({ user, account, profile: _profile }) {
+    async signIn({ user, account, profile }) {
       if (account?.provider === "google") {
-        await dbConnect();
-        
-        // Find or create user
         const normalizedEmail = user.email?.toLowerCase().trim();
+        const isEmailVerifiedByGoogle = Boolean(
+          (profile as { email_verified?: boolean } | undefined)?.email_verified
+        );
+        if (!normalizedEmail || !isEmailVerifiedByGoogle) {
+          return false;
+        }
+
+        await dbConnect();
+
         let dbUser = await User.findOne({ email: normalizedEmail });
+        if (dbUser && (dbUser.isSuspended || dbUser.status === "suspended")) {
+          return false;
+        }
+
         if (!dbUser) {
           dbUser = await User.create({
             email: normalizedEmail,
             name: user.name || "User",
-            image: user.image,
+            avatarUrl: user.image,
             provider: "google",
             emailVerified: new Date(),
-            accountType: "individual" // default for google signup
+            accountType: "individual", // default for google signup
           });
 
           // Provision personal workspace for Google signup
@@ -89,12 +104,12 @@ export const authOptions: AuthOptions = {
         } else {
           // Google OAuth verified this email. Ensure emailVerified and provider reflect Google login.
           let updated = false;
-          
+
           if (!dbUser.emailVerified) {
             dbUser.emailVerified = new Date();
             updated = true;
           }
-          
+
           if (!dbUser.provider) {
             dbUser.provider = "google";
             updated = true;
@@ -103,8 +118,8 @@ export const authOptions: AuthOptions = {
             updated = true;
           }
 
-          if (user.image && !dbUser.image) {
-            dbUser.image = user.image;
+          if (user.image && !dbUser.avatarUrl) {
+            dbUser.avatarUrl = user.image;
             updated = true;
           }
 
@@ -112,13 +127,13 @@ export const authOptions: AuthOptions = {
             await dbUser.save();
           }
         }
-        
+
         user.id = dbUser._id.toString();
         user.name = dbUser.name;
-        user.image = dbUser.image;
-        user.language = dbUser.preferences?.language || 'en';
-        user.accountType = dbUser.accountType || 'individual';
-        user.timezone = dbUser.preferences?.timezone || 'UTC';
+        user.image = dbUser.avatarUrl;
+        user.language = dbUser.preferences?.language || "en";
+        user.accountType = dbUser.accountType || "individual";
+        user.timezone = dbUser.preferences?.timezone || "UTC";
         return true;
       }
       return true; // allow credentials signin
@@ -132,17 +147,22 @@ export const authOptions: AuthOptions = {
         token.accountType = user.accountType;
         token.timezone = user.timezone;
       }
-      if (trigger === "update" && session?.name) {
-        token.name = session.name;
+      if (trigger === "update" && typeof session?.name === "string" && session.name.trim()) {
+        token.name = session.name.trim().slice(0, 120);
       }
-      if (trigger === "update" && session?.image) {
+      if (trigger === "update" && typeof session?.image === "string") {
         token.image = session.image;
       }
-      if (trigger === "update" && session?.language) {
+      if (trigger === "update" && isSupportedLanguage(session?.language)) {
         token.language = session.language;
       }
-      if (trigger === "update" && session?.timezone) {
-        token.timezone = session.timezone;
+      if (trigger === "update" && typeof session?.timezone === "string" && session.timezone.trim().length <= 64) {
+        try {
+          Intl.DateTimeFormat(undefined, { timeZone: session.timezone.trim() });
+          token.timezone = session.timezone.trim();
+        } catch {
+          // Ignore invalid timezone updates
+        }
       }
       return token;
     },

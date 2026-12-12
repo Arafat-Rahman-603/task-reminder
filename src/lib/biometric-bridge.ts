@@ -181,7 +181,6 @@ export async function registerBiometricCredential(options: {
         },
         pubKeyCredParams: [
           { type: "public-key", alg: -7 }, // ES256
-          { type: "public-key", alg: -257 }, // RS256
         ],
         authenticatorSelection: {
           authenticatorAttachment: "platform",

@@ -3,7 +3,9 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import { getCommAuthSession } from "@/lib/comm/auth-helper";
 import dbConnect from "@/lib/db";
+import ChatConversation from "@/models/ChatConversation";
 import ChatMessage from "@/models/ChatMessage";
+import { verifyPublicIdOwnership } from "@/lib/cloudinary-server";
 import {
   assertConversationMember,
   getBlockRelation,
@@ -14,10 +16,7 @@ import {
 } from "@/lib/comm/server-helpers";
 import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import { hasGroupPermission } from "@/lib/comm/permissions";
-import {
-  isUserConnectedSSE,
-  publishCommEventToMany,
-} from "@/lib/notifications/sse-service";
+import { publishCommEventToMany } from "@/lib/notifications/sse-service";
 import { sendPushNotification } from "@/lib/notifications/firebase-server";
 
 export const dynamic = "force-dynamic";
@@ -33,8 +32,17 @@ const AttachmentSchema = z.object({
   originalFilename: z.string().optional(),
 });
 
+const EncryptionPayloadSchema = z.object({
+  alg: z.literal("ECDH-P256-AES256GCM"),
+  iv: z.string().min(8).max(128),
+  senderPublicKey: z.string().min(20).max(1024),
+  keyVersion: z.number().int().min(1).max(10).optional().default(1),
+});
+
 const SendMessageSchema = z.object({
   content: z.string().max(5000).optional().default(""),
+  encryptedContent: z.string().max(16000).optional(),
+  encryption: EncryptionPayloadSchema.optional(),
   attachments: z.array(AttachmentSchema).max(10).optional().default([]),
   replyToMessageId: z.string().optional(),
   viewOnce: z.boolean().optional().default(false),
@@ -64,17 +72,35 @@ export async function GET(
     const mediaOnly = req.nextUrl.searchParams.get("mediaOnly") === "1";
     const pinnedOnly = req.nextUrl.searchParams.get("pinnedOnly") === "1";
 
+    const now = new Date();
+    const myEntry = getParticipantEntry(conv, session.user.id);
+    const andFilters: Array<Record<string, unknown>> = [
+      {
+        $or: [
+          { expiresAt: null },
+          { expiresAt: { $exists: false } },
+          { expiresAt: { $gt: now } },
+        ],
+      },
+    ];
+    if (myEntry?.hiddenAt) {
+      andFilters.push({ createdAt: { $gt: myEntry.hiddenAt } });
+    }
+
     const query: Record<string, unknown> = {
       conversationId: conv._id,
       deletedForUserIds: { $ne: new mongoose.Types.ObjectId(session.user.id) },
+      $and: andFilters,
     };
     if (q) {
       const regex = new RegExp(escapeSearchRegex(q), "i");
       query.isDeleted = { $ne: true };
-      query.$or = [
-        { content: { $regex: regex } },
-        { "attachments.originalFilename": { $regex: regex } },
-      ];
+      andFilters.push({
+        $or: [
+          { content: { $regex: regex } },
+          { "attachments.originalFilename": { $regex: regex } },
+        ],
+      });
     }
     if (mediaOnly) {
       query.isDeleted = { $ne: true };
@@ -138,10 +164,14 @@ export async function POST(
     }
 
     const text = parsed.data.content.trim();
+    const rawEnc = parsed.data.encryptedContent?.trim() || "";
+    const encryption = parsed.data.encryption;
+    const isEncryptedMsg = Boolean(rawEnc && encryption);
+    const encryptedContent = isEncryptedMsg ? rawEnc : "";
     const attachments = parsed.data.attachments;
-    if (!text && attachments.length === 0) {
+    if (!text && !isEncryptedMsg && attachments.length === 0) {
       return NextResponse.json(
-        { error: "Message text or attachment is required" },
+        { error: "Message text, encrypted payload, or attachment is required" },
         { status: 400 }
       );
     }
@@ -166,6 +196,27 @@ export async function POST(
         { error: "You do not have permission to send messages in this group" },
         { status: 403 }
       );
+    }
+
+    if (conv.isEncrypted && conv.type === "direct" && text && !(encryptedContent && encryption)) {
+      return NextResponse.json(
+        { error: "This conversation has End-to-End Encryption enabled. Please refresh keys and send encrypted ciphertext." },
+        { status: 400 }
+      );
+    }
+
+    if (attachments.length > 0) {
+      for (const att of attachments) {
+        if (!att.publicId.startsWith(`manageo/chat/${myId}/`)) {
+          const owned = await verifyPublicIdOwnership(myId, att.publicId);
+          if (!owned) {
+            return NextResponse.json(
+              { error: "Unauthorized attachment reference" },
+              { status: 403 }
+            );
+          }
+        }
+      }
     }
 
     if (conv.type === "direct") {
@@ -194,7 +245,16 @@ export async function POST(
             { status: 403 }
           );
         }
-        if ((conv.requestMessageCount || 0) >= 1) {
+        const claimed = await ChatConversation.findOneAndUpdate(
+          {
+            _id: conv._id,
+            requestStatus: "pending",
+            $or: [{ requestMessageCount: { $lt: 1 } }, { requestMessageCount: { $exists: false } }],
+          },
+          { $inc: { requestMessageCount: 1 } },
+          { returnDocument: "after" }
+        );
+        if (!claimed) {
           return NextResponse.json(
             {
               error:
@@ -203,7 +263,7 @@ export async function POST(
             { status: 403 }
           );
         }
-        conv.requestMessageCount = (conv.requestMessageCount || 0) + 1;
+        conv.requestMessageCount = claimed.requestMessageCount || 1;
       }
     }
 
@@ -223,6 +283,7 @@ export async function POST(
         ]);
         const previewText =
           serializedTarget.content ||
+          (serializedTarget.encryptedContent ? "🔒 Encrypted message" : "") ||
           serializedTarget.attachments[0]?.originalFilename ||
           "Attachment";
         replyTo = {
@@ -235,15 +296,22 @@ export async function POST(
 
     const now = new Date();
     const myObjId = new mongoose.Types.ObjectId(myId);
-    const msgType = attachments.length > 0 && !text ? "attachment" : "text";
+    const msgType = attachments.length > 0 && !text && !encryptedContent ? "attachment" : "text";
     const senderName = session.user.name || "User";
     const isViewOnce = Boolean(parsed.data.viewOnce && attachments.length > 0);
+    const disappearingSecs =
+      typeof conv.disappearingMessagesSeconds === "number" && conv.disappearingMessagesSeconds > 0
+        ? conv.disappearingMessagesSeconds
+        : 0;
+    const expiresAt = disappearingSecs > 0 ? new Date(now.getTime() + disappearingSecs * 1000) : null;
 
     const created = await ChatMessage.create({
       conversationId: conv._id,
       senderId: myObjId,
       type: msgType,
-      content: text,
+      content: isEncryptedMsg ? "" : text,
+      ...(isEncryptedMsg ? { encryptedContent, encryption } : {}),
+      expiresAt,
       attachments,
       viewOnce: isViewOnce,
       viewOnceOpenedBy: [],
@@ -252,7 +320,9 @@ export async function POST(
     });
 
     const summaryText =
-      text ||
+      (encryptedContent && encryption
+        ? "🔒 Encrypted message"
+        : text) ||
       (isViewOnce
         ? "View-once media"
         : attachments.length === 1
@@ -268,6 +338,11 @@ export async function POST(
       createdAt: now,
     };
     conv.lastMessageAt = now;
+    if (Array.isArray(conv.participants)) {
+      for (const participant of conv.participants) {
+        participant.hiddenAt = null;
+      }
+    }
     const myParticipant = getParticipantEntry(conv, myId);
     if (myParticipant) {
       myParticipant.lastReadAt = now;
@@ -286,19 +361,26 @@ export async function POST(
       message: messageDto,
     });
 
-    const offlineRecipients = audience.filter(
-      (uid) => uid !== myId && !isUserConnectedSSE(uid)
-    );
-    if (offlineRecipients.length > 0) {
-      void sendPushNotification({
-        userId: offlineRecipients,
-        title: senderName,
-        body: summaryText.slice(0, 140),
-        url: `/dashboard/messages?chat=${encodeURIComponent(id)}`,
-        type: "comm_message",
-        entityId: id,
-        collapseId: `comm-msg-${id}`,
-      }).catch(() => {});
+    const pushRecipients = (conv.participants || [])
+      .filter((p) => {
+        const uid = p.userId?.toString?.() || "";
+        return uid && uid !== myId && !p.muted;
+      })
+      .map((p) => p.userId.toString());
+
+    if (pushRecipients.length > 0) {
+      await Promise.race([
+        sendPushNotification({
+          userId: pushRecipients,
+          title: senderName,
+          body: summaryText.slice(0, 140),
+          url: `/dashboard/messages?chat=${encodeURIComponent(id)}`,
+          type: "comm_message",
+          entityId: id,
+          collapseId: `comm-msg-${id}`,
+        }).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
     }
 
     return NextResponse.json({ message: messageDto }, { status: 201 });

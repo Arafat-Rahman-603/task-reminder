@@ -6,13 +6,14 @@ import User from "@/models/User";
 import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import { buildAssetProxyUrl } from "@/lib/media-utils";
 import { isValidRingtoneFile } from "@/lib/comm/ringtone-validation";
+import { recordUploadedAsset } from "@/lib/cloudinary-server";
 
 export const dynamic = "force-dynamic";
 
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "demo",
-  api_key: process.env.CLOUDINARY_API_KEY || "1234567890",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "dummy_secret",
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+  api_key: process.env.CLOUDINARY_API_KEY || "",
+  api_secret: process.env.CLOUDINARY_API_SECRET || "",
   secure: true,
   analytics: false,
 });
@@ -22,6 +23,14 @@ export async function POST(req: NextRequest) {
     const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    if (
+      !process.env.CLOUDINARY_CLOUD_NAME ||
+      !process.env.CLOUDINARY_API_KEY ||
+      !process.env.CLOUDINARY_API_SECRET
+    ) {
+      return NextResponse.json({ error: "File storage is not configured" }, { status: 500 });
     }
 
     const rate = checkCommRateLimit(`ringtone:${session.user.id}`, 10, 60_000);
@@ -112,6 +121,14 @@ export async function POST(req: NextRequest) {
       filename: safeName,
     });
 
+    await recordUploadedAsset({
+      publicId: uploaded.publicId,
+      ownerId: session.user.id,
+      folder: "manageo/ringtones",
+      resourceType: "video",
+      sizeBytes: file.size,
+    });
+
     const updated = {
       ringtone: "custom" as const,
       ringtoneVolume:
@@ -137,6 +154,14 @@ export async function DELETE(req: NextRequest) {
     const session = await getCommAuthSession(req);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    if (
+      !process.env.CLOUDINARY_CLOUD_NAME ||
+      !process.env.CLOUDINARY_API_KEY ||
+      !process.env.CLOUDINARY_API_SECRET
+    ) {
+      return NextResponse.json({ error: "File storage is not configured" }, { status: 500 });
     }
 
     await dbConnect();

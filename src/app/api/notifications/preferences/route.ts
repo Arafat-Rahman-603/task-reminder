@@ -5,6 +5,50 @@ import dbConnect from "@/lib/db";
 import { NotificationPreference } from "@/models/NotificationPreference";
 import User from "@/models/User";
 import mongoose from "mongoose";
+import { z } from "zod";
+
+const timeHhMm = z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Invalid HH:mm time");
+
+const notificationPreferencesSchema = z
+  .object({
+    pushEnabled: z.boolean().optional(),
+    taskReminders: z.boolean().optional(),
+    routineReminders: z.boolean().optional(),
+    dailyOverview: z
+      .object({
+        enabled: z.boolean().optional(),
+        time: timeHhMm.optional(),
+      })
+      .optional(),
+    morningSummary: z
+      .object({
+        enabled: z.boolean().optional(),
+        time: timeHhMm.optional(),
+      })
+      .optional(),
+    quietHours: z
+      .object({
+        enabled: z.boolean().optional(),
+        start: timeHhMm.optional(),
+        end: timeHhMm.optional(),
+      })
+      .optional(),
+    timezone: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .refine((tz) => {
+        try {
+          new Intl.DateTimeFormat("en-US", { timeZone: tz });
+          return true;
+        } catch {
+          return false;
+        }
+      }, "Invalid IANA timezone")
+      .optional(),
+  })
+  .strict();
 
 export async function GET(req: Request) {
   try {
@@ -83,11 +127,24 @@ export async function PUT(req: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await req.json();
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+
+    const parsed = notificationPreferencesSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "Invalid notification preferences" },
+        { status: 400 }
+      );
+    }
+    const body = parsed.data;
 
     await dbConnect();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const userId = new mongoose.Types.ObjectId((session.user as any).id);
+    const userId = new mongoose.Types.ObjectId(session.user.id);
 
     const updated = await NotificationPreference.findOneAndUpdate(
       { userId },

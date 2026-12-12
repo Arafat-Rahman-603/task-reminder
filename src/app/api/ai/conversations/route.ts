@@ -6,6 +6,9 @@ import mongoose from "mongoose";
 import dbConnect from "@/lib/db";
 import AiConversation from "@/models/AiConversation";
 import { getActiveWorkspaceInfo } from "@/actions/workspace.actions";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
+import { isActiveAiUser } from "@/lib/ai/auth-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -22,6 +25,13 @@ export async function GET(req: NextRequest) {
     }
 
     await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
+    const rate = checkCommRateLimit(`ai-convs:${session.user.id}`, 60, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json({ error: "Too many requests" }, { status: 429 });
+    }
     const { searchParams } = new URL(req.url);
     let workspaceId = searchParams.get("workspaceId") || undefined;
     const query = searchParams.get("q")?.trim() || "";
@@ -29,6 +39,14 @@ export async function GET(req: NextRequest) {
     if (!workspaceId) {
       const wsInfo = await getActiveWorkspaceInfo();
       workspaceId = wsInfo?.activeWorkspace?._id;
+    }
+
+    if (workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)) {
+      try {
+        await verifyWorkspaceAccess(workspaceId, "viewer");
+      } catch {
+        return NextResponse.json({ error: "Workspace access denied" }, { status: 403 });
+      }
     }
 
     const filter: Record<string, unknown> = {
@@ -79,6 +97,13 @@ export async function POST(req: NextRequest) {
     }
 
     await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
+    const rate = checkCommRateLimit(`ai-convs-post:${session.user.id}`, 30, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json({ error: "Too many requests" }, { status: 429 });
+    }
     let workspaceId = parsed.data.workspaceId;
     if (!workspaceId) {
       const wsInfo = await getActiveWorkspaceInfo();
@@ -86,6 +111,11 @@ export async function POST(req: NextRequest) {
     }
     if (!workspaceId || !mongoose.Types.ObjectId.isValid(workspaceId)) {
       return NextResponse.json({ error: "Valid workspaceId required" }, { status: 400 });
+    }
+    try {
+      await verifyWorkspaceAccess(workspaceId, "viewer");
+    } catch {
+      return NextResponse.json({ error: "Workspace access denied" }, { status: 403 });
     }
 
     const created = await AiConversation.create({

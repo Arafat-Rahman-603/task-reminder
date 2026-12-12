@@ -35,21 +35,7 @@ export async function GET(req: NextRequest) {
       },
     ];
 
-    // 1. Public NEXT_PUBLIC_TURN_* fallback if set
-    const publicTurnUrls = parseCommaUrls(process.env.NEXT_PUBLIC_TURN_URL);
-    if (publicTurnUrls.length > 0) {
-      iceServers.push({
-        urls: publicTurnUrls.length === 1 ? publicTurnUrls[0] : publicTurnUrls,
-        ...(process.env.NEXT_PUBLIC_TURN_USERNAME
-          ? { username: process.env.NEXT_PUBLIC_TURN_USERNAME }
-          : {}),
-        ...(process.env.NEXT_PUBLIC_TURN_CREDENTIAL
-          ? { credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL }
-          : {}),
-      });
-    }
-
-    // 2. Server-only static TURN credentials (TURN_URLS / TURN_URL)
+    // Server-only static TURN credentials (TURN_URLS / TURN_URL)
     const staticTurnUrls = parseCommaUrls(
       process.env.TURN_URLS || process.env.TURN_URL
     );

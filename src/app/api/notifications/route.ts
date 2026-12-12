@@ -7,15 +7,16 @@ import User from "@/models/User";
 import { notifyUserViaSSE } from "@/lib/notifications/sse-service";
 import mongoose from "mongoose";
 import { z } from "zod";
+import { sanitizeHref } from "@/lib/security-utils";
 
 // Schema for external/FCM-to-DB notification sync
 const FCMNotificationSchema = z.object({
-  title: z.string(),
-  body: z.string(),
-  type: z.string().optional(),
-  entityId: z.string().optional(),
-  notificationId: z.string().optional(),
-  url: z.string().optional(),
+  title: z.string().trim().min(1).max(300),
+  body: z.string().trim().min(1).max(2000),
+  type: z.string().max(60).optional(),
+  entityId: z.string().max(120).optional(),
+  notificationId: z.string().max(120).optional(),
+  url: z.string().max(1000).optional(),
 });
 
 export async function POST(req: Request) {
@@ -27,7 +28,12 @@ export async function POST(req: Request) {
 
     await dbConnect();
     const userId = new mongoose.Types.ObjectId(session.user.id);
-    const body = await req.json();
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
 
     const parsed = FCMNotificationSchema.safeParse(body);
     if (!parsed.success) {
@@ -108,7 +114,7 @@ export async function POST(req: Request) {
       type: notificationType,
       title,
       body: message,
-      url,
+      url: url ? sanitizeHref(url) || "/dashboard" : undefined,
       entityType: mappedEntityType,
       entityId,
       status: "SENT",
@@ -155,7 +161,7 @@ export async function GET() {
       priority: n.metadata?.priority || 'medium',
       title: n.title,
       message: n.body,
-      link: n.url || null,
+      link: n.url ? sanitizeHref(n.url) || "/dashboard" : null,
       date: n.createdAt,
       read: !!n.readAt
     }));
@@ -181,11 +187,16 @@ export async function PATCH(req: Request) {
 
     await dbConnect();
     const userId = new mongoose.Types.ObjectId(session.user.id);
-    const body = await req.json();
+    let body: Record<string, unknown>;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
 
     if (body.action === 'markAllRead') {
       await Notification.updateMany(
-        { userId, readAt: { $exists: false } },
+        { userId, $or: [{ readAt: { $exists: false } }, { readAt: null }] },
         { $set: { readAt: new Date() } }
       );
       notifyUserViaSSE(userId.toString(), { type: 'NOTIFICATIONS_READ', all: true });
@@ -193,14 +204,16 @@ export async function PATCH(req: Request) {
     }
 
     const { id, read } = body;
-    if (!id) return NextResponse.json({ error: "Missing ID" }, { status: 400 });
+    if (typeof id !== "string" || !mongoose.Types.ObjectId.isValid(id)) {
+      return NextResponse.json({ error: "Invalid or missing ID" }, { status: 400 });
+    }
 
     await Notification.findOneAndUpdate(
       { _id: new mongoose.Types.ObjectId(id), userId },
       { $set: { readAt: read ? new Date() : null } }
     );
 
-    notifyUserViaSSE(userId.toString(), { type: 'NOTIFICATION_UPDATED', id, read });
+    notifyUserViaSSE(userId.toString(), { type: 'NOTIFICATION_UPDATED', id, read: Boolean(read) });
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("Failed to update notification:", error);
@@ -228,7 +241,9 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ success: true });
     }
 
-    if (!id) return NextResponse.json({ error: "Missing ID" }, { status: 400 });
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      return NextResponse.json({ error: "Invalid or missing ID" }, { status: 400 });
+    }
 
     await Notification.findOneAndDelete({ _id: new mongoose.Types.ObjectId(id), userId });
     notifyUserViaSSE(userId.toString(), { type: 'NOTIFICATIONS_DELETED', id });

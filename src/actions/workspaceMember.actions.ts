@@ -6,22 +6,33 @@ import Workspace from "@/models/Workspace";
 import User from "@/models/User";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
-import { Role, IWorkspacePermissions, getDefaultPermissions } from "@/lib/workspace";
+import { Role, IWorkspacePermissions, getDefaultPermissions, verifyWorkspaceAccess } from "@/lib/workspace";
+import { executeInTransaction } from "@/lib/db-transaction";
+import { z } from "zod";
 import AuditLog from "@/models/AuditLog";
 import { Types } from "mongoose";
 
+const roleMutationSchema = z.enum(["admin", "member", "viewer"]);
+const memberStatusSchema = z.enum(["active", "suspended"]);
+const permBool = z.boolean().optional();
+const customPermissionsSchema = z
+  .object({
+    tasks: z.object({ view: permBool, create: permBool, edit: permBool, delete: permBool }).optional(),
+    projects: z.object({ view: permBool, create: permBool, edit: permBool, delete: permBool }).optional(),
+    routines: z.object({ view: permBool, manage: permBool }).optional(),
+    notes: z.object({ view: permBool, create: permBool, edit: permBool, delete: permBool }).optional(),
+    ideas: z.object({ view: permBool, create: permBool, edit: permBool, delete: permBool }).optional(),
+    customSections: z.object({ view: permBool, manage: permBool }).optional(),
+    members: z.object({ view: permBool, invite: permBool, manage: permBool }).optional(),
+    settings: z.object({ view: permBool, manage: permBool }).optional(),
+  })
+  .strict();
+
 export async function getWorkspaceMembers(workspaceId: string) {
+  await verifyWorkspaceAccess(workspaceId, "viewer");
   const session = await getServerSession(authOptions);
   if (!session || !session.user) throw new Error("Unauthorized");
-  const currentUserId = session.user.id;
-
   await dbConnect();
-
-  // Verify caller is a member
-  const callerMembership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-  if (!callerMembership) {
-    throw new Error("You are not a member of this workspace");
-  }
 
   // Ensure User model is loaded for populate
   void User;
@@ -69,35 +80,34 @@ export async function updateMemberRole(
   customPermissions?: IWorkspacePermissions,
   customRoleId?: string | null
 ) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const currentUserId = session.user.id;
+  if (!Types.ObjectId.isValid(targetUserId)) {
+    throw new Error("Invalid target user ID");
+  }
+  const { membership: callerMembership, user, workspace } = await verifyWorkspaceAccess(
+    workspaceId,
+    "admin",
+    "members",
+    "manage"
+  );
+  const currentUserId = user.id;
 
   if (currentUserId === targetUserId) {
     throw new Error("You cannot change your own role");
   }
 
-  await dbConnect();
-
-  // Verify caller permissions
-  const callerMembership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-  if (!callerMembership || !["owner", "admin"].includes(callerMembership.role)) {
-    throw new Error("Unauthorized: Only workspace owners and admins can manage member roles");
+  const parsedRole = roleMutationSchema.safeParse(newRole);
+  if (!parsedRole.success) {
+    throw new Error("Invalid role: ownership transfer must use transferWorkspaceOwnership");
   }
+  const validatedRole = parsedRole.data;
 
-  const workspace = await Workspace.findById(workspaceId);
-  if (!workspace || workspace.isArchived) {
-    throw new Error("Workspace not found or archived");
+  if (workspace.isArchived || workspace.type === "personal") {
+    throw new Error("Cannot modify member roles in a personal or archived workspace");
   }
 
   // Invariant: Workspace owner's role cannot be modified by anyone
   if (workspace.ownerId.toString() === targetUserId) {
     throw new Error("The workspace owner's role cannot be modified");
-  }
-
-  // Admin cannot promote anyone to owner
-  if (newRole === "owner" && callerMembership.role !== "owner") {
-    throw new Error("Only the current workspace owner can transfer ownership");
   }
 
   const targetMembership = await WorkspaceMembership.findOne({ workspaceId, userId: targetUserId });
@@ -113,20 +123,38 @@ export async function updateMemberRole(
   const prevRole = targetMembership.role;
 
   if (customRoleId) {
+    if (!Types.ObjectId.isValid(customRoleId)) {
+      throw new Error("Invalid custom role ID");
+    }
     const WorkspaceRole = (await import("@/models/WorkspaceRole")).default;
     const roleDoc = await WorkspaceRole.findOne({ _id: customRoleId, workspaceId });
     if (!roleDoc) {
       throw new Error("Custom role not found");
+    }
+    if (callerMembership.role !== "owner" && (roleDoc.baseRole === "admin" || roleDoc.permissions?.settings?.manage === true)) {
+      throw new Error("Only the workspace owner can assign an admin-tier role or settings.manage permission");
     }
     targetMembership.role = roleDoc.baseRole;
     targetMembership.customRoleId = roleDoc._id;
     targetMembership.customRoleName = roleDoc.name;
     targetMembership.permissions = roleDoc.permissions;
   } else {
-    targetMembership.role = newRole;
+    if (callerMembership.role !== "owner" && validatedRole === "admin") {
+      throw new Error("Only the workspace owner can promote members to admin");
+    }
+    const validatedCustomPerms = customPermissions
+      ? customPermissionsSchema.parse(customPermissions)
+      : undefined;
+    if (callerMembership.role !== "owner" && validatedCustomPerms?.settings?.manage === true) {
+      throw new Error("Only the workspace owner can grant settings.manage permission");
+    }
+    targetMembership.role = validatedRole;
     targetMembership.customRoleId = null;
     targetMembership.customRoleName = null;
-    targetMembership.permissions = customPermissions || getDefaultPermissions(newRole);
+    const defaults = getDefaultPermissions(validatedRole);
+    targetMembership.permissions = validatedCustomPerms
+      ? { ...defaults, ...validatedCustomPerms } as IWorkspacePermissions
+      : defaults;
   }
 
   await targetMembership.save();
@@ -156,31 +184,28 @@ export async function updateMemberRole(
 }
 
 export async function removeWorkspaceMember(workspaceId: string, targetUserId: string) {
+  if (!Types.ObjectId.isValid(targetUserId)) {
+    throw new Error("Invalid target user ID");
+  }
   const session = await getServerSession(authOptions);
   if (!session || !session.user) throw new Error("Unauthorized");
-  const currentUserId = session.user.id;
+  const isSelfLeaving = session.user.id === targetUserId;
 
-  await dbConnect();
+  const { membership: callerMembership, user, workspace } = await verifyWorkspaceAccess(
+    workspaceId,
+    isSelfLeaving ? "viewer" : "admin",
+    isSelfLeaving ? undefined : "members",
+    isSelfLeaving ? undefined : "manage"
+  );
+  const currentUserId = user.id;
 
-  const workspace = await Workspace.findById(workspaceId);
-  if (!workspace || workspace.isArchived) {
-    throw new Error("Workspace not found or archived");
+  if (workspace.isArchived || workspace.type === "personal") {
+    throw new Error("Workspace not found, personal, or archived");
   }
 
   // Invariant: Workspace OWNER cannot be removed!
   if (workspace.ownerId.toString() === targetUserId) {
     throw new Error("The workspace owner cannot be removed from their workspace");
-  }
-
-  const callerMembership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-  if (!callerMembership) {
-    throw new Error("Unauthorized");
-  }
-
-  // If removing someone else, must be owner or admin
-  const isSelfLeaving = currentUserId === targetUserId;
-  if (!isSelfLeaving && !["owner", "admin"].includes(callerMembership.role)) {
-    throw new Error("Unauthorized: Only workspace owners and admins can remove members");
   }
 
   const targetMembership = await WorkspaceMembership.findOne({ workspaceId, userId: targetUserId });
@@ -189,7 +214,7 @@ export async function removeWorkspaceMember(workspaceId: string, targetUserId: s
   }
 
   // Admin cannot remove another admin
-  if (!isSelfLeaving && callerMembership.role === "admin" && targetMembership.role === "admin") {
+  if (!isSelfLeaving && callerMembership.role === "admin" && ["owner", "admin"].includes(targetMembership.role)) {
     throw new Error("Admins cannot remove other admins");
   }
 
@@ -219,24 +244,29 @@ export async function toggleMemberStatus(
   targetUserId: string,
   newStatus: "active" | "suspended"
 ) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const currentUserId = session.user.id;
+  if (!Types.ObjectId.isValid(targetUserId)) {
+    throw new Error("Invalid target user ID");
+  }
+  const parsedStatus = memberStatusSchema.safeParse(newStatus);
+  if (!parsedStatus.success) {
+    throw new Error("Invalid membership status");
+  }
+  const validatedStatus = parsedStatus.data;
+
+  const { membership: callerMembership, user, workspace } = await verifyWorkspaceAccess(
+    workspaceId,
+    "admin",
+    "members",
+    "manage"
+  );
+  const currentUserId = user.id;
 
   if (currentUserId === targetUserId) {
     throw new Error("You cannot change your own membership status");
   }
 
-  await dbConnect();
-
-  const callerMembership = await WorkspaceMembership.findOne({ workspaceId, userId: currentUserId });
-  if (!callerMembership || !["owner", "admin"].includes(callerMembership.role)) {
-    throw new Error("Unauthorized: Only workspace owners and admins can suspend or activate members");
-  }
-
-  const workspace = await Workspace.findById(workspaceId);
-  if (!workspace || workspace.isArchived) {
-    throw new Error("Workspace not found or archived");
+  if (workspace.isArchived || workspace.type === "personal") {
+    throw new Error("Workspace not found, personal, or archived");
   }
 
   // Workspace owner cannot be suspended
@@ -253,7 +283,7 @@ export async function toggleMemberStatus(
     throw new Error("Admins cannot change the status of other admins or the workspace owner");
   }
 
-  targetMembership.status = newStatus;
+  targetMembership.status = validatedStatus;
   await targetMembership.save();
 
   try {
@@ -280,19 +310,18 @@ export async function transferWorkspaceOwnership(
   workspaceId: string,
   newOwnerUserId: string
 ) {
-  const session = await getServerSession(authOptions);
-  if (!session || !session.user) throw new Error("Unauthorized");
-  const currentUserId = session.user.id;
+  if (!Types.ObjectId.isValid(newOwnerUserId)) {
+    throw new Error("Invalid new owner user ID");
+  }
+  const { user, workspace } = await verifyWorkspaceAccess(workspaceId, "owner");
+  const currentUserId = user.id;
 
   if (currentUserId === newOwnerUserId) {
     throw new Error("You are already the owner of this workspace");
   }
 
-  await dbConnect();
-
-  const workspace = await Workspace.findById(workspaceId);
-  if (!workspace || workspace.isArchived) {
-    throw new Error("Workspace not found or archived");
+  if (workspace.isArchived || workspace.type === "personal") {
+    throw new Error("Workspace not found, personal, or archived");
   }
 
   if (workspace.ownerId.toString() !== currentUserId) {
@@ -312,25 +341,32 @@ export async function transferWorkspaceOwnership(
     throw new Error("Cannot transfer ownership to a suspended member");
   }
 
-  // 1. Update workspace ownerId
-  workspace.ownerId = new Types.ObjectId(newOwnerUserId);
-  await workspace.save();
-
-  // 2. Demote current owner to admin
   const currentOwnerMembership = await WorkspaceMembership.findOne({
     workspaceId,
     userId: currentUserId,
   });
-  if (currentOwnerMembership) {
-    currentOwnerMembership.role = "admin";
-    currentOwnerMembership.permissions = getDefaultPermissions("admin");
-    await currentOwnerMembership.save();
-  }
 
-  // 3. Promote target user to owner
-  targetMembership.role = "owner";
-  targetMembership.permissions = getDefaultPermissions("owner");
-  await targetMembership.save();
+  await executeInTransaction(
+    async (dbSession) => {
+      const saveOpts = dbSession ? { session: dbSession } : undefined;
+      // 1. Update workspace ownerId
+      workspace.ownerId = new Types.ObjectId(newOwnerUserId);
+      await workspace.save(saveOpts);
+
+      // 2. Demote current owner to admin
+      if (currentOwnerMembership) {
+        currentOwnerMembership.role = "admin";
+        currentOwnerMembership.permissions = getDefaultPermissions("admin");
+        await currentOwnerMembership.save(saveOpts);
+      }
+
+      // 3. Promote target user to owner
+      targetMembership.role = "owner";
+      targetMembership.permissions = getDefaultPermissions("owner");
+      await targetMembership.save(saveOpts);
+    },
+    { requireTransactions: false }
+  );
 
   // 4. Record Audit Log
   try {

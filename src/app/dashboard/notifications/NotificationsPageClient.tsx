@@ -7,6 +7,7 @@ import {
   notifyNotificationsChanged,
 } from "@/lib/notifications/notification-events";
 import { formatDateTime } from "@/lib/dateUtils";
+import { sanitizeHref } from "@/lib/security-utils";
 
 type Notification = {
   id: string;
@@ -166,9 +167,9 @@ export default function NotificationsPageClient() {
                     ) : notif.type === "routine_reminder" ? (
                       <Check className="w-6 h-6 text-success" />
                     ) : notif.type === "daily_summary" ? (
-                      <Moon className="w-6 h-6 text-indigo-400" />
+                      <Moon className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
                     ) : notif.type === "morning_summary" ? (
-                      <Sun className="w-6 h-6 text-amber-400" />
+                      <Sun className="w-6 h-6 text-amber-600 dark:text-amber-400" />
                     ) : (
                       <Bell className="w-6 h-6 text-warning" />
                     )}
@@ -188,9 +189,9 @@ export default function NotificationsPageClient() {
                     <p className="text-[11px] text-on-surface-variant/70 mt-2 uppercase tracking-wider font-semibold" suppressHydrationWarning>
                       {formatDateTime(notif.date, timezone)}
                     </p>
-                    {notif.link && (
+                    {notif.link && sanitizeHref(notif.link) && (
                       <a
-                        href={notif.link}
+                        href={sanitizeHref(notif.link) || "#"}
                         className="inline-block mt-3 text-sm font-semibold text-stitch-primary hover:underline"
                       >
                         View Details →

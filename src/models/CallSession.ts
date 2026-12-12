@@ -17,6 +17,7 @@ export interface ICallSession extends Document {
   isGroup: boolean;
   hostId: Types.ObjectId;
   invitedUserIds: Types.ObjectId[];
+  kickedUserIds: Types.ObjectId[];
   participantLogs: ICallParticipantLog[];
   status: "ringing" | "active" | "ended" | "missed" | "declined";
   isLocked: boolean;
@@ -62,6 +63,7 @@ const CallSessionSchema = new Schema<ICallSession>(
     isGroup: { type: Boolean, default: false },
     hostId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     invitedUserIds: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    kickedUserIds: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
     participantLogs: { type: [CallParticipantLogSchema], default: [] },
     status: {
       type: String,

@@ -5,9 +5,13 @@ import mongoose from "mongoose";
 import dbConnect from "@/lib/db";
 import McpApiKey, { IMcpKeyScopes } from "@/models/McpApiKey";
 import WorkspaceMembership from "@/models/WorkspaceMembership";
+import User from "@/models/User";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import { hashMcpToken } from "@/lib/server-crypto";
 import { executeManageoTool, toMcpToolsList } from "@/lib/ai/tools";
 import { isModuleAllowedForScopes, normalizeMcpScopes } from "@/lib/mcp-scopes";
+import { buildVisibilityMongoFilter } from "@/lib/itemPermissions";
+import { hasModulePermission, type IWorkspacePermissions } from "@/lib/workspacePermissions";
 import Task from "@/models/Task";
 import Idea from "@/models/Idea";
 import Note from "@/models/Note";
@@ -70,6 +74,7 @@ async function authenticateMcpRequest(req: NextRequest): Promise<{
   workspaceId: string;
   scopes: IMcpKeyScopes;
   keyId: string;
+  membership: { role: string; permissions?: IWorkspacePermissions };
 } | null> {
   const rawToken = extractBearerToken(req);
   if (!rawToken) {
@@ -92,13 +97,19 @@ async function authenticateMcpRequest(req: NextRequest): Promise<{
       return null;
     }
 
-    const membership = await WorkspaceMembership.findOne({
-      workspaceId: oauthToken.workspaceId,
-      userId: oauthToken.userId,
-      status: { $ne: "suspended" },
-    }).lean();
+    const [membership, activeUser] = await Promise.all([
+      WorkspaceMembership.findOne({
+        workspaceId: oauthToken.workspaceId,
+        userId: oauthToken.userId,
+        status: { $ne: "suspended" },
+      }).lean(),
+      User.findById(oauthToken.userId).select("isSuspended status").lean() as Promise<{
+        isSuspended?: boolean;
+        status?: string;
+      } | null>,
+    ]);
 
-    if (!membership) {
+    if (!membership || !activeUser || activeUser.isSuspended || activeUser.status === "suspended") {
       return null;
     }
 
@@ -112,6 +123,7 @@ async function authenticateMcpRequest(req: NextRequest): Promise<{
       workspaceId: oauthToken.workspaceId.toString(),
       scopes: normalizeMcpScopes(oauthToken.scopes, Boolean(oauthToken.scopes?.finance)),
       keyId: oauthToken._id.toString(),
+      membership: membership as unknown as { role: string; permissions?: IWorkspacePermissions },
     };
   }
 
@@ -128,12 +140,18 @@ async function authenticateMcpRequest(req: NextRequest): Promise<{
     return null;
   }
 
-  const membership = await WorkspaceMembership.findOne({
-    userId: keyDoc.userId,
-    workspaceId: keyDoc.workspaceId,
-    status: { $ne: "suspended" },
-  }).lean();
-  if (!membership) return null;
+  const [membership, activeUser] = await Promise.all([
+    WorkspaceMembership.findOne({
+      userId: keyDoc.userId,
+      workspaceId: keyDoc.workspaceId,
+      status: { $ne: "suspended" },
+    }).lean(),
+    User.findById(keyDoc.userId).select("isSuspended status").lean() as Promise<{
+      isSuspended?: boolean;
+      status?: string;
+    } | null>,
+  ]);
+  if (!membership || !activeUser || activeUser.isSuspended || activeUser.status === "suspended") return null;
 
   // Update lastUsedAt non-blockingly
   void McpApiKey.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } }).catch(() => {});
@@ -143,12 +161,18 @@ async function authenticateMcpRequest(req: NextRequest): Promise<{
     workspaceId: keyDoc.workspaceId.toString(),
     scopes: normalizeMcpScopes(keyDoc.scopes, keyDoc.scopes?.finance !== false),
     keyId: keyDoc._id.toString(),
+    membership: membership as unknown as { role: string; permissions?: IWorkspacePermissions },
   };
 }
 
 async function handleSingleRpc(
   rpc: JsonRpcRequest,
-  auth: { userId: string; workspaceId: string; scopes: IMcpKeyScopes }
+  auth: {
+    userId: string;
+    workspaceId: string;
+    scopes: IMcpKeyScopes;
+    membership: { role: string; permissions?: IWorkspacePermissions };
+  }
 ): Promise<Record<string, unknown> | null> {
   if (!rpc || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string") {
     return jsonRpcError(rpc?.id, -32600, "Invalid JSON-RPC 2.0 request");
@@ -315,17 +339,28 @@ async function handleSingleRpc(
       if (!isModuleAllowedForScopes(auth.scopes, "tasks")) {
         return jsonRpcError(id, -32003, "MCP connection restricts access to 'tasks'");
       }
+      if (!hasModulePermission(auth.membership, "tasks", "view")) {
+        return jsonRpcError(id, -32003, "Insufficient workspace permission to view tasks");
+      }
       payload = await Task.find({ workspaceId: wsObjId }).sort({ createdAt: -1 }).limit(50).lean();
     } else if (uri === "manageo://workspace/notes") {
       if (!isModuleAllowedForScopes(auth.scopes, "notes")) {
         return jsonRpcError(id, -32003, "MCP connection restricts access to 'notes'");
       }
-      payload = await Note.find({ workspaceId: wsObjId }).sort({ updatedAt: -1 }).limit(50).lean();
+      if (!hasModulePermission(auth.membership, "notes", "view")) {
+        return jsonRpcError(id, -32003, "Insufficient workspace permission to view notes");
+      }
+      const visFilter = buildVisibilityMongoFilter(auth.userId, auth.membership.role);
+      payload = await Note.find({ $and: [{ workspaceId: wsObjId }, visFilter] }).sort({ updatedAt: -1 }).limit(50).lean();
     } else if (uri === "manageo://workspace/ideas") {
       if (!isModuleAllowedForScopes(auth.scopes, "ideas")) {
         return jsonRpcError(id, -32003, "MCP connection restricts access to 'ideas'");
       }
-      payload = await Idea.find({ workspaceId: wsObjId }).sort({ createdAt: -1 }).limit(50).lean();
+      if (!hasModulePermission(auth.membership, "ideas", "view")) {
+        return jsonRpcError(id, -32003, "Insufficient workspace permission to view ideas");
+      }
+      const visFilter = buildVisibilityMongoFilter(auth.userId, auth.membership.role);
+      payload = await Idea.find({ $and: [{ workspaceId: wsObjId }, visFilter] }).sort({ createdAt: -1 }).limit(50).lean();
     } else if (uri === "manageo://workspace/finance") {
       if (!isModuleAllowedForScopes(auth.scopes, "finance")) {
         return jsonRpcError(id, -32003, "MCP connection restricts access to 'finance'");
@@ -473,6 +508,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const mcpRate = checkCommRateLimit(`mcp:${auth.keyId}`, 120, 60_000);
+  if (!mcpRate.allowed) {
+    return NextResponse.json(
+      jsonRpcError(null, -32002, "MCP rate limit exceeded"),
+      { status: 429, headers: corsHeaders() }
+    );
+  }
+
   let body: unknown;
   try {
     body = await req.json();
@@ -484,6 +527,12 @@ export async function POST(req: NextRequest) {
   }
 
   if (Array.isArray(body)) {
+    if (body.length > 20) {
+      return NextResponse.json(
+        jsonRpcError(null, -32600, "Batch size exceeds maximum of 20 requests"),
+        { status: 400, headers: corsHeaders() }
+      );
+    }
     const responses = (
       await Promise.all(body.map((item) => handleSingleRpc(item as JsonRpcRequest, auth)))
     ).filter((r): r is Record<string, unknown> => r !== null);

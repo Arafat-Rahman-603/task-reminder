@@ -1,19 +1,15 @@
 export const dynamic = 'force-dynamic';
 import { NextResponse } from "next/server";
 import { processDueReminders, processDailySummaries } from "@/lib/notifications/reminder-processor";
+import { verifyCronSecret } from "@/lib/security-server";
 
 export async function GET(req: Request) {
   try {
-    // Optional: protect cron endpoint with a secret
-    const url = new URL(req.url);
-    const authHeader = req.headers.get("authorization");
-    if (
-      process.env.CRON_SECRET &&
-      authHeader !== `Bearer ${process.env.CRON_SECRET}` &&
-      url.searchParams.get("key") !== process.env.CRON_SECRET
-    ) {
-      return NextResponse.json({ error: "Unauthorized cron" }, { status: 401 });
+    const authError = verifyCronSecret(req);
+    if (authError) {
+      return authError;
     }
+    const url = new URL(req.url);
 
     const forceType = url.searchParams.get("forceType") as "MORNING_SUMMARY" | "MIDNIGHT_OVERVIEW" | "DAILY_OVERVIEW" | null;
     const testUserId = url.searchParams.get("userId") || undefined;

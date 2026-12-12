@@ -8,6 +8,30 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
+import { generateSecureOtp, hashOtpToken, verifyOtpToken } from "@/lib/security-server";
+import { signAuthGrant } from "@/lib/webauthn";
+
+const sectionIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-zA-Z0-9_-]{1,64}$/, "Invalid section identifier");
+
+async function setSectionLockCookie(userId: string, sectionId: string) {
+  try {
+    const { cookies } = await import("next/headers");
+    const cookieStore = await cookies();
+    const token = signAuthGrant(userId, `section:${sectionId}`, 15 * 60 * 1000);
+    cookieStore.set(`manageo_sec_grant_${sectionId}`, token, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 15 * 60,
+    });
+  } catch {
+    // No-op in non-request contexts (e.g. Jest unit tests)
+  }
+}
 
 const sectionLockConfigSchema = z.object({
   biometricEnabled: z.boolean().optional(),
@@ -24,9 +48,9 @@ async function verifySectionSecret(
     return { success: false, error: "Password is required." };
   }
 
-  const user = await User.findById(userId).select("preferences.sectionSecurity");
-  if (!user) {
-    return { success: false, error: "User not found" };
+  const user = await User.findById(userId).select("isSuspended status preferences.sectionSecurity");
+  if (!user || user.isSuspended || user.status === "suspended") {
+    return { success: false, error: "Account is suspended or inactive" };
   }
 
   const sec = user.preferences?.sectionSecurity as
@@ -60,7 +84,15 @@ async function verifySectionSecret(
   if (!isValid) {
     const maxAttempts = sec.maxFailedAttempts || 5;
     const lockoutSeconds = sec.lockoutDurationSeconds || 30;
-    const currentFailed = (sec.failedAttempts || 0) + 1;
+    const updatedUser = (await User.findOneAndUpdate(
+      { _id: userId },
+      { $inc: { "preferences.sectionSecurity.failedAttempts": 1 } },
+      { returnDocument: "after" }
+    )
+      .select("preferences.sectionSecurity.failedAttempts")
+      .lean()) as { preferences?: { sectionSecurity?: { failedAttempts?: number } } } | null;
+
+    const currentFailed = updatedUser?.preferences?.sectionSecurity?.failedAttempts || 1;
 
     if (currentFailed >= maxAttempts) {
       const lockedUntil = new Date(Date.now() + lockoutSeconds * 1000);
@@ -79,10 +111,6 @@ async function verifySectionSecret(
       };
     }
 
-    await User.updateOne(
-      { _id: userId },
-      { $set: { "preferences.sectionSecurity.failedAttempts": currentFailed } }
-    );
     return {
       success: false,
       error: `Incorrect section password. ${maxAttempts - currentFailed} attempts remaining.`,
@@ -137,10 +165,10 @@ export async function getSectionSecurityStatus(): Promise<SectionSecurityStatus>
     }
 
     const userId = session.user.id;
-    const user = await User.findById(userId).select("email preferences.sectionSecurity preferences.biometricSettings").lean();
+    const user = await User.findById(userId).select("email isSuspended status preferences.sectionSecurity preferences.biometricSettings").lean();
 
-    if (!user) {
-      return { success: false, isInitialized: false, lockedSections: [], error: "User not found" };
+    if (!user || user.isSuspended || user.status === "suspended") {
+      return { success: false, isInitialized: false, lockedSections: [], error: "Account is suspended or inactive" };
     }
 
     const sec = (user as unknown as { preferences?: { sectionSecurity?: { isInitialized?: boolean; passwordHash?: string; lockedSections?: string[]; sectionConfigs?: Record<string, SectionLockConfig> } } }).preferences?.sectionSecurity;
@@ -189,9 +217,9 @@ export async function setupSectionLockPassword(
     }
 
     const userId = session.user.id;
-    const user = await User.findById(userId).select("passwordHash preferences.sectionSecurity");
-    if (!user) {
-      return { success: false, error: "User not found" };
+    const user = await User.findById(userId).select("passwordHash isSuspended status preferences.sectionSecurity");
+    if (!user || user.isSuspended || user.status === "suspended") {
+      return { success: false, error: "Account is suspended or inactive" };
     }
 
     const existingSec = user.preferences?.sectionSecurity;
@@ -281,6 +309,12 @@ export async function toggleSectionLock(
   password?: string
 ): Promise<{ success: boolean; lockedSections?: string[]; error?: string }> {
   try {
+    const parsedId = sectionIdSchema.safeParse(sectionId);
+    if (!parsedId.success) {
+      return { success: false, error: "Invalid section identifier" };
+    }
+    const safeSectionId = parsedId.data;
+
     await dbConnect();
     const session = await getServerSession(authOptions);
     if (!session || !session.user?.id) {
@@ -288,9 +322,9 @@ export async function toggleSectionLock(
     }
 
     const userId = session.user.id;
-    const user = await User.findById(userId).select("preferences.sectionSecurity");
-    if (!user) {
-      return { success: false, error: "User not found" };
+    const user = await User.findById(userId).select("isSuspended status preferences.sectionSecurity");
+    if (!user || user.isSuspended || user.status === "suspended") {
+      return { success: false, error: "Account is suspended or inactive" };
     }
 
     const sec = user.preferences?.sectionSecurity;
@@ -311,12 +345,12 @@ export async function toggleSectionLock(
     if (shouldLock) {
       await User.updateOne(
         { _id: userId },
-        { $addToSet: { "preferences.sectionSecurity.lockedSections": sectionId } }
+        { $addToSet: { "preferences.sectionSecurity.lockedSections": safeSectionId } }
       );
     } else {
       await User.updateOne(
         { _id: userId },
-        { $pull: { "preferences.sectionSecurity.lockedSections": sectionId } }
+        { $pull: { "preferences.sectionSecurity.lockedSections": safeSectionId } }
       );
     }
 
@@ -332,7 +366,7 @@ export async function toggleSectionLock(
   }
 }
 
-export async function verifySectionLockPassword(password: string): Promise<{ success: boolean; error?: string }> {
+export async function verifySectionLockPassword(password: string, sectionId?: string): Promise<{ success: boolean; error?: string }> {
   try {
     await dbConnect();
     const session = await getServerSession(authOptions);
@@ -344,6 +378,10 @@ export async function verifySectionLockPassword(password: string): Promise<{ suc
     const check = await verifySectionSecret(userId, password);
     if (!check.success) {
       return { success: false, error: check.error || "Incorrect password. Access denied." };
+    }
+
+    if (sectionId && sectionIdSchema.safeParse(sectionId).success) {
+      await setSectionLockCookie(userId, sectionId.trim());
     }
 
     return { success: true };
@@ -362,12 +400,14 @@ export async function sendSectionLockResetOTP(): Promise<{ success: boolean; err
     }
 
     const userId = session.user.id;
-    const user = await User.findById(userId);
-    if (!user || !user.email) {
-      return { success: false, error: "User email not found" };
+    const user = await User.findById(userId).select("email isSuspended status preferences.sectionSecurity");
+    if (!user || !user.email || user.isSuspended || user.status === "suspended") {
+      return { success: false, error: "Account unavailable or suspended" };
     }
 
-    const otp = crypto.randomInt(100000, 999999).toString();
+    const normalizedEmail = user.email.toLowerCase().trim();
+    const otp = generateSecureOtp();
+    const tokenHash = hashOtpToken(otp, normalizedEmail);
     const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 mins
 
     const { default: VerificationToken } = await import("@/models/VerificationToken");
@@ -375,7 +415,7 @@ export async function sendSectionLockResetOTP(): Promise<{ success: boolean; err
 
     // Anti-spam / flood protection: 60-second cooldown
     const existingRecentToken = await VerificationToken.findOne({
-      email: user.email.toLowerCase().trim(),
+      email: normalizedEmail,
       type: "section_lock_reset",
       createdAt: { $gt: new Date(Date.now() - 60 * 1000) },
     });
@@ -383,12 +423,11 @@ export async function sendSectionLockResetOTP(): Promise<{ success: boolean; err
       return { success: false, error: "Please wait 60 seconds before requesting another verification code." };
     }
 
-    // Remove any previous unconsumed section_lock_reset tokens for this email
-    await VerificationToken.deleteMany({ email: user.email.toLowerCase().trim(), type: "section_lock_reset" });
+    await VerificationToken.deleteMany({ email: normalizedEmail, type: "section_lock_reset" });
 
-    await VerificationToken.create({
-      email: user.email.toLowerCase().trim(),
-      token: otp,
+    const createdToken = await VerificationToken.create({
+      email: normalizedEmail,
+      token: tokenHash,
       type: "section_lock_reset",
       expires,
       attempts: 0,
@@ -425,7 +464,8 @@ export async function sendSectionLockResetOTP(): Promise<{ success: boolean; err
     });
 
     if (!emailSent) {
-      return { success: false, error: "Failed to send verification code. Please check your Brevo email configuration." };
+      await VerificationToken.deleteOne({ _id: createdToken._id }).catch(() => {});
+      return { success: false, error: "Failed to send verification code. Please check your email configuration." };
     }
 
     return { success: true, message: `Verification code sent to ${maskEmail(user.email)}` };
@@ -443,8 +483,8 @@ export async function resetSectionLockPassword(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     if (!otp || typeof otp !== "string") return { success: false, error: "Verification code is required" };
-    if (!newPassword || newPassword.length < 4) {
-      return { success: false, error: "New password must be at least 4 characters long" };
+    if (!newPassword || newPassword.length < 4 || newPassword.length > 128) {
+      return { success: false, error: "New password must be between 4 and 128 characters long" };
     }
 
     await dbConnect();
@@ -452,34 +492,62 @@ export async function resetSectionLockPassword(
     if (!session || !session.user?.id) return { success: false, error: "Unauthorized" };
 
     const userId = session.user.id;
-    const user = await User.findById(userId);
-    if (!user || !user.email) return { success: false, error: "User not found" };
-    if (!user.passwordHash) return { success: false, error: "Website account password is not set" };
+    const user = await User.findById(userId).select("email passwordHash isSuspended status");
+    if (!user || !user.email || user.isSuspended || user.status === "suspended") {
+      return { success: false, error: "Account unavailable or suspended" };
+    }
 
+    const normalizedEmail = user.email.toLowerCase().trim();
     const { default: VerificationToken } = await import("@/models/VerificationToken");
     const tokenRecord = await VerificationToken.findOne({
-      email: user.email.toLowerCase().trim(),
+      email: normalizedEmail,
       type: "section_lock_reset",
       expires: { $gt: new Date() },
+      attempts: { $lt: 5 },
     });
 
     if (!tokenRecord) {
       return { success: false, error: "Invalid or expired verification code. Please request a new one." };
     }
 
-    if (tokenRecord.token !== otp.trim()) {
-      const attempts = (tokenRecord.attempts || 0) + 1;
-      if (attempts >= 5) {
+    if (!verifyOtpToken(otp, normalizedEmail, tokenRecord.token)) {
+      const updated = await VerificationToken.findOneAndUpdate(
+        { _id: tokenRecord._id, attempts: { $lt: 5 } },
+        { $inc: { attempts: 1 } },
+        { returnDocument: "after" }
+      );
+      const attempts = updated?.attempts || 5;
+      if (!updated || attempts >= 5) {
         await VerificationToken.deleteOne({ _id: tokenRecord._id });
         return { success: false, error: "Too many incorrect verification attempts. Code has been invalidated." };
       }
-      await VerificationToken.updateOne({ _id: tokenRecord._id }, { $set: { attempts } });
       return { success: false, error: `Invalid verification code. ${5 - attempts} attempts remaining.` };
     }
 
-    const isAccountValid = await bcrypt.compare(accountPassword, user.passwordHash);
-    if (!isAccountValid) {
-      return { success: false, error: "Incorrect account login password" };
+    if (user.passwordHash) {
+      if (!accountPassword) {
+        return { success: false, error: "Account login password is required" };
+      }
+      const isAccountValid = await bcrypt.compare(accountPassword, user.passwordHash);
+      if (!isAccountValid) {
+        const updated = await VerificationToken.findOneAndUpdate(
+          { _id: tokenRecord._id, attempts: { $lt: 5 } },
+          { $inc: { attempts: 1 } },
+          { returnDocument: "after" }
+        );
+        if (!updated || (updated.attempts || 0) >= 5) {
+          await VerificationToken.deleteOne({ _id: tokenRecord._id });
+        }
+        return { success: false, error: "Incorrect account login password" };
+      }
+    }
+
+    const consumed = await VerificationToken.findOneAndDelete({
+      _id: tokenRecord._id,
+      attempts: { $lt: 5 },
+    });
+    if (!consumed) {
+      return { success: false, error: "Verification code already used or expired. Please request a new one." };
     }
 
     const salt = await bcrypt.genSalt(10);
@@ -497,7 +565,7 @@ export async function resetSectionLockPassword(
       }
     );
 
-    await VerificationToken.deleteMany({ email: user.email.toLowerCase().trim(), type: "section_lock_reset" });
+    await VerificationToken.deleteMany({ email: normalizedEmail, type: "section_lock_reset" });
 
     revalidatePath("/dashboard");
     revalidatePath("/dashboard/settings");
@@ -543,6 +611,12 @@ export async function updateSectionLockConfig(
   password: string = ""
 ): Promise<{ success: boolean; error?: string }> {
   try {
+    const parsedId = sectionIdSchema.safeParse(sectionId);
+    if (!parsedId.success) {
+      return { success: false, error: "Invalid section identifier" };
+    }
+    const safeSectionId = parsedId.data;
+
     const parsed = sectionLockConfigSchema.safeParse(config);
     if (!parsed.success) {
       return { success: false, error: parsed.error.issues[0]?.message || "Invalid section configuration" };
@@ -563,7 +637,7 @@ export async function updateSectionLockConfig(
     const setObj: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(parsed.data)) {
       if (v !== undefined) {
-        setObj[`preferences.sectionSecurity.sectionConfigs.${sectionId}.${k}`] = v;
+        setObj[`preferences.sectionSecurity.sectionConfigs.${safeSectionId}.${k}`] = v;
       }
     }
 

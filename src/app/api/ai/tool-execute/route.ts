@@ -11,6 +11,10 @@ import {
   shouldRequireApproval,
 } from "@/lib/ai/tools";
 import { getActiveWorkspaceInfo } from "@/actions/workspace.actions";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
+import { sanitizeAiErrorForClient } from "@/lib/ai/llm-providers";
+import { isActiveAiUser } from "@/lib/ai/auth-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +31,14 @@ export async function POST(req: NextRequest) {
     const session = await getServerSession(authOptions);
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rate = checkCommRateLimit(`ai-tool:${session.user.id}`, 45, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: `Too many tool executions. Retry in ${rate.retryAfterSeconds}s.` },
+        { status: 429 }
+      );
     }
 
     const body = await req.json().catch(() => null);
@@ -47,6 +59,9 @@ export async function POST(req: NextRequest) {
     }
 
     await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
     let effectiveMode: PermissionMode = parsed.data.permissionMode || "default_approved";
     if (!parsed.data.permissionMode) {
       const user = await User.findById(session.user.id)
@@ -78,6 +93,11 @@ export async function POST(req: NextRequest) {
     if (!workspaceId) {
       return NextResponse.json({ error: "No active workspace found" }, { status: 400 });
     }
+    try {
+      await verifyWorkspaceAccess(workspaceId, "viewer");
+    } catch {
+      return NextResponse.json({ error: "Workspace access denied" }, { status: 403 });
+    }
 
     const res = await executeManageoTool(toolDef.name, parsed.data.args, {
       userId: session.user.id,
@@ -105,7 +125,6 @@ export async function POST(req: NextRequest) {
     });
   } catch (err: unknown) {
     console.error("[AI Tool Execute Route] Error:", err);
-    const message = err instanceof Error ? err.message : "Failed to execute tool";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: sanitizeAiErrorForClient(err) }, { status: 500 });
   }
 }

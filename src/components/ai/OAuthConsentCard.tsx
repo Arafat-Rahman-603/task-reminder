@@ -27,6 +27,7 @@ interface OAuthConsentCardProps {
   codeChallengeMethod: "S256";
   state?: string;
   resource?: string;
+  requestedScope?: string;
   userEmail?: string;
   userName?: string;
   workspaces: OAuthConsentWorkspace[];
@@ -42,6 +43,7 @@ export function OAuthConsentCard({
   codeChallengeMethod,
   state,
   resource,
+  requestedScope,
   userEmail,
   userName,
   workspaces,
@@ -86,6 +88,7 @@ export function OAuthConsentCard({
           codeChallengeMethod,
           workspaceId: selectedWorkspaceId,
           scopes,
+          scope: requestedScope,
           state,
           resource,
         }),

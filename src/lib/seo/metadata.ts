@@ -51,19 +51,20 @@ export function getLocalizedMetadata({
   keywords = [],
   noindex = false,
 }: MetadataProps): Metadata {
+  const safeLang: Language = lang === "es" ? "es" : "en";
   const cleanPath = normalizePath(path);
-  const routeSeo = getRouteSeo(cleanPath, lang);
+  const routeSeo = getRouteSeo(cleanPath, safeLang);
   const currentTitle = routeSeo?.title || (title ? `${title} | ${SITE_NAME}` : `${SITE_NAME}`);
   const currentDescription = routeSeo?.description || description || "";
   const currentKeywords = dedupeKeywords([
-    ...BASE_KEYWORDS[lang],
+    ...(BASE_KEYWORDS[safeLang] || BASE_KEYWORDS.en),
     ...(routeSeo?.keywords || []),
     ...keywords,
   ]);
 
   const esUrl = getAlternateUrl("es", cleanPath);
   const enUrl = getAlternateUrl("en", cleanPath);
-  const currentUrl = lang === "en" ? enUrl : esUrl;
+  const currentUrl = safeLang === "en" ? enUrl : esUrl;
 
   const alternates = {
     canonical: currentUrl,
@@ -138,8 +139,8 @@ export function getLocalizedMetadata({
       description: currentDescription,
       url: currentUrl,
       siteName: SITE_NAME,
-      locale: OG_LOCALES[lang],
-      alternateLocale: [OG_LOCALES[lang === "es" ? "en" : "es"]],
+      locale: OG_LOCALES[safeLang],
+      alternateLocale: [OG_LOCALES[safeLang === "es" ? "en" : "es"]],
       type: "website",
       images: [
         {

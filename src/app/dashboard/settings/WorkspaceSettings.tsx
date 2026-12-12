@@ -132,7 +132,13 @@ export default function WorkspaceSettings({
   useEffect(() => {
     if (isTeam && activeWorkspace?._id) {
       void getWorkspaceRoles(activeWorkspace._id).then(setCustomRoles).catch(console.error);
-      void getWorkspaceMembers(activeWorkspace._id).then((res) => { if (res.success) setMembers(res.members || []); }).catch(console.error).finally(() => setMembersLoading(false));
+      void getWorkspaceMembers(activeWorkspace._id)
+        .then((res) => { if (Array.isArray(res)) setMembers(res); })
+        .catch(console.error)
+        .finally(() => {
+          setMembersLoading(false);
+          setLoading(false);
+        });
       void getActiveInvitations(activeWorkspace._id).then((invites) => { if (Array.isArray(invites)) setInvitations(invites as WorkspaceAny); }).catch(console.error);
       if (activeSubTab === "audit") {
         void getWorkspaceAuditLogs(activeWorkspace._id).then((res) => { if (res.success) setAuditLogs(res.logs || []); }).catch(console.error);

@@ -71,7 +71,7 @@ describe('Signup Email OTP Verification Tests', () => {
 
       const tokenRecord = await VerificationToken.findOne({ email, type: 'verify' });
       expect(tokenRecord).toBeTruthy();
-      expect(tokenRecord!.token).toMatch(/^\d{6}$/);
+      expect(tokenRecord!.token).toMatch(/^[0-9a-f]{64}$/);
       expect(tokenRecord!.expires.getTime()).toBeGreaterThan(Date.now());
     });
 

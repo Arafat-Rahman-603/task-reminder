@@ -330,7 +330,20 @@ export function MobileNav({
           )}
 
           <button
-            onClick={() => { close(); signOut({ callbackUrl: "/" }); }}
+            onClick={() => {
+              close();
+              try {
+                sessionStorage.removeItem("manageo_app_unlocked_time");
+                sessionStorage.removeItem("manageo_unlocked_sections");
+                sessionStorage.removeItem("manageo_unlocked_section_times");
+                if ("serviceWorker" in navigator) {
+                  navigator.serviceWorker.controller?.postMessage({ type: "CLEAR_CACHE" });
+                }
+              } catch {
+                // ignore
+              }
+              signOut({ callbackUrl: "/" });
+            }}
             className="flex w-full items-center rounded-lg px-3 py-2.5 text-sm font-medium text-on-surface-variant hover:bg-error/20 hover:text-error transition-all"
           >
             <LogOut className="mr-3 h-4 w-4 flex-shrink-0" />

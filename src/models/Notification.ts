@@ -8,7 +8,7 @@ export interface INotification extends Document {
   message?: string;
   url?: string;
   link?: string;
-  entityType?: "TASK" | "ROUTINE" | "BUDGET" | "INVESTMENT" | "FINANCIAL_REMINDER" | "SYSTEM" | "CUSTOMRECORD" | "EVENT" | "HABIT" | "GOAL" | "SUBSCRIPTION" | "DOCUMENT";
+  entityType?: "TASK" | "ROUTINE" | "BUDGET" | "INVESTMENT" | "FINANCIAL_REMINDER" | "SYSTEM" | "CUSTOMRECORD" | "EVENT" | "HABIT" | "GOAL" | "SUBSCRIPTION" | "DOCUMENT" | "IDEA";
   entityId?: string;
   scheduledAt?: Date;
   sentAt?: Date;
@@ -33,7 +33,7 @@ const NotificationSchema = new Schema<INotification>(
     url: { type: String },
     entityType: {
       type: String,
-      enum: ["TASK", "ROUTINE", "BUDGET", "INVESTMENT", "FINANCIAL_REMINDER", "SYSTEM", "CUSTOMRECORD", "EVENT", "HABIT", "GOAL", "SUBSCRIPTION", "DOCUMENT"],
+      enum: ["TASK", "ROUTINE", "BUDGET", "INVESTMENT", "FINANCIAL_REMINDER", "SYSTEM", "CUSTOMRECORD", "EVENT", "HABIT", "GOAL", "SUBSCRIPTION", "DOCUMENT", "IDEA"],
     },
     entityId: { type: String },
     scheduledAt: { type: Date },

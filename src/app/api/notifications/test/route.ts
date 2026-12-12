@@ -1,8 +1,9 @@
-﻿import { NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { sendPushNotification } from "@/lib/notifications/firebase-server";
 import { NotificationPreference } from "@/models/NotificationPreference";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import dbConnect from "@/lib/db";
 import mongoose from "mongoose";
 
@@ -13,9 +14,16 @@ export async function POST() {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
+    const rl = checkCommRateLimit(`notif_test:${session.user.id}`, 5, 60_000);
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: "Too many test notifications requested. Please wait a minute." },
+        { status: 429 }
+      );
+    }
+
     await dbConnect();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const userIdStr = (session.user as any).id as string;
+    const userIdStr = session.user.id;
     const userId = new mongoose.Types.ObjectId(userIdStr);
 
     const pref = await NotificationPreference.findOne({ userId });

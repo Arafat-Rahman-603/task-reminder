@@ -4,7 +4,7 @@ import { encode } from "next-auth/jwt";
 import { z } from "zod";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
-import { checkCommRateLimit } from "@/lib/comm/rate-limit";
+import { checkCommRateLimit, getClientIp } from "@/lib/comm/rate-limit";
 import { resolveUserAvatarUrl } from "@/lib/comm/avatars";
 import { getCommAuthSession } from "@/lib/comm/auth-helper";
 
@@ -24,10 +24,18 @@ export async function GET(req: NextRequest) {
 
     await dbConnect();
     const userDoc = await User.findById(session.user.id)
-      .select("name email avatarUrl avatarPublicId isPlatformAdmin preferences.commSettings")
+      .select("name email avatarUrl avatarPublicId isPlatformAdmin isSuspended accountStatus status preferences.commSettings")
       .lean();
     if (!userDoc) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
+    }
+    const statusRecord = userDoc as { isSuspended?: boolean; accountStatus?: string; status?: string };
+    if (
+      statusRecord.isSuspended ||
+      statusRecord.accountStatus === "suspended" ||
+      statusRecord.status === "suspended"
+    ) {
+      return NextResponse.json({ error: "Account is suspended" }, { status: 403 });
     }
 
     const commRaw = (
@@ -80,6 +88,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const clientIp = getClientIp(req);
+    const ipRate = checkCommRateLimit(`mobile-auth-ip:${clientIp}`, 25, 60_000);
+    if (!ipRate.allowed) {
+      return NextResponse.json(
+        { error: `Too many login attempts. Retry in ${ipRate.retryAfterSeconds}s.` },
+        { status: 429 }
+      );
+    }
+
     const emailNormalized = parsed.data.email.toLowerCase().trim();
     const rate = checkCommRateLimit(`mobile-auth:${emailNormalized}`, 12, 60_000);
     if (!rate.allowed) {
@@ -102,7 +119,7 @@ export async function POST(req: NextRequest) {
     if (!user || !user.passwordHash) {
       return NextResponse.json({ error: "Invalid email or password" }, { status: 401 });
     }
-    if (user.isSuspended || user.status === "suspended") {
+    if (user.isSuspended || user.accountStatus === "suspended" || user.status === "suspended") {
       return NextResponse.json({ error: "Account is suspended" }, { status: 403 });
     }
 

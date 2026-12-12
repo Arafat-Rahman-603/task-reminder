@@ -15,6 +15,9 @@ import {
 } from "@/lib/ai/llm-providers";
 import User from "@/models/User";
 import { getActiveWorkspaceInfo } from "@/actions/workspace.actions";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
+import { isActiveAiUser } from "@/lib/ai/auth-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -67,6 +70,16 @@ export async function POST(req: NextRequest) {
 
     await dbConnect();
     const userId = session.user.id;
+    if (!(await isActiveAiUser(userId))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
+    const rate = checkCommRateLimit(`ai-chat:${userId}`, 30, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: `Too many AI requests. Retry in ${rate.retryAfterSeconds}s.` },
+        { status: 429 }
+      );
+    }
     const userObjId = new mongoose.Types.ObjectId(userId);
 
     let workspaceId = parsed.data.workspaceId;
@@ -76,6 +89,11 @@ export async function POST(req: NextRequest) {
     }
     if (!workspaceId || !mongoose.Types.ObjectId.isValid(workspaceId)) {
       return NextResponse.json({ error: "No active workspace found" }, { status: 400 });
+    }
+    try {
+      await verifyWorkspaceAccess(workspaceId, "viewer");
+    } catch {
+      return NextResponse.json({ error: "Workspace access denied" }, { status: 403 });
     }
     const wsObjId = new mongoose.Types.ObjectId(workspaceId);
 
@@ -119,17 +137,44 @@ export async function POST(req: NextRequest) {
 
     // 3. Build graph history from either pending approval state or DB messages
     let graphHistory: AgentMessageTurn[] = [];
-    const pendingApprovals = parsed.data.pendingApprovals;
+    let pendingApprovals: typeof parsed.data.pendingApprovals = undefined;
 
-    if (pendingApprovals && pendingApprovals.length > 0) {
+    if (parsed.data.pendingApprovals && parsed.data.pendingApprovals.length > 0) {
       const savedPending = conversation.pendingApprovalState as IPendingApprovalState | null;
-      if (savedPending?.messageId && mongoose.Types.ObjectId.isValid(savedPending.messageId)) {
+      if (!savedPending || !Array.isArray(savedPending.pendingCalls) || savedPending.pendingCalls.length === 0) {
+        return NextResponse.json(
+          { error: "No pending tool approvals found for this conversation" },
+          { status: 400 }
+        );
+      }
+      const pendingById = new Map(
+        savedPending.pendingCalls.map((pc) => [pc.callId, pc])
+      );
+      const verifiedDecisions: NonNullable<typeof parsed.data.pendingApprovals> = [];
+      for (const d of parsed.data.pendingApprovals) {
+        const storedCall = pendingById.get(d.callId);
+        if (!storedCall || storedCall.name !== d.name) {
+          return NextResponse.json(
+            { error: `Invalid or stale approval reference for call ${d.callId}` },
+            { status: 400 }
+          );
+        }
+        verifiedDecisions.push({
+          callId: storedCall.callId,
+          name: storedCall.name,
+          args: (storedCall.args || {}) as Record<string, unknown>,
+          decision: d.decision,
+        });
+      }
+      pendingApprovals = verifiedDecisions;
+
+      if (savedPending.messageId && mongoose.Types.ObjectId.isValid(savedPending.messageId)) {
         await AiMessage.updateOne(
           { _id: savedPending.messageId, userId: userObjId },
           { $set: { resolved: true } }
         );
       }
-      if (savedPending?.historySnapshot && Array.isArray(savedPending.historySnapshot)) {
+      if (savedPending.historySnapshot && Array.isArray(savedPending.historySnapshot)) {
         graphHistory = savedPending.historySnapshot as unknown as AgentMessageTurn[];
       }
     }

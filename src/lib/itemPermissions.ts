@@ -10,6 +10,7 @@ import { Types } from "mongoose";
 
 export type ItemVisibility = "workspace" | "private" | "restricted";
 export type ItemEditableBy = "workspace" | "creator_only" | "restricted";
+export type WorkspaceItemRole = "owner" | "admin" | "member" | "viewer";
 
 export interface PermissionItem {
   userId: Types.ObjectId | string | { _id?: Types.ObjectId | string };
@@ -76,6 +77,9 @@ export function canUserEditItem({
   if (userRole === "owner" || userRole === "admin") return true;
   const creatorId = getIdString(item.userId);
   if (creatorId && creatorId === userId) return true;
+
+  // Enforce view permission: members cannot edit items they are not permitted to view
+  if (!canUserViewItem({ item, userId, userRole })) return false;
 
   const editableBy: ItemEditableBy = item.editableBy || "workspace";
   if (editableBy === "workspace") return true;

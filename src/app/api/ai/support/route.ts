@@ -7,6 +7,7 @@ import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import SupportTicket from "@/models/SupportTicket";
 import { getActiveWorkspaceInfo } from "@/actions/workspace.actions";
+import { checkCommRateLimit } from "@/lib/comm/rate-limit";
 import {
   generateAgentTurn,
   redactSecretTokens,
@@ -41,6 +42,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
+    const rate = checkCommRateLimit(`ai-support:${session.user.id}`, 20, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json({ error: "Too many support AI requests" }, { status: 429 });
+    }
+
     const body = await req.json().catch(() => null);
     const parsed = SupportChatSchema.safeParse(body);
     if (!parsed.success) {
@@ -56,7 +62,7 @@ export async function POST(req: NextRequest) {
 
     const [userDoc, openTicketsCount, wsInfo] = await Promise.all([
       User.findById(userObjId)
-        .select("name preferences subscription")
+        .select("name preferences subscription isSuspended status")
         .lean(),
       SupportTicket.countDocuments({
         userId: userObjId,
@@ -64,6 +70,14 @@ export async function POST(req: NextRequest) {
       }),
       getActiveWorkspaceInfo().catch(() => null),
     ]);
+
+    if (
+      !userDoc ||
+      (userDoc as { isSuspended?: boolean; status?: string }).isSuspended ||
+      (userDoc as { status?: string }).status === "suspended"
+    ) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
 
     const rawPrefs = (userDoc?.preferences || {}) as Record<string, unknown>;
     const rawModules = (rawPrefs.modules || {}) as Record<string, boolean>;

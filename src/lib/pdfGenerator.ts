@@ -74,18 +74,26 @@ export async function generateInvoicePdfBuffer(invoice: PdfInvoice, verification
         const qty = item.quantity;
         const unitPrice = parseFloat(item.unitPrice.toString());
         const amount = parseFloat(item.amount.toString());
-        
+
+        const descHeight = doc.heightOfString(item.description || "", { width: 280 });
+        const rowHeight = Math.max(20, descHeight + 8);
+        if (y + rowHeight > 700) {
+          doc.addPage();
+          y = 50;
+        }
+
         doc.text(item.description, 60, y, { width: 280 });
         doc.text(qty.toString(), 350, y, { width: 40, align: 'right' });
         doc.text(`${unitPrice.toFixed(2)}`, 400, y, { width: 60, align: 'right' });
         doc.text(`${amount.toFixed(2)}`, 470, y, { width: 70, align: 'right' });
-        
-        y += 20;
-        if (y > 700) {
-          doc.addPage();
-          y = 50;
-        }
+
+        y += rowHeight;
       });
+
+      if (y > 620) {
+        doc.addPage();
+        y = 50;
+      }
 
       // Totals
       doc.moveTo(350, y).lineTo(540, y).stroke();
@@ -106,12 +114,17 @@ export async function generateInvoicePdfBuffer(invoice: PdfInvoice, verification
         y += 15;
       }
 
-      doc.fontSize(12).text(`Total (${invoice.currency}):`, 350, y, { width: 90, align: 'right' });
+      doc.fontSize(12).text(`Total (${invoice.currency || "USD"}):`, 350, y, { width: 90, align: 'right' });
       doc.text(`${parseFloat(invoice.totalAmount.toString()).toFixed(2)}`, 450, y, { width: 90, align: 'right' });
 
       // Notes
       if (invoice.notes) {
-        y += 40;
+        y += 35;
+        const notesHeight = doc.heightOfString(invoice.notes, { width: 300 });
+        if (y + notesHeight + 25 > 690) {
+          doc.addPage();
+          y = 50;
+        }
         doc.fontSize(10).text('Notes:', 50, y);
         doc.text(invoice.notes, 50, y + 15, { width: 300 });
       }

@@ -91,30 +91,30 @@ export function Sidebar({
           return (
             <div key={group._id}>
               {/* Group Header */}
-              <button
-                onClick={() => toggleGroup(group._id)}
-                className="w-full flex items-center justify-between px-2 py-0.5 mb-1.5 group bg-transparent hover:bg-surface-variant/20 rounded-lg transition-colors"
-              >
-                <span className="text-[10px] font-bold text-on-surface-variant uppercase tracking-widest group-hover:text-stitch-primary transition-colors">
-                  {t(group.name.toLowerCase().replace(/ /g, '_'), group.name)}
-                </span>
-                <div className="flex items-center gap-1">
-                  {group.name === "My Sections" && (
-                    <Link
-                      href="/dashboard/custom/new"
-                      onClick={e => e.stopPropagation()}
-                      className="p-0.5 rounded hover:text-stitch-primary transition-colors text-on-surface-variant"
-                      title="New Section"
-                    >
-                      <Plus className="h-3 w-3" />
-                    </Link>
-                  )}
+              <div className="w-full flex items-center justify-between px-2 py-0.5 mb-1.5 group hover:bg-surface-variant/20 rounded-lg transition-colors">
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(group._id)}
+                  className="flex-1 flex items-center justify-between text-left bg-transparent"
+                >
+                  <span className="text-[10px] font-bold text-on-surface-variant uppercase tracking-widest group-hover:text-stitch-primary transition-colors">
+                    {t(group.name.toLowerCase().replace(/ /g, '_'), group.name)}
+                  </span>
                   <ChevronDown className={cn(
                     "w-3 h-3 text-on-surface-variant transition-transform duration-200",
                     isCollapsed ? "-rotate-90" : ""
                   )} />
-                </div>
-              </button>
+                </button>
+                {group.name === "My Sections" && (
+                  <Link
+                    href="/dashboard/custom/new"
+                    className="p-0.5 ml-1 rounded hover:text-stitch-primary transition-colors text-on-surface-variant shrink-0"
+                    title="New Section"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </Link>
+                )}
+              </div>
 
               {/* Nav Items */}
               {!isCollapsed && (
@@ -395,7 +395,19 @@ export function Sidebar({
         )}
 
         <button
-          onClick={() => signOut({ callbackUrl: "/" })}
+          onClick={() => {
+            try {
+              sessionStorage.removeItem("manageo_app_unlocked_time");
+              sessionStorage.removeItem("manageo_unlocked_sections");
+              sessionStorage.removeItem("manageo_unlocked_section_times");
+              if ("serviceWorker" in navigator) {
+                navigator.serviceWorker.controller?.postMessage({ type: "CLEAR_CACHE" });
+              }
+            } catch {
+              // ignore
+            }
+            signOut({ callbackUrl: "/" });
+          }}
           className="group flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium text-on-surface-variant transition-all hover:bg-error/10 hover:text-error bg-transparent"
         >
           <LogOut className="h-4 w-4 flex-shrink-0 group-hover:text-error" />

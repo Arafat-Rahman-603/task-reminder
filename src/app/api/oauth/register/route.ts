@@ -9,6 +9,12 @@ import {
   oauthCorsHeaders,
 } from "@/lib/oauth-mcp";
 import { OAuthClient } from "@/models/OAuthClient";
+import { checkCommRateLimit, getClientIp } from "@/lib/comm/rate-limit";
+
+const httpsUrlSchema = z
+  .string()
+  .url()
+  .refine((v) => v.toLowerCase().startsWith("https://"), "Must be an https:// URL");
 
 const RegisterClientSchema = z.object({
   client_name: z.string().trim().min(1).max(120).optional(),
@@ -19,8 +25,8 @@ const RegisterClientSchema = z.object({
     .enum(["none", "client_secret_post", "client_secret_basic"])
     .optional(),
   scope: z.string().optional(),
-  client_uri: z.string().url().optional(),
-  logo_uri: z.string().url().optional(),
+  client_uri: httpsUrlSchema.optional(),
+  logo_uri: httpsUrlSchema.optional(),
 });
 
 export async function OPTIONS() {
@@ -32,6 +38,15 @@ export async function OPTIONS() {
 
 export async function POST(req: NextRequest) {
   const headers = oauthCorsHeaders("POST, OPTIONS");
+
+  const clientIp = getClientIp(req);
+  const rate = checkCommRateLimit(`oauth-dcr:${clientIp}`, 15, 60 * 60_000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "too_many_requests", error_description: "Dynamic client registration rate limit exceeded." },
+      { status: 429, headers }
+    );
+  }
 
   let rawBody: unknown;
   try {

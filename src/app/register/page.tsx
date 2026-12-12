@@ -5,6 +5,7 @@ import { signIn } from "next-auth/react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Logo } from "@/components/Logo";
+import { sanitizeCallbackUrl } from "@/lib/security-utils";
 import {
   ArrowLeft,
   HelpCircle,
@@ -26,7 +27,8 @@ type Step = "form" | "otp";
 export default function RegisterPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const callbackUrl = searchParams.get("callbackUrl");
+  const rawCallbackUrl = searchParams.get("callbackUrl");
+  const callbackUrl = rawCallbackUrl ? sanitizeCallbackUrl(rawCallbackUrl, "/dashboard") : null;
   const loginUrl = callbackUrl ? `/login?callbackUrl=${encodeURIComponent(callbackUrl)}` : "/login";
 
   const [step, setStep] = useState<Step>("form");

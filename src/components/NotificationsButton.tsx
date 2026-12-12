@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Bell, Check, Clock, CalendarDays, X, Circle, Moon, Sun } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatDateTime } from "@/lib/dateUtils";
+import { sanitizeHref } from "@/lib/security-utils";
 import { useNotificationStore, type AppNotification } from "@/lib/notifications/notification-store";
 
 export function NotificationsButton({ align = "right" }: { align?: "left" | "right" }) {
@@ -54,10 +55,12 @@ export function NotificationsButton({ align = "right" }: { align?: "left" | "rig
 
     if (notif.link) {
       setOpen(false);
-      if (notif.link.startsWith("/")) {
-        router.push(notif.link);
+      const safe = sanitizeHref(notif.link);
+      if (!safe) return;
+      if (safe.startsWith("/")) {
+        router.push(safe);
       } else {
-        window.location.assign(notif.link);
+        window.location.assign(safe);
       }
     }
   };
@@ -129,9 +132,9 @@ export function NotificationsButton({ align = "right" }: { align?: "left" | "rig
                         ) : notif.type === "routine_reminder" ? (
                           <Check className="w-4 h-4 text-success" />
                         ) : notif.type === "daily_summary" ? (
-                          <Moon className="w-4 h-4 text-indigo-400" />
+                          <Moon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                         ) : notif.type === "morning_summary" ? (
-                          <Sun className="w-4 h-4 text-amber-400" />
+                          <Sun className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                         ) : notif.type === "custom_reminder" ? (
                           <Bell className="w-4 h-4 text-stitch-primary" />
                         ) : (

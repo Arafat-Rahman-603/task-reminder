@@ -6,6 +6,8 @@ import mongoose from "mongoose";
 import dbConnect from "@/lib/db";
 import AiConversation from "@/models/AiConversation";
 import AiMessage from "@/models/AiMessage";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { isActiveAiUser } from "@/lib/ai/auth-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -30,10 +32,20 @@ export async function GET(
     }
 
     await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
     const userObjId = new mongoose.Types.ObjectId(session.user.id);
     const conv = await AiConversation.findOne({ _id: id, userId: userObjId }).lean();
     if (!conv) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+    if (conv.workspaceId) {
+      try {
+        await verifyWorkspaceAccess(conv.workspaceId.toString(), "viewer");
+      } catch {
+        return NextResponse.json({ error: "Workspace access denied" }, { status: 403 });
+      }
     }
 
     const messages = await AiMessage.find({
@@ -94,6 +106,9 @@ export async function PATCH(
     }
 
     await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
     const updates: Record<string, unknown> = {};
     if (parsed.data.title !== undefined) updates.title = parsed.data.title;
     if (parsed.data.isPinned !== undefined) updates.isPinned = parsed.data.isPinned;
@@ -101,7 +116,7 @@ export async function PATCH(
     const updated = await AiConversation.findOneAndUpdate(
       { _id: id, userId: new mongoose.Types.ObjectId(session.user.id) },
       { $set: updates },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
 
     if (!updated) {
@@ -137,6 +152,9 @@ export async function DELETE(
     }
 
     await dbConnect();
+    if (!(await isActiveAiUser(session.user.id))) {
+      return NextResponse.json({ error: "Account is suspended or inactive" }, { status: 403 });
+    }
     const userObjId = new mongoose.Types.ObjectId(session.user.id);
     const deleted = await AiConversation.findOneAndDelete({
       _id: id,

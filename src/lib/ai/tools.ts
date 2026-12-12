@@ -26,6 +26,7 @@ import type { IMcpKeyScopes } from "@/models/McpApiKey";
 import { isModuleAllowedForScopes, type McpModuleScopeKey } from "@/lib/mcp-scopes";
 import { computeMoneyOverviewMetrics, type AnalyticsAccount, type AnalyticsInvestment, type AnalyticsInvestmentTx, type AnalyticsTransaction } from "@/lib/money-analytics";
 import { invalidateKnowledgeCache, retrieveHybridContext } from "@/lib/ai/rag";
+import { buildVisibilityMongoFilter, canUserEditItem } from "@/lib/itemPermissions";
 
 export type PermissionMode = "review" | "default_approved" | "turbo";
 export type ToolMutability = "read" | "write" | "delete";
@@ -94,7 +95,7 @@ export function getToolModule(tool: ManageoToolDefinition): McpModuleScopeKey | 
 }
 
 function getRagEntityModule(entityType: string): McpModuleScopeKey | "workspace" {
-  switch (entityType) {
+  switch (String(entityType || "").toLowerCase()) {
     case "task":
       return "tasks";
     case "idea":
@@ -104,10 +105,12 @@ function getRagEntityModule(entityType: string): McpModuleScopeKey | "workspace"
     case "routine":
       return "routines";
     case "custom_record":
+    case "customrecord":
       return "customSections";
     case "account":
     case "transaction":
     case "financial_reminder":
+    case "financialreminder":
       return "finance";
     default:
       return "workspace";
@@ -154,12 +157,33 @@ function makeSlug(text: string): string {
   return `${base || "item"}-${suffix}`;
 }
 
+function parseValidDateOrThrow(raw: unknown, fieldLabel: string): Date {
+  const d = new Date(String(raw));
+  if (Number.isNaN(d.getTime())) {
+    throw new Error(`Invalid ${fieldLabel}`);
+  }
+  return d;
+}
+
+import { hasModulePermission, IWorkspacePermissions } from "@/lib/workspacePermissions";
+import { canUserEditItem } from "@/lib/itemPermissions";
+
 async function resolveWorkspaceContext(
   ctx: ToolExecutionContext,
   requestedWorkspaceId?: string,
   minRole: "viewer" | "member" | "admin" | "owner" = "viewer"
-): Promise<{ workspaceId: mongoose.Types.ObjectId; role: string; name: string; type: string }> {
-  const targetId = requestedWorkspaceId?.trim() || ctx.workspaceId;
+): Promise<{
+  workspaceId: mongoose.Types.ObjectId;
+  role: string;
+  permissions?: IWorkspacePermissions;
+  name: string;
+  type: string;
+}> {
+  const requested = requestedWorkspaceId?.trim();
+  if (ctx.source === "mcp" && requested && requested !== ctx.workspaceId) {
+    throw new Error("MCP credentials are strictly bound to a single workspace");
+  }
+  const targetId = requested || ctx.workspaceId;
   if (!mongoose.Types.ObjectId.isValid(targetId)) {
     throw new Error("Invalid workspaceId");
   }
@@ -194,9 +218,20 @@ async function resolveWorkspaceContext(
   return {
     workspaceId: ws._id,
     role,
+    permissions: membership.permissions as IWorkspacePermissions | undefined,
     name: ws.name,
     type: ws.type,
   };
+}
+
+function assertToolModulePermission(
+  ws: { role: string; permissions?: IWorkspacePermissions },
+  module: keyof IWorkspacePermissions,
+  action: string
+) {
+  if (!hasModulePermission(ws, module, action)) {
+    throw new Error(`Insufficient workspace module permission (${module}.${action})`);
+  }
 }
 
 function normalizeId(val: unknown): string {
@@ -329,13 +364,13 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
               status: { $in: ["Completed", "Done"] },
             })
           : Promise.resolve(0),
-        allowIdeas ? Idea.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
-        allowNotes ? Note.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
+        allowIdeas ? Idea.countDocuments({ $and: [{ workspaceId: ws.workspaceId }, buildVisibilityMongoFilter(ctx.userId, ws.role)] }) : Promise.resolve(0),
+        allowNotes ? Note.countDocuments({ $and: [{ workspaceId: ws.workspaceId }, buildVisibilityMongoFilter(ctx.userId, ws.role)] }) : Promise.resolve(0),
         allowRoutines ? Routine.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
         allowCustom
           ? CustomSection.countDocuments({ workspaceId: ws.workspaceId })
           : Promise.resolve(0),
-        allowDocs ? DocumentModel.countDocuments({ workspaceId: ws.workspaceId }) : Promise.resolve(0),
+        allowDocs ? DocumentModel.countDocuments({ userId: userObjId }) : Promise.resolve(0),
         includeFinance ? Account.find({ userId: userObjId }).lean() : Promise.resolve([]),
         includeFinance
           ? FinancialReminder.countDocuments({ userId: userObjId, status: "active" })
@@ -613,6 +648,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     }),
     execute: async (args, ctx) => {
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "member");
+      assertToolModulePermission(ws, "tasks", "edit");
       const key = String(args.taskId).trim();
       const filter = isObjectId(key)
         ? { _id: key, workspaceId: ws.workspaceId }
@@ -629,12 +665,12 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       }
       if (args.priority !== undefined) updates.priority = args.priority;
       if (args.dueDate !== undefined) {
-        updates.dueDate = args.dueDate ? new Date(String(args.dueDate)) : null;
+        updates.dueDate = args.dueDate ? parseValidDateOrThrow(args.dueDate, "dueDate") : null;
       }
       if (args.dueTime !== undefined) updates.dueTime = String(args.dueTime);
       if (args.tags !== undefined) updates.tags = args.tags;
 
-      const updated = await Task.findOneAndUpdate(filter, { $set: updates }, { new: true }).lean();
+      const updated = await Task.findOneAndUpdate(filter, { $set: updates }, { returnDocument: "after" }).lean();
       if (!updated) throw new Error("Task not found in active workspace");
 
       return {
@@ -708,13 +744,16 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     }),
     execute: async (args, ctx) => {
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
-      const query: Record<string, unknown> = { workspaceId: ws.workspaceId };
-      if (args.status) query.status = args.status;
+      const clauses: Record<string, unknown>[] = [
+        { workspaceId: ws.workspaceId },
+        buildVisibilityMongoFilter(ctx.userId, ws.role),
+      ];
+      if (args.status) clauses.push({ status: args.status });
       if (args.search) {
         const rx = new RegExp(String(args.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-        query.$or = [{ title: rx }, { description: rx }, { content: rx }];
+        clauses.push({ $or: [{ title: rx }, { description: rx }, { content: rx }] });
       }
-      const ideas = await Idea.find(query)
+      const ideas = await Idea.find({ $and: clauses })
         .sort({ createdAt: -1 })
         .limit(Number(args.limit) || 30)
         .lean();
@@ -825,6 +864,11 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       const filter = isObjectId(key)
         ? { _id: key, workspaceId: ws.workspaceId }
         : { slug: key, workspaceId: ws.workspaceId };
+      const existingIdea = await Idea.findOne(filter).lean();
+      if (!existingIdea) throw new Error("Idea not found");
+      if (!canUserEditItem({ item: existingIdea, userId: ctx.userId, userRole: ws.role })) {
+        throw new Error("Permission denied: you cannot edit this idea");
+      }
       const updates: Record<string, unknown> = {};
       if (args.title !== undefined) updates.title = String(args.title).trim();
       if (args.description !== undefined) updates.description = String(args.description);
@@ -833,7 +877,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       if (args.priority !== undefined) updates.priority = args.priority;
       if (args.tags !== undefined) updates.tags = args.tags;
 
-      const updated = await Idea.findOneAndUpdate(filter, { $set: updates }, { new: true }).lean();
+      const updated = await Idea.findOneAndUpdate(filter, { $set: updates }, { returnDocument: "after" }).lean();
       if (!updated) throw new Error("Idea not found");
       return {
         idea: {
@@ -870,6 +914,9 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
         : { slug: key, workspaceId: ws.workspaceId };
       const idea = await Idea.findOne(filter).lean();
       if (!idea) throw new Error("Idea not found");
+      if (!canUserEditItem({ item: idea, userId: ctx.userId, userRole: ws.role })) {
+        throw new Error("Permission denied: you cannot delete this idea");
+      }
       return softDeleteEntity({
         model: Idea,
         entityType: "Idea",
@@ -906,15 +953,18 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     execute: async (args, ctx) => {
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
       const groups = await NoteGroup.find({ workspaceId: ws.workspaceId }).lean();
-      const query: Record<string, unknown> = { workspaceId: ws.workspaceId };
+      const clauses: Record<string, unknown>[] = [
+        { workspaceId: ws.workspaceId },
+        buildVisibilityMongoFilter(ctx.userId, ws.role),
+      ];
       if (args.groupId && isObjectId(String(args.groupId))) {
-        query.groupId = new mongoose.Types.ObjectId(String(args.groupId));
+        clauses.push({ groupId: new mongoose.Types.ObjectId(String(args.groupId)) });
       }
       if (args.search) {
         const rx = new RegExp(String(args.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-        query.$or = [{ title: rx }, { content: rx }];
+        clauses.push({ $or: [{ title: rx }, { content: rx }] });
       }
-      const notes = await Note.find(query)
+      const notes = await Note.find({ $and: clauses })
         .sort({ updatedAt: -1 })
         .limit(Number(args.limit) || 30)
         .lean();
@@ -1040,10 +1090,15 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       const filter = isObjectId(key)
         ? { _id: key, workspaceId: ws.workspaceId }
         : { slug: key, workspaceId: ws.workspaceId };
+      const existingNote = await Note.findOne(filter).lean();
+      if (!existingNote) throw new Error("Note not found");
+      if (!canUserEditItem({ item: existingNote, userId: ctx.userId, userRole: ws.role })) {
+        throw new Error("Permission denied: you cannot edit this note");
+      }
       const updates: Record<string, unknown> = {};
       if (args.title !== undefined) updates.title = String(args.title).trim();
       if (args.content !== undefined) updates.content = String(args.content);
-      const updated = await Note.findOneAndUpdate(filter, { $set: updates }, { new: true }).lean();
+      const updated = await Note.findOneAndUpdate(filter, { $set: updates }, { returnDocument: "after" }).lean();
       if (!updated) throw new Error("Note not found");
       return {
         note: {
@@ -1078,6 +1133,9 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
         : { slug: key, workspaceId: ws.workspaceId };
       const note = await Note.findOne(filter).lean();
       if (!note) throw new Error("Note not found");
+      if (!canUserEditItem({ item: note, userId: ctx.userId, userRole: ws.role })) {
+        throw new Error("Permission denied: you cannot delete this note");
+      }
       return softDeleteEntity({
         model: Note,
         entityType: "Note",
@@ -1246,6 +1304,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     }),
     execute: async (args, ctx) => {
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "member");
+      assertToolModulePermission(ws, "routines", "manage");
       if (!isObjectId(String(args.routineId))) throw new Error("Invalid routineId");
 
       const updates: Record<string, unknown> = {};
@@ -1261,7 +1320,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       const updated = await Routine.findOneAndUpdate(
         { _id: args.routineId, workspaceId: ws.workspaceId },
         { $set: updates },
-        { new: true }
+        { returnDocument: "after" }
       ).lean();
       if (!updated) throw new Error("Routine not found");
 
@@ -1559,7 +1618,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
               userId: userObjId,
               amount: mongoose.Types.Decimal128.fromString(amountNum.toString()),
               currency: account.currency,
-              date: args.date ? new Date(String(args.date)) : new Date(),
+              date: args.date ? parseValidDateOrThrow(args.date, "date") : new Date(),
               accountId: account._id,
               categoryId: resolvedCategoryId,
               description: String(args.description).trim(),
@@ -1652,7 +1711,6 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
           [
             {
               userId: userObjId,
-              workspaceId: new mongoose.Types.ObjectId(ctx.workspaceId),
               entityType: "Transaction",
               entityId: tx._id,
               title: tx.description || "Transaction",
@@ -1714,7 +1772,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       notes: z.string().optional(),
     }),
     execute: async (args, ctx) => {
-      const due = new Date(String(args.dueDate));
+      const due = parseValidDateOrThrow(args.dueDate, "dueDate");
       const reminder = await FinancialReminder.create({
         userId: new mongoose.Types.ObjectId(ctx.userId),
         title: String(args.title).trim(),
@@ -2106,7 +2164,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       if (args.status !== undefined) updates.status = args.status;
       if (args.amount !== undefined) updates.amount = Number(args.amount);
       if (args.dueDate !== undefined) {
-        const d = new Date(String(args.dueDate));
+        const d = parseValidDateOrThrow(args.dueDate, "dueDate");
         updates.dueDate = d;
         updates.nextDueDate = d;
       }
@@ -2115,7 +2173,7 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       const updated = await FinancialReminder.findOneAndUpdate(
         { _id: args.reminderId, userId: new mongoose.Types.ObjectId(ctx.userId) },
         { $set: updates },
-        { new: true }
+        { returnDocument: "after" }
       ).lean();
       if (!updated) throw new Error("Financial reminder not found");
       return {
@@ -2417,8 +2475,8 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       limit: z.number().int().min(1).max(100).optional(),
     }),
     execute: async (args, ctx) => {
-      const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
-      const docs = await DocumentModel.find({ workspaceId: ws.workspaceId })
+      await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
+      const docs = await DocumentModel.find({ userId: new mongoose.Types.ObjectId(ctx.userId) })
         .sort({ createdAt: -1 })
         .limit(Number(args.limit) || 30)
         .lean();
@@ -2426,8 +2484,10 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
         documents: docs.map((d) => ({
           id: normalizeId(d._id),
           title: d.title,
-          fileType: d.fileType,
-          fileSize: d.fileSize,
+          mimeType: d.mimeType,
+          sizeBytes: d.sizeBytes,
+          fileType: d.mimeType,
+          fileSize: d.sizeBytes,
           publicId: d.publicId,
           assetUrl: d.publicId ? `/api/assets/${d.publicId}` : d.fileUrl,
           createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : null,
@@ -2451,10 +2511,26 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
     }),
     execute: async (args, ctx) => {
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "viewer");
+      const personalOnlyTypes = [
+        "Transaction",
+        "Account",
+        "Debt",
+        "Investment",
+        "FinancialReminder",
+        "Invoice",
+        "Document",
+      ];
+      const financeTypes = ["Transaction", "Account", "Debt", "Investment", "FinancialReminder", "Invoice"];
+      const allowFinance = isModuleAllowedForScopes(ctx.allowedScopes, "finance");
       const items = await TrashItem.find({
-        workspaceId: ws.workspaceId,
         status: "active",
-        entityType: { $ne: "VaultItem" },
+        entityType: {
+          $nin: allowFinance ? ["VaultItem"] : ["VaultItem", ...financeTypes],
+        },
+        $or: [
+          { workspaceId: ws.workspaceId, entityType: { $nin: personalOnlyTypes } },
+          { userId: new mongoose.Types.ObjectId(ctx.userId), entityType: { $in: personalOnlyTypes } },
+        ],
       })
         .sort({ deletedAt: -1 })
         .limit(40)
@@ -2494,15 +2570,41 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
       const ws = await resolveWorkspaceContext(ctx, args.workspaceId as string | undefined, "member");
       if (!isObjectId(String(args.trashItemId))) throw new Error("Invalid trashItemId");
 
+      const personalOnlyTypes = new Set([
+        "Transaction",
+        "Account",
+        "Debt",
+        "Investment",
+        "FinancialReminder",
+        "Invoice",
+        "Document",
+      ]);
+      const personalOnlyList = Array.from(personalOnlyTypes);
+
       const trashDoc = await TrashItem.findOne({
-        $or: [{ _id: args.trashItemId }, { entityId: args.trashItemId }],
-        workspaceId: ws.workspaceId,
         status: "active",
+        $and: [
+          { $or: [{ _id: args.trashItemId }, { entityId: args.trashItemId }] },
+          {
+            $or: [
+              { workspaceId: ws.workspaceId, entityType: { $nin: personalOnlyList } },
+              { userId: new mongoose.Types.ObjectId(ctx.userId), entityType: { $in: personalOnlyList } },
+            ],
+          },
+        ],
       });
       if (!trashDoc) throw new Error("Active Trash item not found");
 
       if (String(trashDoc.entityType).toLowerCase().includes("vault")) {
         throw new Error("Vault items are excluded from AI & MCP access");
+      }
+      if (personalOnlyTypes.has(trashDoc.entityType)) {
+        if (String(trashDoc.userId) !== ctx.userId) {
+          throw new Error("Access denied to personal trash item");
+        }
+        if (trashDoc.entityType !== "Document" && !isModuleAllowedForScopes(ctx.allowedScopes, "finance")) {
+          throw new Error("Finance scope is required to restore financial items");
+        }
       }
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2527,15 +2629,33 @@ export const MANAGEO_TOOLS: ManageoToolDefinition[] = [
         );
       }
 
+      if (trashDoc.entityType === "Note" || trashDoc.entityType === "Idea") {
+        const entity = await targetModel
+          .findOne({ _id: trashDoc.entityId })
+          .setOptions({ includeDeleted: true })
+          .lean();
+        if (entity && !canUserEditItem({ item: entity, userId: ctx.userId, userRole: ws.role })) {
+          throw new Error("You do not have permission to restore this item");
+        }
+      }
+
+      const claimed = await TrashItem.findOneAndUpdate(
+        { _id: trashDoc._id, status: "active" },
+        { $set: { status: "restored" } },
+        { returnDocument: "after" }
+      );
+      if (!claimed) {
+        throw new Error("Trash item is already being restored or purged");
+      }
+
       await targetModel.updateOne(
         { _id: trashDoc.entityId },
         {
           $set: { isDeleted: false },
           $unset: { deletedAt: 1, purgeAt: 1, deletedBy: 1, deletionBatchId: 1 },
-        }
+        },
+        { includeDeleted: true } as { includeDeleted?: boolean }
       );
-      trashDoc.status = "restored";
-      await trashDoc.save();
 
       return {
         restored: {
@@ -2679,6 +2799,24 @@ export async function executeManageoTool(
 
   try {
     await dbConnect();
+    const mod = getToolModule(tool);
+    if (mod === "tasks" || mod === "routines" || mod === "customSections") {
+      const targetWs =
+        typeof (parsed.data as Record<string, unknown>)?.workspaceId === "string"
+          ? String((parsed.data as Record<string, unknown>).workspaceId)
+          : ctx.workspaceId;
+      const wsAccess = await resolveWorkspaceContext(
+        ctx,
+        targetWs,
+        tool.mutability === "read" ? "viewer" : "member"
+      );
+      const actionMap: Record<"tasks" | "routines" | "customSections", Record<ToolMutability, string>> = {
+        tasks: { read: "view", write: tool.name.startsWith("create_") ? "create" : "edit", delete: "delete" },
+        routines: { read: "view", write: "manage", delete: "manage" },
+        customSections: { read: "view", write: "manage", delete: "manage" },
+      };
+      assertToolModulePermission(wsAccess, mod, actionMap[mod][tool.mutability]);
+    }
     const data = await tool.execute(parsed.data as Record<string, unknown>, ctx);
     if (tool.mutability !== "read") {
       const targetWs =

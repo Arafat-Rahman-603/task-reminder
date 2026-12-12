@@ -1,57 +1,102 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import VerificationToken from "@/models/VerificationToken";
 import { sendEmail } from "@/lib/email/resend";
+import { generateSecureOtp, hashOtpToken } from "@/lib/security-server";
+import { checkCommRateLimit, getClientIp } from "@/lib/comm/rate-limit";
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().email("Please enter a valid email address").max(254),
+});
 
 // POST /api/auth/forgot-password
 export async function POST(req: NextRequest) {
   try {
-    console.log("=== FORGOT PASSWORD REQUEST RECEIVED ===");
-    const { email } = await req.json();
-    console.log("Requested Email:", email);
-
-    if (!email || typeof email !== "string") {
-      console.log("Error: Invalid email format or missing email");
-      return NextResponse.json({ error: "Email is required" }, { status: 400 });
-    }
-
-    await dbConnect();
-    console.log("Connected to Database");
-
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
-    console.log("User lookup result:", user ? "User Found" : "User Not Found");
-
-    if (!user) {
+    const rawBody = await req.json().catch(() => null);
+    const parsed = forgotPasswordSchema.safeParse(rawBody);
+    if (!parsed.success) {
       return NextResponse.json(
-        { error: "No account found with this email address. Please check your email or sign up." },
-        { status: 404 }
-      );
-    }
-
-    if (user.provider === "google" && !user.passwordHash) {
-      return NextResponse.json(
-        { error: "This account was created with Google Sign-In. Please use 'Continue with Google' to sign in." },
+        { error: parsed.error.issues[0]?.message || "Valid email is required" },
         { status: 400 }
       );
     }
 
-    // Generate 6-digit OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const normalizedEmail = parsed.data.email.toLowerCase().trim();
+    const clientIp = getClientIp(req);
+
+    const ipRate = checkCommRateLimit(`forgot-pwd-ip:${clientIp}`, 10, 15 * 60_000);
+    if (!ipRate.allowed) {
+      return NextResponse.json(
+        { error: `Too many requests. Please try again in ${ipRate.retryAfterSeconds}s.` },
+        { status: 429 }
+      );
+    }
+
+    await dbConnect();
+
+    // Cooldown check (60 seconds per email) before revealing anything
+    const recentToken = await VerificationToken.findOne({
+      email: normalizedEmail,
+      type: "reset",
+      createdAt: { $gt: new Date(Date.now() - 60 * 1000) },
+    });
+    if (recentToken) {
+      const elapsedSeconds = Math.floor((Date.now() - recentToken.createdAt.getTime()) / 1000);
+      const remainingSeconds = Math.max(1, 60 - elapsedSeconds);
+      return NextResponse.json(
+        { error: `Please wait ${remainingSeconds}s before requesting a new code.` },
+        { status: 429 }
+      );
+    }
+
+    const user = await User.findOne({ email: normalizedEmail });
+
+    // Uniform generic success response for missing accounts to prevent email enumeration
+    if (!user || user.isSuspended || user.status === "suspended") {
+      return NextResponse.json({
+        success: true,
+        message: "If an account exists for this email, a verification code has been sent.",
+      });
+    }
+
+    if (user.provider === "google" && !user.passwordHash) {
+      // Notify privately via email rather than exposing auth provider in the API response
+      await sendEmail({
+        to: user.email,
+        subject: "Manageo — Sign-In Reminder",
+        htmlContent: `
+          <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 480px; margin: 0 auto; background: #0f1524; color: #e0e8f0; padding: 32px; border-radius: 16px; border: 1px solid #2a3a48;">
+            <h2 style="text-align: center; color: #7dd3fc;">Manageo Account Notice</h2>
+            <p style="color: #a0b4c4; font-size: 14px; line-height: 1.5;">
+              A password reset was requested for your email, but your Manageo account uses Google Sign-In. Please click <strong>Continue with Google</strong> on the login page.
+            </p>
+          </div>
+        `,
+      }).catch(() => {});
+
+      return NextResponse.json({
+        success: true,
+        message: "If an account exists for this email, a verification code has been sent.",
+      });
+    }
+
+    // Generate cryptographically random 6-digit OTP and store HMAC hash
+    const otp = generateSecureOtp();
+    const tokenHash = hashOtpToken(otp, normalizedEmail);
     const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
 
-    // Remove any existing reset tokens for this email
-    await VerificationToken.deleteMany({ email: user.email.toLowerCase().trim(), type: "reset" });
+    await VerificationToken.deleteMany({ email: normalizedEmail, type: "reset" });
 
-    // Store token with expiry
-    await VerificationToken.create({
-      email: user.email.toLowerCase().trim(),
-      token: otp,
+    const createdToken = await VerificationToken.create({
+      email: normalizedEmail,
+      token: tokenHash,
       type: "reset",
       expires,
+      attempts: 0,
     });
 
-    // Send email
     const emailSent = await sendEmail({
       to: user.email,
       subject: "Manageo — Password Reset Code",
@@ -78,6 +123,7 @@ export async function POST(req: NextRequest) {
     });
 
     if (!emailSent) {
+      await VerificationToken.deleteOne({ _id: createdToken._id }).catch(() => {});
       console.error("Failed to send password reset email via Resend to", user.email);
       return NextResponse.json(
         { error: "Could not deliver email. Please try again or contact support." },
@@ -87,7 +133,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      message: "Verification code sent to your email address.",
+      message: "If an account exists for this email, a verification code has been sent.",
     });
   } catch (error) {
     console.error("Forgot password error:", error);

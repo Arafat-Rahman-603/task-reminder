@@ -17,10 +17,22 @@ export default function RoutineTimeline({ routineId }: { routineId: string }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    getRoutineHistory(routineId).then(res => {
-      setHistory(res.history);
-      setLoading(false);
-    });
+    let ignore = false;
+    getRoutineHistory(routineId)
+      .then((res) => {
+        if (!ignore && res?.history) {
+          setHistory(res.history);
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to fetch routine history:", err);
+      })
+      .finally(() => {
+        if (!ignore) setLoading(false);
+      });
+    return () => {
+      ignore = true;
+    };
   }, [routineId]);
 
   if (loading) return <div className="animate-pulse flex gap-3"><div className="w-4 h-4 bg-surface-variant rounded-full"></div><div className="h-4 bg-surface-variant rounded w-32"></div></div>;

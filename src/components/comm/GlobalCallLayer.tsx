@@ -6,6 +6,7 @@ import { IncomingCallModal } from "./IncomingCallModal";
 import { IncomingMessageToast } from "./IncomingMessageToast";
 import { CallStageModal } from "./CallStageModal";
 import { AiIncidentCallModal } from "./AiIncidentCallModal";
+import { FloatingChatHead } from "./FloatingChatHead";
 
 export function GlobalCallLayer() {
   return (
@@ -14,6 +15,7 @@ export function GlobalCallLayer() {
       <IncomingMessageToast />
       <CallStageModal />
       <AiIncidentCallModal />
+      <FloatingChatHead />
     </CommErrorBoundary>
   );
 }

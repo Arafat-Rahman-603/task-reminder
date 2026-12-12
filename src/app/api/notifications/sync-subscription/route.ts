@@ -5,6 +5,14 @@ import dbConnect from "@/lib/db";
 import { PushRegistration } from "@/models/PushRegistration";
 import { NotificationPreference } from "@/models/NotificationPreference";
 import mongoose from "mongoose";
+import { z } from "zod";
+
+const syncSubscriptionSchema = z.object({
+  fcmToken: z.string().trim().min(10).max(4096).optional(),
+  subscriptionId: z.string().trim().min(10).max(4096).optional(),
+  userAgent: z.string().max(500).optional(),
+  platform: z.string().max(100).optional(),
+});
 
 export async function POST(req: Request) {
   try {
@@ -13,23 +21,27 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    let body: { fcmToken?: string; subscriptionId?: string; userAgent?: string; platform?: string } = {};
+    let rawBody: unknown;
     try {
-      body = await req.json();
+      rawBody = await req.json();
     } catch {
       return NextResponse.json({ error: "Missing or invalid JSON body" }, { status: 400 });
     }
 
-    const fcmToken = body.fcmToken || body.subscriptionId;
-    const { userAgent, platform } = body;
+    const parsed = syncSubscriptionSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json({ error: "Invalid subscription payload" }, { status: 400 });
+    }
+
+    const fcmToken = parsed.data.fcmToken || parsed.data.subscriptionId;
+    const { userAgent, platform } = parsed.data;
 
     if (!fcmToken) {
       return NextResponse.json({ error: "Missing fcmToken" }, { status: 400 });
     }
 
     await dbConnect();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const userId = new mongoose.Types.ObjectId((session.user as any).id);
+    const userId = new mongoose.Types.ObjectId(session.user.id);
 
     // Update or create the push registration for this token
     await PushRegistration.findOneAndUpdate(

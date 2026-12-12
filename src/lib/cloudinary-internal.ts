@@ -1,9 +1,12 @@
 import { v2 as cloudinary } from "cloudinary";
+import { timingSafeStringEqual } from "@/lib/security-server";
+import { normalizeAssetResourceType } from "@/lib/media-utils";
+import { isValidPublicId } from "@/lib/security-utils";
 
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "demo",
-  api_key: process.env.CLOUDINARY_API_KEY || "1234567890",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "dummy_secret",
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+  api_key: process.env.CLOUDINARY_API_KEY || "",
+  api_secret: process.env.CLOUDINARY_API_SECRET || "",
   secure: true,
   analytics: false,
 });
@@ -14,15 +17,15 @@ cloudinary.config({
  * It requires a valid system authorization token (matching CRON_SECRET) to prevent unauthorized internal invocations.
  */
 export async function systemDeleteAttachments(
-  attachments: { publicId: string }[] | undefined,
+  attachments: { publicId: string; resourceType?: string }[] | undefined,
   systemAuthToken?: string
 ): Promise<{ success: boolean; deletedCount: number; errors: string[] }> {
   if (!attachments || !attachments.length) {
     return { success: true, deletedCount: 0, errors: [] };
   }
 
-  const cronSecret = process.env.CRON_SECRET;
-  if (!cronSecret || systemAuthToken !== cronSecret) {
+  const cronSecret = (process.env.CRON_SECRET || "").trim();
+  if (!cronSecret || !systemAuthToken || !timingSafeStringEqual(systemAuthToken.trim(), cronSecret)) {
     throw new Error("Unauthorized system operation: invalid or missing system authorization token");
   }
 
@@ -30,13 +33,38 @@ export async function systemDeleteAttachments(
   const errors: string[] = [];
 
   for (const att of attachments) {
-    if (att.publicId) {
+    if (att.publicId && isValidPublicId(att.publicId)) {
+      const primaryType = normalizeAssetResourceType(att.resourceType, att.publicId);
+      const candidates = Array.from(new Set([primaryType, "image", "video", "raw"] as const));
+      let lastStatus = "unknown";
+      let deleted = false;
+
       try {
-        const res = await cloudinary.uploader.destroy(att.publicId);
-        if (res.result === "ok" || res.result === "not found") {
+        for (const rType of candidates) {
+          const resAuth = await cloudinary.uploader.destroy(att.publicId, {
+            resource_type: rType,
+            type: "authenticated",
+          });
+          lastStatus = resAuth?.result || "unknown";
+          if (lastStatus === "ok") {
+            deleted = true;
+            break;
+          }
+
+          const resPublic = await cloudinary.uploader.destroy(att.publicId, {
+            resource_type: rType,
+          });
+          lastStatus = resPublic?.result || "unknown";
+          if (lastStatus === "ok") {
+            deleted = true;
+            break;
+          }
+        }
+
+        if (deleted || lastStatus === "not found") {
           deletedCount++;
         } else {
-          throw new Error(`Cloudinary returned status: ${res.result}`);
+          throw new Error(`Cloudinary returned status: ${lastStatus}`);
         }
       } catch (err: unknown) {
         console.error(`System failed to delete attachment ${att.publicId}:`, err);
@@ -51,19 +79,41 @@ export async function systemDeleteAttachments(
 
 export async function systemDeleteImage(
   publicId: string,
-  systemAuthToken?: string
+  systemAuthToken?: string,
+  resourceTypeHint?: string
 ): Promise<{ success: boolean; error?: string }> {
-  const cronSecret = process.env.CRON_SECRET;
-  if (!cronSecret || systemAuthToken !== cronSecret) {
+  const cronSecret = (process.env.CRON_SECRET || "").trim();
+  if (!cronSecret || !systemAuthToken || !timingSafeStringEqual(systemAuthToken.trim(), cronSecret)) {
     throw new Error("Unauthorized system operation: invalid or missing system authorization token");
   }
 
+  if (!isValidPublicId(publicId)) {
+    return { success: false, error: "Invalid publicId" };
+  }
+
   try {
-    const res = await cloudinary.uploader.destroy(publicId);
-    if (res.result === "ok" || res.result === "not found") {
+    const primaryType = normalizeAssetResourceType(resourceTypeHint, publicId);
+    const candidates = Array.from(new Set([primaryType, "image", "video", "raw"] as const));
+    let lastStatus = "unknown";
+    for (const rType of candidates) {
+      const resAuth = await cloudinary.uploader.destroy(publicId, {
+        resource_type: rType,
+        type: "authenticated",
+      });
+      lastStatus = resAuth?.result || "unknown";
+      if (lastStatus === "ok") return { success: true };
+
+      const resPublic = await cloudinary.uploader.destroy(publicId, {
+        resource_type: rType,
+      });
+      lastStatus = resPublic?.result || "unknown";
+      if (lastStatus === "ok") return { success: true };
+    }
+
+    if (lastStatus === "not found") {
       return { success: true };
     }
-    return { success: false, error: `Cloudinary returned: ${res.result}` };
+    return { success: false, error: `Cloudinary returned: ${lastStatus}` };
   } catch (err: unknown) {
     return { success: false, error: err instanceof Error ? err.message : "Failed to delete image" };
   }

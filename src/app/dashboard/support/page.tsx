@@ -24,11 +24,26 @@ export default async function SupportPage({
   // @ts-ignore
   const userId = session.user.id;
   await dbConnect();
-  const dbUser = await User.findById(userId)
-    .select("isPlatformAdmin isSupportTeam")
-    .lean();
+  const dbUser = (await User.findById(userId)
+    .select("isPlatformAdmin isSupportTeam isSuspended accountStatus status")
+    .lean()) as {
+    isPlatformAdmin?: boolean;
+    isSupportTeam?: boolean;
+    isSuspended?: boolean;
+    accountStatus?: string;
+    status?: string;
+  } | null;
 
-  const isStaff = !!(dbUser?.isPlatformAdmin || dbUser?.isSupportTeam);
+  if (
+    !dbUser ||
+    dbUser.isSuspended ||
+    dbUser.accountStatus === "suspended" ||
+    dbUser.status === "suspended"
+  ) {
+    redirect("/login");
+  }
+
+  const isStaff = !!(dbUser.isPlatformAdmin || dbUser.isSupportTeam);
 
   const tickets = await getUserSupportTickets();
 

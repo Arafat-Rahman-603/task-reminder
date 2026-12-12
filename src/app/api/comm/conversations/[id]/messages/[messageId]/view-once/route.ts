@@ -5,6 +5,8 @@ import dbConnect from "@/lib/db";
 import ChatMessage from "@/models/ChatMessage";
 import {
   assertConversationMember,
+  getBlockRelation,
+  getParticipantUserIds,
   isValidObjectId,
   serializeMessages,
 } from "@/lib/comm/server-helpers";
@@ -34,30 +36,59 @@ export async function POST(
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
     }
 
-    const msg = await ChatMessage.findOne({
+    if (conv.type === "direct") {
+      const peerId = getParticipantUserIds(conv).find((uid) => uid !== myId);
+      if (peerId) {
+        const block = await getBlockRelation(myId, peerId);
+        if (block.anyBlocked) {
+          return NextResponse.json(
+            { error: "Cannot open media while a user block is active." },
+            { status: 403 }
+          );
+        }
+      }
+      if (conv.requestStatus === "declined") {
+        return NextResponse.json(
+          { error: "This message request was declined." },
+          { status: 403 }
+        );
+      }
+    }
+
+    const existing = await ChatMessage.findOne({
       _id: messageId,
       conversationId: conv._id,
       isDeleted: { $ne: true },
     });
-    if (!msg) {
+    if (!existing) {
       return NextResponse.json({ error: "Message not found" }, { status: 404 });
     }
 
-    if (!msg.viewOnce) {
+    if (!existing.viewOnce) {
       return NextResponse.json({ error: "Not a view-once message" }, { status: 400 });
     }
 
-    if (msg.senderId.toString() === myId) {
+    if (existing.senderId.toString() === myId) {
       return NextResponse.json(
         { error: "View-once media can only be opened by the recipient" },
         { status: 403 }
       );
     }
 
-    const alreadyOpened = (msg.viewOnceOpenedBy || []).some(
-      (uid: mongoose.Types.ObjectId) => uid.toString() === myId
+    const myObjId = new mongoose.Types.ObjectId(myId);
+    const msg = await ChatMessage.findOneAndUpdate(
+      {
+        _id: messageId,
+        conversationId: conv._id,
+        isDeleted: { $ne: true },
+        viewOnce: true,
+        senderId: { $ne: myObjId },
+        viewOnceOpenedBy: { $ne: myObjId },
+      },
+      { $addToSet: { viewOnceOpenedBy: myObjId } },
+      { returnDocument: "after" }
     );
-    if (alreadyOpened) {
+    if (!msg) {
       return NextResponse.json(
         { error: "This view-once media has already been opened" },
         { status: 410 }
@@ -77,10 +108,6 @@ export async function POST(
         originalFilename: a.originalFilename,
       })
     );
-
-    const myObjId = new mongoose.Types.ObjectId(myId);
-    msg.viewOnceOpenedBy = [...(msg.viewOnceOpenedBy || []), myObjId];
-    await msg.save();
 
     const [dto] = await serializeMessages(
       [msg.toObject() as unknown as Record<string, unknown>],

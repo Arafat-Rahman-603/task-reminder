@@ -13,7 +13,25 @@ import { revalidatePath } from "next/cache";
 import { Types } from "mongoose";
 import { notifyUserViaSSE } from "@/lib/notifications/sse-service";
 import { sendPushNotification as sendFirebasePush } from "@/lib/notifications/firebase-server";
-import { deleteAttachments } from "./cloudinary.actions";
+import { deleteAttachments, verifyPublicIdOwnership } from "@/lib/cloudinary-server";
+import { verifyWorkspaceAccess } from "@/lib/workspace";
+import { z } from "zod";
+
+const addCommentSchema = z.object({
+  taskId: z.string().min(1),
+  content: z.string().trim().min(1, "Comment content cannot be empty").max(10000),
+  attachments: z
+    .array(
+      z.object({
+        url: z.string(),
+        publicId: z.string(),
+        resourceType: z.string().optional(),
+        originalFilename: z.string().optional(),
+      })
+    )
+    .max(20)
+    .optional(),
+});
 
 export async function getTaskComments(taskId: string) {
   try {
@@ -38,14 +56,7 @@ export async function getTaskComments(taskId: string) {
 
     // Verify workspace access if task is workspace-scoped
     if (task.workspaceId) {
-      const membership = await WorkspaceMembership.findOne({
-        workspaceId: task.workspaceId,
-        userId: currentUserId,
-        status: { $ne: "suspended" },
-      });
-      if (!membership && task.userId.toString() !== currentUserId) {
-        return { success: false, error: "Access denied", comments: [] };
-      }
+      await verifyWorkspaceAccess(task.workspaceId.toString(), "viewer", "tasks", "view");
     } else if (task.userId.toString() !== currentUserId) {
       return { success: false, error: "Access denied", comments: [] };
     }
@@ -108,33 +119,41 @@ export async function addTaskComment(data: {
       return { success: false, error: "Unauthorized" };
     }
 
-    if (!data.content || !data.content.trim()) {
-      return { success: false, error: "Comment content cannot be empty" };
+    const parsed = addCommentSchema.safeParse(data);
+    if (!parsed.success) {
+      return { success: false, error: parsed.error.issues[0]?.message || "Invalid comment data" };
     }
+    const validated = parsed.data;
 
-    if (!Types.ObjectId.isValid(data.taskId)) {
+    if (!Types.ObjectId.isValid(validated.taskId)) {
       return { success: false, error: "Invalid task ID" };
     }
 
     await dbConnect();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const currentUserId = (session.user as any).id;
+    const currentUserId = session.user.id;
     const currentUserName = session.user.name || session.user.email || "A teammate";
 
-    const task = await Task.findById(data.taskId);
+    const task = await Task.findById(validated.taskId);
     if (!task) {
       return { success: false, error: "Task not found" };
     }
 
-    // Verify membership if workspace task
+    // Verify membership if workspace task, otherwise strict owner check
     if (task.workspaceId) {
-      const membership = await WorkspaceMembership.findOne({
-        workspaceId: task.workspaceId,
-        userId: currentUserId,
-        status: { $ne: "suspended" },
-      });
-      if (!membership && task.userId.toString() !== currentUserId) {
-        return { success: false, error: "You are not a member of this workspace" };
+      const { workspace } = await verifyWorkspaceAccess(task.workspaceId.toString(), "member", "tasks", "edit");
+      if (workspace.isArchived) {
+        return { success: false, error: "Workspace is archived" };
+      }
+    } else if (task.userId.toString() !== currentUserId) {
+      return { success: false, error: "Access denied" };
+    }
+
+    if (validated.attachments && validated.attachments.length > 0) {
+      for (const att of validated.attachments) {
+        const owned = await verifyPublicIdOwnership(currentUserId, att.publicId);
+        if (!owned) {
+          return { success: false, error: "Unauthorized attachment reference" };
+        }
       }
     }
 
@@ -142,8 +161,8 @@ export async function addTaskComment(data: {
       taskId: task._id,
       workspaceId: task.workspaceId || new Types.ObjectId(),
       userId: currentUserId,
-      content: data.content.trim(),
-      attachments: data.attachments || [],
+      content: validated.content,
+      attachments: validated.attachments || [],
     });
 
     // Record in Task History
@@ -284,8 +303,12 @@ export async function deleteTaskComment(commentId: string) {
       const membership = await WorkspaceMembership.findOne({
         workspaceId: task.workspaceId,
         userId: currentUserId,
+        status: { $ne: "suspended" },
       });
-      if (membership && ["owner", "admin"].includes(membership.role)) {
+      if (!membership) {
+        return { success: false, error: "Access denied" };
+      }
+      if (["owner", "admin"].includes(membership.role)) {
         isWsManager = true;
       }
     }

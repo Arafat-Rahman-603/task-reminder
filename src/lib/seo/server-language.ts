@@ -4,5 +4,6 @@ type Language = "es" | "en";
 
 export async function getServerLanguage(): Promise<Language> {
   const reqHeaders = await headers();
-  return (reqHeaders.get("x-language") || "es") as Language;
+  const raw = reqHeaders.get("x-language");
+  return raw === "es" ? "es" : "en";
 }

@@ -69,13 +69,12 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
             notifications: unique,
             timezone: data.timezone || "UTC",
             isInitialized: true,
-            loading: false,
           });
         }
       } catch (err) {
         console.error("[NotificationStore] Error fetching notifications:", err);
-        set({ loading: false });
       } finally {
+        set({ loading: false });
         inFlightPromise = null;
       }
     })();

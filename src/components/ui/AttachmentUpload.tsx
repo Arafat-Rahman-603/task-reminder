@@ -5,6 +5,7 @@ import { uploadFile } from "@/actions/cloudinary.actions";
 import { Loader2, UploadCloud, X, FileText, Download, Plus, Image as ImageIcon, Eye } from "lucide-react";
 import { FilePreviewModal, type PreviewableFile } from "@/components/ui/FilePreviewModal";
 import { buildAssetProxyUrl, isImageAsset, normalizeAssetResourceType } from "@/lib/media-utils";
+import { sanitizeHref } from "@/lib/security-utils";
 
 export type Attachment = {
   url: string;
@@ -100,7 +101,7 @@ function AttachmentPreviewItem({
           <Eye className="w-3.5 h-3.5" />
         </button>
         <a
-          href={imgSrc}
+          href={sanitizeHref(imgSrc) || "#"}
           target="_blank"
           rel="noopener noreferrer"
           className="w-7 h-7 rounded-lg bg-surface-container-high hover:bg-surface-variant text-on-surface-variant hover:text-on-surface flex items-center justify-center transition-colors"

@@ -16,8 +16,11 @@ if (!global.mongoose) {
 }
 
 async function dbConnect() {
-  if (cached.conn) {
+  if (cached.conn && mongoose.connection.readyState === 1) {
     return cached.conn;
+  }
+  if (mongoose.connection.readyState !== 1) {
+    cached.conn = null;
   }
 
   // Evaluate the URI inside dbConnect() to allow tests to configure process.env in beforeAll hooks
@@ -77,7 +80,7 @@ async function dbConnect() {
     console.error(`[DATABASE_ERROR] Connection failed. Category: ${errorCategory}`, e.message);
     
     // Do not throw the original error which might contain the URI string
-    throw new Error(`Database connection failed: ${errorCategory} (${e.message})`);
+    throw new Error(`Database connection failed: ${errorCategory}`);
   }
 
   return cached.conn;

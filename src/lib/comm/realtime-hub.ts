@@ -30,6 +30,9 @@ interface InternalCallRoom {
   isGroup: boolean;
   hostId: string;
   hostName: string;
+  hostAvatarUrl?: string;
+  peerUserId?: string;
+  peerAvatarUrl?: string;
   status: "ringing" | "active" | "ended";
   isLocked: boolean;
   startedAt: number;
@@ -38,6 +41,7 @@ interface InternalCallRoom {
   lastActivityAt: number;
   emptySince: number | null;
   invitedUserIds: string[];
+  kickedUserIds: Set<string>;
   participants: Map<string, CallParticipantDTO>;
 }
 
@@ -81,6 +85,9 @@ function toPublicCall(room: InternalCallRoom): ActiveCallDTO {
     isGroup: room.isGroup,
     hostId: room.hostId,
     hostName: room.hostName,
+    hostAvatarUrl: room.hostAvatarUrl,
+    peerUserId: room.peerUserId,
+    peerAvatarUrl: room.peerAvatarUrl,
     status: room.status,
     isLocked: room.isLocked,
     startedAt: room.startedAt,
@@ -99,6 +106,7 @@ export function generateRoomCode(): string {
 }
 
 export function touchUserPresence(userId: string) {
+  ensureGcLoop();
   presenceMap.set(userId, Date.now());
 }
 
@@ -140,6 +148,8 @@ export function createCallRoom(params: {
   hostId: string;
   hostName: string;
   hostAvatarUrl?: string;
+  peerUserId?: string;
+  peerAvatarUrl?: string;
   invitedUserIds: string[];
   isLocked?: boolean;
   emptyHost?: boolean;
@@ -174,6 +184,9 @@ export function createCallRoom(params: {
     isGroup: params.isGroup,
     hostId: params.hostId,
     hostName: params.hostName,
+    hostAvatarUrl: params.hostAvatarUrl,
+    peerUserId: params.peerUserId,
+    peerAvatarUrl: params.peerAvatarUrl,
     status: params.invitedUserIds.length > 0 && !params.emptyHost ? "ringing" : "active",
     isLocked: Boolean(params.isLocked),
     startedAt: now,
@@ -182,6 +195,7 @@ export function createCallRoom(params: {
     lastActivityAt: now,
     emptySince: null,
     invitedUserIds: Array.from(new Set(params.invitedUserIds)),
+    kickedUserIds: new Set<string>(),
     participants,
   };
 
@@ -239,6 +253,9 @@ export function joinCallRoom(params: {
   const room = activeCalls.get(params.callId);
   if (!room || room.status === "ended") {
     return { ok: false, error: "Call has ended or does not exist" };
+  }
+  if (room.kickedUserIds.has(params.userId)) {
+    return { ok: false, error: "You were removed from this call" };
   }
 
   const alreadyJoined = room.participants.has(params.userId);
@@ -500,6 +517,7 @@ export function kickCallParticipant(
 ): { call: ActiveCallDTO; recipientIds: string[] } | null {
   const room = activeCalls.get(callId);
   if (!room) return null;
+  room.kickedUserIds.add(targetUserId);
   room.participants.delete(targetUserId);
   room.invitedUserIds = room.invitedUserIds.filter((id) => id !== targetUserId);
   room.lastActivityAt = Date.now();
@@ -547,14 +565,21 @@ export function runRealtimeHubGC(now = Date.now()): {
     const abandonedExpired = now - room.lastActivityAt > 6 * 3600 * 1000; // 6h safety ceiling
 
     if (ringingExpired || emptyExpired || abandonedExpired) {
+      const reason = ringingExpired ? "missed" : "timeout";
+      const dbStatus = ringingExpired ? "missed" : "ended";
+      const startRef = room.connectedAt || room.answeredAt;
+      const durationSeconds = startRef
+        ? Math.max(1, Math.round((now - startRef) / 1000))
+        : 0;
       const { recipientIds } = removeCallRoom(callId);
       expiredCalls.push(callId);
       publishCommEventToMany(recipientIds, {
         type: "call:ended",
         callId,
         conversationId: room.conversationId,
-        reason: ringingExpired ? "missed" : "timeout",
+        reason,
       });
+      void persistExpiredCallOutcome(callId, dbStatus, now, durationSeconds).catch(() => {});
     }
   }
 
@@ -568,6 +593,38 @@ export function runRealtimeHubGC(now = Date.now()): {
   }
 
   return { expiredPresence, expiredCalls };
+}
+
+async function persistExpiredCallOutcome(
+  callId: string,
+  status: "missed" | "ended",
+  endedAtMs: number,
+  durationSeconds: number
+) {
+  const mongoose = (await import("mongoose")).default;
+  if (mongoose.connection.readyState !== 1) return;
+  const endedAt = new Date(endedAtMs);
+  const CallSession = (await import("@/models/CallSession")).default;
+  const ChatMessage = (await import("@/models/ChatMessage")).default;
+  await CallSession.updateOne(
+    { _id: callId, status: { $in: ["ringing", "active"] } },
+    {
+      $set: {
+        status,
+        endedAt,
+        durationSeconds,
+      },
+    }
+  );
+  await ChatMessage.updateOne(
+    { "callMetadata.callId": callId },
+    {
+      $set: {
+        "callMetadata.status": status,
+        "callMetadata.durationSeconds": durationSeconds,
+      },
+    }
+  );
 }
 
 function ensureGcLoop() {

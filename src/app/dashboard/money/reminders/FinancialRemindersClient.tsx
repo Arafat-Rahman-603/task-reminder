@@ -462,20 +462,24 @@ export default function FinancialRemindersClient({
       ? new Date(reminder.nextDueDate).toISOString().split("T")[0]
       : new Date().toISOString().split("T")[0];
 
+    const linkedType = reminder.linkedEntityType || reminder.linkedEntity?.entityType;
+    const rawLinkedId = reminder.linkedEntityId?._id || reminder.linkedEntityId || reminder.linkedEntity?.entityId || "";
+    const channelsArr = Array.isArray(reminder.notificationChannels) ? reminder.notificationChannels : null;
+
     setFormData({
       title: reminder.title,
       description: reminder.description || "",
       category: reminder.category,
       dueDate: dueDateStr,
       dueTime: reminder.dueTime || "09:00",
-      hasTime: reminder.hasTime || false,
+      hasTime: Boolean(reminder.dueTime) || Boolean(reminder.hasTime),
       amount: reminder.amount ? reminder.amount.toString() : "",
       isEstimatedAmount: reminder.isEstimatedAmount || false,
       currency: reminder.currency || "BDT",
       accountId: reminder.accountId?._id || reminder.accountId || "",
-      investmentId: reminder.linkedEntity?.entityType === "Investment" ? reminder.linkedEntity.entityId : "",
-      debtId: reminder.linkedEntity?.entityType === "Debt" ? reminder.linkedEntity.entityId : "",
-      goalId: reminder.linkedEntity?.entityType === "Goal" ? reminder.linkedEntity.entityId : "",
+      investmentId: linkedType === "Investment" ? String(rawLinkedId) : "",
+      debtId: linkedType === "Debt" ? String(rawLinkedId) : "",
+      goalId: linkedType === "Goal" ? String(rawLinkedId) : "",
       recurrence: reminder.recurrence || "none",
       recurrenceInterval: reminder.recurrenceInterval || 1,
       recurrenceEndType: reminder.recurrenceEnd?.type || "never",
@@ -484,9 +488,9 @@ export default function FinancialRemindersClient({
         : "",
       recurrenceEndOccurrences: reminder.recurrenceEnd?.occurrences || 12,
       advanceDays: reminder.advanceDays || [0, 1, 3],
-      notifyInApp: reminder.notificationChannels?.inApp ?? true,
-      notifyPush: reminder.notificationChannels?.push ?? true,
-      notifyEmail: reminder.notificationChannels?.email ?? false,
+      notifyInApp: channelsArr ? channelsArr.includes("in-app") : (reminder.notificationChannels?.inApp ?? true),
+      notifyPush: channelsArr ? channelsArr.includes("push") : (reminder.notificationChannels?.push ?? true),
+      notifyEmail: channelsArr ? channelsArr.includes("email") : (reminder.notificationChannels?.email ?? false),
       notes: reminder.notes || "",
     });
     setIsCreateOpen(true);

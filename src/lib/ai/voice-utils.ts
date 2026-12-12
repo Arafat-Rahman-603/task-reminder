@@ -100,6 +100,127 @@ export const VOICE_SPEED_MULTIPLIER: Record<VoiceSpeed, number> = {
   fast: 1.15,
 };
 
+export type GeminiVoiceName = "Aoede" | "Kore" | "Puck" | "Charon" | "Fenrir";
+
+export function resolveGeminiVoiceName(
+  gender: VoiceGender = "female",
+  tone: VoiceTone = "friendly"
+): GeminiVoiceName {
+  if (gender === "male") {
+    switch (tone) {
+      case "professional":
+      case "calm":
+        return "Charon";
+      case "energetic":
+        return "Fenrir";
+      case "friendly":
+      default:
+        return "Puck";
+    }
+  }
+  switch (tone) {
+    case "professional":
+    case "energetic":
+      return "Kore";
+    case "calm":
+    case "friendly":
+    default:
+      return "Aoede";
+  }
+}
+
+export function resolveOpenAiVoiceName(
+  gender: VoiceGender = "female",
+  tone: VoiceTone = "friendly"
+): string {
+  if (gender === "male") {
+    switch (tone) {
+      case "professional":
+      case "energetic":
+        return "onyx";
+      case "calm":
+        return "fable";
+      case "friendly":
+      default:
+        return "echo";
+    }
+  }
+  switch (tone) {
+    case "professional":
+      return "shimmer";
+    case "calm":
+      return "alloy";
+    case "energetic":
+    case "friendly":
+    default:
+      return "nova";
+  }
+}
+
+export function resolveEdgeNeuralVoice(
+  lang: "en-US" | "bn-BD",
+  gender: VoiceGender = "female",
+  tone: VoiceTone = "friendly"
+): string {
+  if (lang === "bn-BD") {
+    return gender === "male" ? "bn-BD-PradeepNeural" : "bn-BD-NabanitaNeural";
+  }
+  if (gender === "male") {
+    switch (tone) {
+      case "professional":
+        return "en-US-GuyNeural";
+      case "calm":
+        return "en-US-ChristopherNeural";
+      case "energetic":
+        return "en-US-BrianMultilingualNeural";
+      case "friendly":
+      default:
+        return "en-US-AndrewMultilingualNeural";
+    }
+  }
+  switch (tone) {
+    case "professional":
+      return "en-US-JennyNeural";
+    case "calm":
+      return "en-US-AriaNeural";
+    case "energetic":
+      return "en-US-EmmaMultilingualNeural";
+    case "friendly":
+    default:
+      return "en-US-AvaMultilingualNeural";
+  }
+}
+
+export function resolveVoicePitchTuning(
+  gender: VoiceGender = "female",
+  tone: VoiceTone = "friendly"
+): { detuneCents: number; speechPitch: number } {
+  if (gender === "male") {
+    switch (tone) {
+      case "professional":
+        return { detuneCents: -240, speechPitch: 0.82 };
+      case "calm":
+        return { detuneCents: -260, speechPitch: 0.8 };
+      case "energetic":
+        return { detuneCents: -120, speechPitch: 0.93 };
+      case "friendly":
+      default:
+        return { detuneCents: -180, speechPitch: 0.88 };
+    }
+  }
+  switch (tone) {
+    case "professional":
+      return { detuneCents: -20, speechPitch: 0.98 };
+    case "calm":
+      return { detuneCents: -45, speechPitch: 0.94 };
+    case "energetic":
+      return { detuneCents: 70, speechPitch: 1.12 };
+    case "friendly":
+    default:
+      return { detuneCents: 0, speechPitch: 1.04 };
+  }
+}
+
 /**
  * Returns natural speaking instruction for LLMs and Gemini Live in Voice Mode.
  */

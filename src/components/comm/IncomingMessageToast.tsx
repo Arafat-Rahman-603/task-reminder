@@ -5,10 +5,19 @@ import { useRouter } from "next/navigation";
 import { Loader2, MessageSquare, Send, X } from "lucide-react";
 import { useComm } from "@/context/CommContext";
 import { CommAvatar } from "@/components/comm/CommAvatar";
+import { encryptDmMessage, ensureUserE2eeIdentity } from "@/lib/comm/e2ee";
+import type { CommConversationDTO } from "@/lib/comm/types";
 
 export function IncomingMessageToast() {
   const router = useRouter();
-  const { incomingCall, incomingMessageToasts, dismissMessageToast } = useComm();
+  const {
+    currentUser,
+    incomingCall,
+    incomingMessageToasts,
+    dismissMessageToast,
+    openFloatingChat,
+    floatingChatEnabled,
+  } = useComm();
   const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
@@ -31,12 +40,49 @@ export function IncomingMessageToast() {
     if (!content || sendingReply) return;
     setSendingReply(true);
     try {
+      let payload: Record<string, unknown> = { content };
+      try {
+        const convRes = await fetch(`/api/comm/conversations/${encodeURIComponent(conversationId)}`, {
+          cache: "no-store",
+        });
+        if (convRes.ok) {
+          const convData = (await convRes.json()) as { conversation?: CommConversationDTO };
+          const conv = convData.conversation;
+          if (conv?.isEncrypted && conv.type === "direct") {
+            let peerKey = conv.otherUserPublicKey;
+            const peerId = conv.participants.find((p) => p.userId !== currentUser.id)?.userId;
+            if (!peerKey && peerId) {
+              const kr = await fetch(`/api/comm/e2ee-key?userId=${encodeURIComponent(peerId)}`, {
+                cache: "no-store",
+              });
+              if (kr.ok) {
+                const kd = (await kr.json()) as { publicKey?: string | null };
+                if (kd.publicKey) peerKey = kd.publicKey;
+              }
+            }
+            const identity = await ensureUserE2eeIdentity(currentUser.id);
+            if (!identity || !peerKey) {
+              openFloatingChat(conversationId);
+              dismissMessageToast(toastId);
+              return;
+            }
+            const enc = await encryptDmMessage(content, identity, peerKey);
+            payload = {
+              content: "",
+              encryptedContent: enc.encryptedContent,
+              encryption: enc.encryption,
+            };
+          }
+        }
+      } catch {
+        // Proceed cleanly
+      }
       const res = await fetch(
         `/api/comm/conversations/${encodeURIComponent(conversationId)}/messages`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content }),
+          body: JSON.stringify(payload),
         }
       );
       if (res.ok) {
@@ -121,9 +167,21 @@ export function IncomingMessageToast() {
                     <span>Quick Reply</span>
                   </button>
 
-                  <span className="text-[11px] font-medium text-stitch-primary">
-                    Open Chat
-                  </span>
+                  <button
+                    type="button"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      dismissMessageToast(toast.id);
+                      if (floatingChatEnabled) {
+                        openFloatingChat(toast.conversationId);
+                      } else {
+                        router.push(`/dashboard/messages?chat=${encodeURIComponent(toast.conversationId)}`);
+                      }
+                    }}
+                    className="text-[11px] font-medium text-stitch-primary hover:underline"
+                  >
+                    {floatingChatEnabled ? "Floating Chat" : "Open Chat"}
+                  </button>
                 </div>
               </div>
             </div>

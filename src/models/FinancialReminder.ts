@@ -142,7 +142,7 @@ const FinancialReminderSchema = new Schema(
       type: String,
       enum: ['Account', 'Debt', 'Investment', 'Goal', 'Subscription', 'Transaction'],
     },
-    linkedEntityId: { type: Schema.Types.ObjectId, index: true },
+    linkedEntityId: { type: Schema.Types.ObjectId, refPath: 'linkedEntityType', index: true },
     recurrence: {
       type: String,
       enum: ['none', 'daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'semi_annually', 'yearly', 'custom', 'custom_days'],

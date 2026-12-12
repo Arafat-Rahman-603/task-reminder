@@ -4,6 +4,7 @@ import dbConnect from "@/lib/db";
 import User from "@/models/User";
 import PlatformAiConfig from "@/models/PlatformAiConfig";
 import { decryptServerSecret } from "@/lib/server-crypto";
+import { assertSafeOutboundUrl } from "@/lib/security-server";
 import { MissingAiKeyError } from "@/lib/ai/gemini-client";
 import { toGeminiFunctionTools, toOpenAiFunctionTools } from "@/lib/ai/tools";
 import type { PermissionMode } from "@/lib/ai/tools";
@@ -490,9 +491,13 @@ async function callOpenAiCompatibleProvider(
     payloadBody.tool_choice = "auto";
   }
 
-  const resp = await fetch(`${baseUrl}/chat/completions`, {
+  const endpointUrl = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  await assertSafeOutboundUrl(endpointUrl, { allowLocalIfEnv: true });
+
+  const resp = await fetch(endpointUrl, {
     method: "POST",
     headers,
+    redirect: "error",
     signal: AbortSignal.timeout(35_000),
     body: JSON.stringify(payloadBody),
   });

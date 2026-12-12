@@ -3,15 +3,28 @@ import crypto from "crypto";
 const SECRET_SALT = "manageo-ai-secret-salt-v1";
 
 function getDerivationSecret(): string {
-  return (
-    process.env.NEXTAUTH_SECRET ||
+  const secret = (
     process.env.MANAGEO_ENCRYPTION_KEY ||
-    "manageo-local-dev-secret-change-in-prod"
-  );
+    process.env.NEXTAUTH_SECRET ||
+    ""
+  ).trim();
+  if (!secret) {
+    throw new Error(
+      "CRITICAL SECURITY ERROR: MANAGEO_ENCRYPTION_KEY or NEXTAUTH_SECRET is required for server secret encryption."
+    );
+  }
+  return secret;
 }
 
+const cachedDerivedKeys = new Map<string, Buffer>();
+
 function deriveAesKey(): Buffer {
-  return crypto.scryptSync(getDerivationSecret(), SECRET_SALT, 32);
+  const secret = getDerivationSecret();
+  const cached = cachedDerivedKeys.get(secret);
+  if (cached) return cached;
+  const key = crypto.scryptSync(secret, SECRET_SALT, 32);
+  cachedDerivedKeys.set(secret, key);
+  return key;
 }
 
 /**

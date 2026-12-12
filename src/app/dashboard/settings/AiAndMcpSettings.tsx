@@ -49,6 +49,7 @@ import {
 } from "@/lib/mcp-scopes";
 import {
   getSharedVoiceAudioContext,
+  resolveVoicePitchTuning,
   selectBestSpeechVoice,
   unlockVoiceAudio,
   VOICE_SPEED_MULTIPLIER,
@@ -344,8 +345,11 @@ export default function AiAndMcpSettings({
           src.buffer = decoded;
           if (engineTag === "google-fallback") {
             src.playbackRate.value = VOICE_SPEED_MULTIPLIER[aiSettings.voiceSpeed];
-            if (aiSettings.voiceGender === "male" && "detune" in src) {
-              src.detune.value = -165;
+            if ("detune" in src) {
+              src.detune.value = resolveVoicePitchTuning(
+                aiSettings.voiceGender,
+                aiSettings.voiceTone
+              ).detuneCents;
             }
           }
           src.connect(ctx.destination);
@@ -377,12 +381,10 @@ export default function AiAndMcpSettings({
         utter.lang = aiSettings.voiceLang;
       }
       utter.rate = VOICE_SPEED_MULTIPLIER[aiSettings.voiceSpeed];
-      utter.pitch =
-        aiSettings.voiceGender === "male"
-          ? 0.88
-          : aiSettings.voiceTone === "energetic"
-          ? 1.08
-          : 1.02;
+      utter.pitch = resolveVoicePitchTuning(
+        aiSettings.voiceGender,
+        aiSettings.voiceTone
+      ).speechPitch;
       utter.onend = () => {
         if (previewRunIdRef.current === runId) setPreviewingVoice(false);
       };
@@ -850,9 +852,12 @@ export default function AiAndMcpSettings({
                   key={opt.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() =>
-                    setAiSettings((prev) => ({ ...prev, voiceGender: opt.id }))
-                  }
+                  onClick={() => {
+                    setAiSettings((prev) => ({ ...prev, voiceGender: opt.id }));
+                    void updateAiSettings({ voiceGender: opt.id }).then((r) => {
+                      if (r.success) window.dispatchEvent(new CustomEvent("manageo:ai-settings-updated"));
+                    });
+                  }}
                   className={`text-left rounded-xl p-3.5 min-h-11 border transition-all ${
                     active
                       ? "border-stitch-primary bg-stitch-primary/10"
@@ -891,9 +896,12 @@ export default function AiAndMcpSettings({
                   key={toneOpt.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() =>
-                    setAiSettings((prev) => ({ ...prev, voiceTone: toneOpt.id }))
-                  }
+                  onClick={() => {
+                    setAiSettings((prev) => ({ ...prev, voiceTone: toneOpt.id }));
+                    void updateAiSettings({ voiceTone: toneOpt.id }).then((r) => {
+                      if (r.success) window.dispatchEvent(new CustomEvent("manageo:ai-settings-updated"));
+                    });
+                  }}
                   className={`text-left rounded-xl px-3 py-2.5 min-h-11 border transition-all ${
                     active
                       ? "border-stitch-primary bg-stitch-primary/10"
@@ -932,9 +940,12 @@ export default function AiAndMcpSettings({
                     key={sp.id}
                     type="button"
                     aria-pressed={active}
-                    onClick={() =>
-                      setAiSettings((prev) => ({ ...prev, voiceSpeed: sp.id }))
-                    }
+                    onClick={() => {
+                      setAiSettings((prev) => ({ ...prev, voiceSpeed: sp.id }));
+                      void updateAiSettings({ voiceSpeed: sp.id }).then((r) => {
+                        if (r.success) window.dispatchEvent(new CustomEvent("manageo:ai-settings-updated"));
+                      });
+                    }}
                     className={`rounded-xl px-3 py-2 min-h-11 sm:min-h-9 text-xs font-semibold border transition-all ${
                       active
                         ? "border-stitch-primary bg-stitch-primary text-on-primary"
@@ -969,9 +980,12 @@ export default function AiAndMcpSettings({
                     key={langOpt.id}
                     type="button"
                     aria-pressed={active}
-                    onClick={() =>
-                      setAiSettings((prev) => ({ ...prev, voiceLang: langOpt.id }))
-                    }
+                    onClick={() => {
+                      setAiSettings((prev) => ({ ...prev, voiceLang: langOpt.id }));
+                      void updateAiSettings({ voiceLang: langOpt.id }).then((r) => {
+                        if (r.success) window.dispatchEvent(new CustomEvent("manageo:ai-settings-updated"));
+                      });
+                    }}
                     className={`rounded-xl px-3 py-2 min-h-11 sm:min-h-9 text-xs font-semibold border transition-all ${
                       active
                         ? "border-stitch-primary bg-stitch-primary text-on-primary"

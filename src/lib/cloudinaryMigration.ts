@@ -8,11 +8,14 @@ import VaultItem from '@/models/VaultItem';
 import Transaction from '@/models/Transaction';
 import User from '@/models/User';
 import Invoice from '@/models/Invoice';
+import Document from '@/models/Document';
+import SupportTicket from '@/models/SupportTicket';
+import ChatMessage from '@/models/ChatMessage';
 
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "demo",
-  api_key: process.env.CLOUDINARY_API_KEY || "1234567890",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "dummy_secret",
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+  api_key: process.env.CLOUDINARY_API_KEY || "",
+  api_secret: process.env.CLOUDINARY_API_SECRET || "",
 });
 
 export const MAX_SAMPLE_SIZE = 50;
@@ -149,13 +152,20 @@ export async function getAllPublicIds(): Promise<string[]> {
     { name: 'Transaction', model: Transaction },
     { name: 'User', model: User },
     { name: 'Invoice', model: Invoice },
+    { name: 'Document', model: Document },
+    { name: 'SupportTicket', model: SupportTicket },
+    { name: 'ChatMessage', model: ChatMessage },
   ];
 
   const publicIds = new Set<string>();
   for (const { name, model } of models) {
     let records = [];
-    if (name === 'CustomRecord') {
-      records = await model.find({});
+    if (name === 'CustomRecord' || name === 'SupportTicket') {
+      records = await model.find({}).lean();
+    } else if (name === 'Document') {
+      records = await model.find({ publicId: { $exists: true } }).select("publicId").lean();
+    } else if (name === 'ChatMessage') {
+      records = await model.find({ "attachment.publicId": { $exists: true } }).select("attachment.publicId").lean();
     } else {
       records = await model.find({
         $or: [
@@ -163,21 +173,40 @@ export async function getAllPublicIds(): Promise<string[]> {
           { receiptPublicId: { $exists: true } },
           { avatarPublicId: { $exists: true } },
           { imageId: { $exists: true } },
-          { pdfPublicId: { $exists: true } }
+          { pdfPublicId: { $exists: true } },
+          { "preferences.commSettings.customRingtonePublicId": { $exists: true } }
         ]
-      });
+      }).lean();
     }
 
-    for (const record of records) {
-      if (record.attachments) {
-        for (const att of record.attachments) {
+    for (const record of records as Array<Record<string, unknown>>) {
+      if (Array.isArray(record.attachments)) {
+        for (const att of record.attachments as Array<{ publicId?: string }>) {
           if (att?.publicId) publicIds.add(att.publicId);
         }
       }
-      if (record.receiptPublicId) publicIds.add(record.receiptPublicId);
-      if (record.avatarPublicId) publicIds.add(record.avatarPublicId);
-      if (record.imageId) publicIds.add(record.imageId);
-      if (record.pdfPublicId) publicIds.add(record.pdfPublicId);
+      if (typeof record.publicId === "string" && record.publicId) publicIds.add(record.publicId);
+      if (typeof record.receiptPublicId === "string" && record.receiptPublicId) publicIds.add(record.receiptPublicId);
+      if (typeof record.avatarPublicId === "string" && record.avatarPublicId) publicIds.add(record.avatarPublicId);
+      if (typeof record.imageId === "string" && record.imageId) publicIds.add(record.imageId);
+      if (typeof record.pdfPublicId === "string" && record.pdfPublicId) publicIds.add(record.pdfPublicId);
+      const prefs = record.preferences as { commSettings?: { customRingtonePublicId?: string } } | undefined;
+      if (prefs?.commSettings?.customRingtonePublicId) {
+        publicIds.add(prefs.commSettings.customRingtonePublicId);
+      }
+      const chatAtt = record.attachment as { publicId?: string } | undefined;
+      if (chatAtt?.publicId) {
+        publicIds.add(chatAtt.publicId);
+      }
+      if (name === 'SupportTicket' && Array.isArray(record.messages)) {
+        for (const msg of record.messages as Array<{ attachments?: Array<{ publicId?: string }> }>) {
+          if (Array.isArray(msg?.attachments)) {
+            for (const att of msg.attachments) {
+              if (att?.publicId) publicIds.add(att.publicId);
+            }
+          }
+        }
+      }
       
       if (name === 'CustomRecord' && record.data) {
         const entries = record.data instanceof Map ? Array.from(record.data.values()) : Object.values(record.data);

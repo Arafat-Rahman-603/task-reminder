@@ -48,7 +48,7 @@ export function IncomingCallModal() {
                 <CommAvatar
                   name={incomingCall.hostName}
                   userId={incomingCall.hostId}
-                  avatarUrl={hostParticipant?.avatarUrl}
+                  avatarUrl={hostParticipant?.avatarUrl || incomingCall.hostAvatarUrl}
                   size="md"
                   shape="squircle"
                   className="relative"
@@ -133,7 +133,7 @@ export function IncomingCallModal() {
               <CommAvatar
                 name={incomingCall.hostName}
                 userId={incomingCall.hostId}
-                avatarUrl={hostParticipant?.avatarUrl}
+                avatarUrl={hostParticipant?.avatarUrl || incomingCall.hostAvatarUrl}
                 size="md"
                 shape="circle"
                 className="relative"

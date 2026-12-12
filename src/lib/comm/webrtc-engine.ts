@@ -34,7 +34,7 @@ export interface WebRTCMeshCallbacks {
 }
 
 export function getFreeIceServers(): RTCIceServer[] {
-  const servers: RTCIceServer[] = [
+  return [
     {
       urls: [
         "stun:stun.l.google.com:19302",
@@ -42,26 +42,6 @@ export function getFreeIceServers(): RTCIceServer[] {
       ],
     },
   ];
-
-  // Optional free self-hosted COTURN configuration if configured by deployment
-  const rawTurnUrl = process.env.NEXT_PUBLIC_TURN_URL;
-  const turnUsername = process.env.NEXT_PUBLIC_TURN_USERNAME;
-  const turnCredential = process.env.NEXT_PUBLIC_TURN_CREDENTIAL;
-  if (rawTurnUrl) {
-    const parsedUrls = rawTurnUrl
-      .split(",")
-      .map((u) => u.trim())
-      .filter(Boolean);
-    if (parsedUrls.length > 0) {
-      servers.push({
-        urls: parsedUrls.length === 1 ? parsedUrls[0] : parsedUrls,
-        ...(turnUsername ? { username: turnUsername } : {}),
-        ...(turnCredential ? { credential: turnCredential } : {}),
-      });
-    }
-  }
-
-  return servers;
 }
 
 const MAX_AUTO_ICE_RESTARTS = 2;
